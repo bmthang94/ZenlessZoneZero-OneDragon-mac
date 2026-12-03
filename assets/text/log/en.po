@@ -4563,6 +4563,10 @@ msgstr ""
 "default output device"
 
 #. src/zzz_od/auto_battle/auto_battle_dodge_context.py
+msgid "macOS 不支持按进程录制音频，改为录制默认输出设备"
+msgstr "macOS does not support per-process audio capture; falling back to the default output device"
+
+#. src/zzz_od/auto_battle/auto_battle_dodge_context.py
 #, python-brace-format
 msgid "按进程录制音频失败: {e}"
 msgstr "per-process audio capture failed: {e}"
