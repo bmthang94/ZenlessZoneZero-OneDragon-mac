@@ -204,6 +204,11 @@ class PcControllerBase(ControllerBase):
         """游戏窗口是否已经准备好了。"""
         return self.game_win.is_win_valid
 
+    @property
+    def background_mode(self) -> bool:
+        """后台模式开关。macOS 当前仅支持前台模式。"""
+        return False
+
     def close_game(self) -> None:
         if sys.platform == 'darwin' and not self.game_win.is_win_valid:
             return

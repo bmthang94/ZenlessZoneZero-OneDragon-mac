@@ -98,7 +98,7 @@ class Transport(ZOperation):
         # 先等待大世界画面加载完成，避免在加载过渡期调用 BackToNormalWorld 误点击左上角导致打开菜单
         op_wait = WaitNormalWorld(self.ctx)
         wait_res = op_wait.execute()
-        if wait_res.is_success:
+        if wait_res.success:
             return self.round_by_op_result(wait_res)
         op = BackToNormalWorld(self.ctx)  # 传送落地可能触发好感度事件 使用BackToNormalWorld可以处理
         return self.round_by_op_result(op.execute())

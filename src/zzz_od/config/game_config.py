@@ -72,8 +72,8 @@ class GameConfig(BasicGameConfig):
 
     def __init__(self, instance_idx: int):
         BasicGameConfig.__init__(self, instance_idx)
-    def get_action_keys(self) -> dict[str, str]:
-        """获取游戏动作对应的键盘按键。"""
+    def get_action_keys(self, control_method: str = 'keyboard') -> dict[str, str]:
+        """获取游戏动作对应的键盘按键。control_method 保留作为向前兼容参数。"""
         return {
             action.value.value: getattr(self, f'key_{action.value.value}')
             for action in GameKeyAction
