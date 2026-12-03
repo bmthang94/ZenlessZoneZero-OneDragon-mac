@@ -747,8 +747,8 @@ msgstr "download canceled"
 
 #. src/one_dragon_qt/services/plugin_cover_service.py:104
 #, python-brace-format
-msgid "下载插件封面失败 {_url}: {exc}"
-msgstr "failed to download plugin cover {_url}: {exc}"
+msgid "下载插件封面失败 {url}: {exc}"
+msgstr "failed to download plugin cover {url}: {exc}"
 
 #. src/one_dragon_qt/widgets/notice_card.py:294
 #, python-brace-format
@@ -4561,6 +4561,11 @@ msgid "当前系统不支持按进程录制音频，改为录制默认输出设�
 msgstr ""
 "per-process audio capture is unavailable on this system; falling back to the "
 "default output device"
+
+#. src/zzz_od/auto_battle/auto_battle_dodge_context.py
+#, python-brace-format
+msgid "按进程录制音频失败: {e}"
+msgstr "per-process audio capture failed: {e}"
 
 #. src/zzz_od/auto_battle/auto_battle_dodge_context.py:128
 msgid "未找到游戏窗口所属进程，改为录制默认输出设备"
