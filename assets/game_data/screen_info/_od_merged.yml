@@ -2310,7 +2310,7 @@
   - area_name: 快捷手册
     area_type: template
     pc_rect:
-    - 1440
+    - 1350
     - 29
     - 1679
     - 140
@@ -2342,7 +2342,7 @@
   - area_name: 预备编队
     area_type: template
     pc_rect:
-    - 1185
+    - 1080
     - 45
     - 1345
     - 135

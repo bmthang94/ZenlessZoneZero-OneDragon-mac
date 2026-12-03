@@ -35,7 +35,7 @@ area_list:
 - area_name: 快捷手册
   id_mark: false
   pc_rect:
-  - 1440
+  - 1350
   - 29
   - 1679
   - 140
@@ -80,7 +80,7 @@ area_list:
 - area_name: 预备编队
   id_mark: false
   pc_rect:
-  - 1185
+  - 1080
   - 45
   - 1345
   - 135
