@@ -4424,6 +4424,9 @@ msgstr "Howling Salon / Journey at Dawn"
 msgid "谶羽之誓 荆棘玫瑰"
 msgstr "Oath of the Prophetic Feather / Thorny Rose"
 
+msgid "星之碑 赤翼夜曲"
+msgstr "Monument of the Star / Bloodwing Nocturne"
+
 msgid "专业挑战室"
 msgstr "Expert Challenge"
 
