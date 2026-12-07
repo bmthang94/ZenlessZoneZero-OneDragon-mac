@@ -4478,6 +4478,9 @@ msgstr "Airspace Sentinel"
 msgid "「征服者」"
 msgstr "The Conqueror"
 
+msgid "复写体·僭越者"
+msgstr "Rewritten - Blasphemer"
+
 msgid "初生死路屠夫"
 msgstr "Dead End Butcher"
 
@@ -4510,6 +4513,9 @@ msgstr "Kitabru"
 
 msgid "库萨里库"
 msgstr "Kusariku"
+
+msgid "新生之结·无名容盏"
+msgstr "Newborn Chain - Nameless Kelim"
 
 msgid "合成电池"
 msgstr "Craft Batteries"
