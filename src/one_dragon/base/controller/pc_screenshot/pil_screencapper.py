@@ -87,14 +87,23 @@ class PilScreencapper(ScreencapperBase):
         ):
             return None
 
-        # Reuse a window filter to sample short combat flashes.
-        image_ref = self._capture_screen_kit(window_id, outer)
-        if image_ref is not None:
-            if self.game_win.get_hwnd() != window_id or self.game_win.window_rect != outer:
-                return None
-            screenshot = self._mac_image_to_rgb(image_ref, rect, outer)
-            if screenshot is not None:
-                return screenshot
+        screenshot = None
+        with self._capture_lock:
+            try:
+                image_ref = self._capture_screen_kit(window_id, outer)
+                if image_ref is not None:
+                    screenshot = self._mac_image_to_rgb(image_ref, rect, outer)
+                    if screenshot is None:
+                        raise RuntimeError('Could not convert the ScreenCaptureKit image')
+            except Exception:
+                # Native selectors, callbacks, and image conversion can all fail.
+                self._clear_screen_kit_filter()
+                self._capture_retry_after = time.monotonic() + 1
+
+        if not self._mac_window_matches(window_id, outer, rect):
+            return None
+        if screenshot is not None:
+            return screenshot
 
         # On macOS 14+ / 15+, CGWindowListCreateImage against PlayCover/Metal windows
         # stalls for 30s or returns None. /usr/sbin/screencapture is Apple's native
@@ -117,9 +126,14 @@ class PilScreencapper(ScreencapperBase):
                     y2 = round((rect.y2 - outer.y1) * height / outer.height)
                     if x2 > x1 and y2 > y1:
                         cropped = img[y1:y2, x1:x2]
-                        return cv2.cvtColor(cropped, cv2.COLOR_BGR2RGB)
+                        screenshot = cv2.cvtColor(cropped, cv2.COLOR_BGR2RGB)
         except Exception:
             pass
+
+        if not self._mac_window_matches(window_id, outer, rect):
+            return None
+        if screenshot is not None:
+            return screenshot
 
         image_ref = Quartz.CGWindowListCreateImage(
             Quartz.CGRectNull,
@@ -129,45 +143,43 @@ class PilScreencapper(ScreencapperBase):
         )
         if image_ref is None:
             return None
-        # Discard frames captured while window geometry is changing.
-        if self.game_win.window_rect != outer or self.game_win.win_rect != rect:
-            return None
+        screenshot = self._mac_image_to_rgb(image_ref, rect, outer)
+        return screenshot if self._mac_window_matches(window_id, outer, rect) else None
 
-        return self._mac_image_to_rgb(image_ref, rect, outer)
+    def _mac_window_matches(self, window_id: int, outer: Rect, viewport: Rect) -> bool:
+        # Accessibility can report a new content viewport within unchanged Quartz bounds.
+        return (
+            self.game_win.get_hwnd() == window_id
+            and self.game_win.window_rect == outer
+            and self.game_win.win_rect == viewport
+        )
 
     def _capture_screen_kit(self, window_id: int, outer: Rect) -> Quartz.CGImageRef | None:
+        """Capture a full window image while the caller holds the capture lock."""
+        if time.monotonic() < self._capture_retry_after:
+            return None
         if ScreenCaptureKit is None or not hasattr(ScreenCaptureKit, 'SCScreenshotManager') or AppKit.NSApp() is None:
             return None
 
-        with self._capture_lock:
-            if time.monotonic() < self._capture_retry_after:
-                return None
-            try:
-                window_key = (window_id, outer)
-                if self._capture_window != window_key:
-                    get_content = ScreenCaptureKit.SCShareableContent.getShareableContentExcludingDesktopWindows_onScreenWindowsOnly_completionHandler_
-                    content = self._wait_for_capture(lambda completion: get_content(True, True, completion))
-                    window = next(w for w in content.windows() if w.windowID() == window_id)
-                    capture_filter = ScreenCaptureKit.SCContentFilter.alloc().initWithDesktopIndependentWindow_(window)
-                    scale = capture_filter.pointPixelScale()
-                    capture_config = ScreenCaptureKit.SCStreamConfiguration.alloc().init()
-                    capture_config.setWidth_(round(outer.width * scale))
-                    capture_config.setHeight_(round(outer.height * scale))
-                    capture_config.setShowsCursor_(False)
-                    capture_config.setIgnoreShadowsSingleWindow_(True)
-                    self._capture_window = window_key
-                    self._capture_filter = capture_filter
-                    self._capture_config = capture_config
-                capture_image = ScreenCaptureKit.SCScreenshotManager.captureImageWithFilter_configuration_completionHandler_
-                return self._wait_for_capture(
-                    lambda completion: capture_image(self._capture_filter, self._capture_config, completion)
-                )
-            except (AttributeError, RuntimeError, StopIteration, TimeoutError):
-                self._capture_window = None
-                self._capture_filter = None
-                self._capture_config = None
-                self._capture_retry_after = time.monotonic() + 1
-                return None
+        window_key = (window_id, outer)
+        if self._capture_window != window_key:
+            get_content = ScreenCaptureKit.SCShareableContent.getShareableContentExcludingDesktopWindows_onScreenWindowsOnly_completionHandler_
+            content = self._wait_for_capture(lambda completion: get_content(True, True, completion))
+            window = next(w for w in content.windows() if w.windowID() == window_id)
+            capture_filter = ScreenCaptureKit.SCContentFilter.alloc().initWithDesktopIndependentWindow_(window)
+            scale = capture_filter.pointPixelScale()
+            capture_config = ScreenCaptureKit.SCStreamConfiguration.alloc().init()
+            capture_config.setWidth_(round(outer.width * scale))
+            capture_config.setHeight_(round(outer.height * scale))
+            capture_config.setShowsCursor_(False)
+            capture_config.setIgnoreShadowsSingleWindow_(True)
+            self._capture_window = window_key
+            self._capture_filter = capture_filter
+            self._capture_config = capture_config
+        capture_image = ScreenCaptureKit.SCScreenshotManager.captureImageWithFilter_configuration_completionHandler_
+        return self._wait_for_capture(
+            lambda completion: capture_image(self._capture_filter, self._capture_config, completion)
+        )
 
     @staticmethod
     def _wait_for_capture(
@@ -239,9 +251,12 @@ class PilScreencapper(ScreencapperBase):
         )[:, :, :3].copy()
         return screenshot
 
+    def _clear_screen_kit_filter(self) -> None:
+        self._capture_window = None
+        self._capture_filter = None
+        self._capture_config = None
+
     def cleanup(self) -> None:
         with self._capture_lock:
-            self._capture_window = None
-            self._capture_filter = None
-            self._capture_config = None
+            self._clear_screen_kit_filter()
             self._capture_retry_after = 0
