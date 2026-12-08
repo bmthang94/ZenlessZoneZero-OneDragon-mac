@@ -35,3 +35,11 @@ The investigation of a stuck common-choice screen in Lost Void exposed several p
 2. For exact screen matches, log which `id_mark` entries matched, their actual OCR values, and confidence. The current matched-screen log does not explain the match.
 3. Add a `screen_info` lint check for wide text `id_mark` rectangles paired with low `lcs_percent`, since that combination increases false matches.
 4. For OCR model migrations, run the `test_get_match_screen_name` fixture suite with both models to catch recognition regressions.
+
+## Case study: Remielle's PlayCover opener
+
+The same apparent missing click had different verified causes across runs. The initial HUD region missed a full bar. In the portrait-based swap, the window was visible in a recording but stale by the time the handler could use it. After switching to a release-relative click, one run stopped at a one-pixel cursor discrepancy and another passed that check but missed the deadline because expensive window queries ran twice. A later in-window refusal was reproduced with a PlayCover title-bar surface above the game window.
+
+The first live click that reached the game still exposed a separate post-click failure. Phoenix entered and the reserve bar drained, but OneDragon's recognition region missed the fill. The next switch was separately blocked by a crop that cut off six pixels of the right arrow template. Replay proved the recognition failure and checked locked, opposite-side and Assist controls before a live run confirmed the ordinary-Special opener through Velina. The EX variant had replay evidence only at that checkpoint.
+
+The reusable lesson is to measure the first unproven boundary in one correlated attempt. A cursor position, pipe write, native acknowledgement, and HUD change answer different questions. Keep the case's timing values and tolerances out of the diagnostic recipe. The PlayCover reference holds the reusable trace and probes.

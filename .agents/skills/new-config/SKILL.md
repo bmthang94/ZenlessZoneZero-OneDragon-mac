@@ -1,67 +1,34 @@
 ---
 name: new-config
-description: 新建配置工具 - 创建新的 agent state 模板、自动战斗 YAML 配置等，并运行构建脚本合并产物
-version: 1.0.0
-author: OneDragon-Anything
-tags: [zzz, config, template, automation, powershell]
+description: Use to build OneDragon runtime configuration from edited source YAML, compile translations, or regenerate the module manifest. For Auto Battle, choose the smallest build covering all consumers affected by the source change.
+metadata:
+  version: "1.1.0"
+  author: OneDragon-Anything
+  tags: "zzz, config, template, automation, powershell"
 ---
 
-# 新建配置工具
+# Build OneDragon Configuration
 
-用于在 ZenlessZoneZero-OneDragon 项目中快速创建新的配置模板并合并构建产物。
+## When to use it
 
-## 目录结构
+Use this skill to regenerate runtime artifacts. For state and handler semantics, use `agent-auto-battle-config`. For new Agent definitions and templates, use `zzz-od-dev-character`.
 
-```
-skills/new-config/
-  SKILL.md                  # 本说明文件
-  new-config.ps1            # 构建 auto_battle merged.yml
-  compile-po.ps1            # 编译 PO 多语言翻译文件
-  generate-manifest.ps1     # 生成模块清单
-```
+## Auto Battle YAML
 
-## 使用方式
+1. Edit the `.sample.yml` source under `config/auto_battle/`, `config/auto_battle_state_handler/`, or `config/auto_battle_operation/`. Keep serialized operation names, state names, and identifiers exact.
+2. Determine which presets use the changed source. For one affected preset, follow the `AutoBattleOperator` pattern in `src/zzz_od/auto_battle/build_utils.py`: construct the operator for that preset with `read_from_merged=False`, call `load()`, and call `save_as_one_file()` only after confirming the operator's template name matches the intended preset. An unresolved preset can fall back to a default. Use the repository's configured Python environment and run from the project root.
+3. For a shared template change, regenerate all dependent presets. When a full build is appropriate, use the project script below. Inspect the generated diff so unrelated preset changes stay out of the delivery.
+4. Verify that both source and merged paths load the intended preset with equivalent scene and operation configuration. Confirm that the runtime uses the expected artifact. Include related source and generated files together when committing is authorized.
 
-### new-config.ps1 — 构建 auto_battle merged.yml
+## Existing build helpers
 
-修改或新增 `config/auto_battle/`、`config/auto_battle_state_handler/`、`config/auto_battle_operation/` 下的 sample YAML 文件后运行：
+Run from the repository root. These commands use the shared script paths, which resolve the repository from their own location.
 
-```powershell
-powershell -File skills/new-config/new-config.ps1
-```
+| Task | Command |
+|---|---|
+| Regenerate all Auto Battle merged YAML on Windows | `powershell -File skills/new-config/new-config.ps1` |
+| Regenerate all Auto Battle merged YAML on macOS | `PYTHONPATH=src uv run python src/zzz_od/auto_battle/build_utils.py` |
+| Compile PO translations | `powershell -File skills/new-config/compile-po.ps1` |
+| Generate the module manifest | `powershell -File skills/new-config/generate-manifest.ps1` |
 
-设置 PYTHONPATH 到 `src`，运行 `src/zzz_od/auto_battle/build_utils.py` 构建所有合并 YAML。
-
-### compile-po.ps1 — 编译 PO 翻译文件
-
-```powershell
-powershell -File skills/new-config/compile-po.ps1
-```
-
-运行 `src/one_dragon/devtools/compile_po.py`。
-
-### generate-manifest.ps1 — 生成模块清单
-
-```powershell
-powershell -File skills/new-config/generate-manifest.ps1
-```
-
-运行 `deploy/generate_module_manifest.py`。
-
-### 空运行
-
-所有脚本支持 `-DryRun` 参数，只输出环境信息不执行：
-
-```powershell
-powershell -File skills/new-config/new-config.ps1 -DryRun
-```
-
-## 新建配置的一般流程
-
-1. 在 `src/zzz_od/game_data/agent.py` 中定义新 Agent
-2. 创建 `assets/template/agent_state/{agent_id}_3_1/` 等目录及 config.yml + mask.png
-3. 创建 `assets/template/battle/avatar_*_{agent_id}/` 头像模板
-4. 创建 `config/auto_battle_operation/` 下的操作模板 sample YAML
-5. 创建 `config/auto_battle_state_handler/` 下的状态模板 sample YAML
-6. 运行 `new-config.ps1` 构建合并产物
-7. 提交所有改动及构建产物
+Add `-DryRun` to a PowerShell helper to check its resolved paths and environment without running the build.

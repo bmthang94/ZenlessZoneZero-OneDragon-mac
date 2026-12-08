@@ -1,6 +1,8 @@
 ---
 name: zzz-od-dev-deciding-a-fix
 description: Use when a reported bug's failure mechanism is known and you need to decide where to intervene, how far to trace the cause, or which workaround or permanent fix to choose. Use systematic debugging first when the failure mechanism is still unknown.
+metadata:
+  version: "1.1.0"
 ---
 
 # Deciding a Fix
@@ -27,7 +29,11 @@ Use this skill to choose among fixes once you can explain the failure mechanism.
 - **Trade-offs.** Compare cost, risk, reversibility, and whether the candidate is temporary or permanent.
 - **Upstream fix status.** Find out whether upstream has fixed it, a release is pending, or the behavior is intentional. Use that status to tell whether a workaround has a clear end condition or would defer the problem indefinitely.
 
-**5. Verify against the failure hypothesis.** Define the observable condition that proves the failure and confirm it no longer occurs after the intervention. A passing run on a developer machine can depend on system resources that users lack. Check the specific path or behavior that failed.
+**5. Verify against the failure hypothesis.** Define the observable condition that proves the failure and check whether it recurs after the intervention. A passing run on a developer machine can depend on system resources that users lack. Check the specific path or behavior that failed.
+
+## Compare interventions for timed input
+
+When a timed action has a verified failure, replay the measured timeline before changing the scheduler or widening a window. Compare interventions at the failing boundary. For example, when redundant viewport and focus reads consume the remaining time, test moving expensive preparation earlier and retaining a cheap final destination and cancellation check. Compare the same replay before and after, including replaced windows, interruption, an expired deadline and duplicate input. A simulated down or acknowledgement verifies dispatch. Use a same-attempt HUD change for a claim that the game accepted it.
 
 ## Quick reference
 

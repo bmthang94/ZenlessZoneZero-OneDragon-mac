@@ -2,12 +2,16 @@
 name: agent-auto-battle-config
 description: Use when writing or editing OneDragon Auto Battle YAML for Zenless Zone Zero. Covers operations, state expressions, scene priority, interruptions, and reusable templates.
 metadata:
-  version: "1.0.0"
+  version: "1.1.0"
   author: OneDragon-Anything
   tags: "zzz, auto-battle, yaml, script, automation"
 ---
 
 # Writing OneDragon Auto Battle YAML
+
+## When to use it
+
+Use this skill to define or change a preset's decisions and actions. Hand off runtime failure diagnosis to the project debugging skill and artifact generation to new-config.
 
 ## 1. Operations
 
@@ -82,7 +86,7 @@ operations:
   - op_name: "按键-特殊攻击-松开"
 ```
 
-For a hold, send a press, repeat the press every 0.5 seconds, and explicitly release at the end. Another concurrent action can release the same input early if it is pressed only once.
+For the desktop key path, use the repeated-press pattern above where the backend needs refreshes. On PlayCover, prefer a timed operation (such as a supported `press` duration on the hold action) that owns one continuous down/up pair and releases on interruption. Verify this through the actual operation and controller. Repeated press calls can select a different input path or fail to express a continuous touch.
 
 ## 2. States
 
@@ -150,6 +154,10 @@ handlers:
           - op_name: "按键-普通攻击"
 ```
 
+### Verify transitions and bound waiting
+
+Represent action dispatch and game confirmation separately. Advance a switch-dependent branch only after fresh HUD evidence identifies the intended Agent on field. Scope timed waits to the triggering attempt and give them an exit when the prompt or deadline expires. Where combat and the active Agent are confirmed, route expiry to an appropriate normal action. Replay a missing prompt, a wrong Agent, and a successful confirmation through the real operator.
+
 ### 2.4 Build a countdown from the trigger timestamp
 
 - Use positive `seconds: N` to place the state trigger `N` seconds into the future.
@@ -194,13 +202,7 @@ Use `state_template: "模板名"` to call a state template and `operation_templa
 
 ### 4.4 Generate runtime configuration
 
-Edit the source `sample.yml` files. Regenerate `.merged.yml` through the `new-config` procedure after changing any operation, state handler, or combat template.
-
-```powershell
-powershell -File skills/new-config/new-config.ps1
-```
-
-The script builds runtime files from all sample files. Review the generated changes and include the related source and generated files together when committing is authorized.
+Edit source `sample.yml` files. Use `new-config` to regenerate the affected merged presets and verify that source and runtime configuration load equivalently.
 
 ## 5. Global settings
 

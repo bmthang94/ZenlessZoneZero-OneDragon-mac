@@ -2,12 +2,16 @@
 name: zzz-od-dev-cv-method
 description: Use when adding a computer vision pipeline step or a target-state interpretation method in Zenless Zone Zero OneDragon. Reuse existing steps for new recognition pipelines whenever possible.
 metadata:
-  version: "1.0.0"
+  version: "1.1.0"
   author: OneDragon-Anything
   tags: "zzz, one-dragon, cv, image-analysis, development"
 ---
 
 # Adding a Computer Vision Method
+
+## When to use it
+
+Extend this layer when existing pipeline steps or target-state interpretations cannot express what the runtime needs. Use zzz-od-dev-debug-automation to locate an unknown recognition failure before changing the detector.
 
 | Need | Where to make the change | Examples |
 |---|---|---|
@@ -244,6 +248,10 @@ DetectionTask(
 - Account for performance and `timeout` in high-frequency flows. Auto Battle uses a one-second soft timeout by default.
 - Use the project's existing executor to coordinate ONNX or GPU work across sessions. Avoid calling multiple sessions concurrently on your own.
 - Compose existing `CvStep` classes when they can solve the problem.
+
+### Check a recognition change against runtime frames
+
+For a missed or false match, start with the existing pipeline and a frame captured independently of the template. Record the runtime crop, scale, mask, and score. Check whether the crop clips active pixels or includes neighboring controls before tuning a threshold. Run the same settings on close negatives such as locked or opposite-side controls and report both kinds of matches. Use `zzz-od-dev-template-color` when an existing mask needs a sampled color range.
 
 ## 7. Verification checklist
 

@@ -2,7 +2,7 @@
 name: zzz-od-dev-character
 description: Use when adding a playable agent to OneDragon Auto Battle. Covers agent registration, avatar and state templates, per-agent state names, and dispatcher and rotation integration.
 metadata:
-  version: "1.1.0"
+  version: "1.2.0"
   author: OneDragon-Anything
   tags: "zzz, agent, character, auto-battle, development"
 ---
@@ -128,7 +128,7 @@ MY_AGENT = Agent(
 | `lower_color` / `upper_color` | RGB range |
 | `hsv_color` / `hsv_color_diff` | HSV center and per-channel tolerances |
 | `connect_cnt` | Connected-component or pixel-count threshold |
-| `split_color_range` | Range used to split a resource bar containing gaps |
+| `split_color_range` | Range that splits a resource bar containing gaps |
 | `max_length` | Full bar length or maximum value |
 | `min_value_trigger_state` | Minimum trigger value. Zero can clear or record a zero state. |
 | `template_threshold` | Template matching threshold |
@@ -204,6 +204,10 @@ Use `agent-auto-battle-config` for Auto Battle YAML syntax.
 - **Agent missing from recognition.** Check `Agent.template_id_list`, the directories under `assets/template/battle/avatar_*_<template_id>/`, and whether `mask.png` covers background distractions. Check `avatar_chain_` and `avatar_quick_` separately and confirm which template ID an alternate skin uses.
 - **State values are inaccurate.** Check the template directory and whether `point_list` bounds the active resource region. Check RGB versus HSV and whether `max_length` equals the full bar length or maximum value. An excessive `connect_cnt` may miss small icons. Check whether zero is needed for `min_value_trigger_state` to clear stale state.
 - **Auto Battle skips the new behavior.** Check that `速切模板-全角色.yml` references the agent's state template, the agent state matches the exact generated `切换角色-<agent_name>`, and each `operation_template` resolves. If an agent-specific state never appears, check that `state_name` includes the `角色名-` prefix and matches its `states` and `interrupt_states` references character for character. Check for overly strict `states` or a higher-priority scene that preempts the branch.
+
+### Verify a combat state at its decision boundary
+
+For a resource threshold, capture the same Agent and layout just below and at or above the threshold. For a transition, capture frames immediately before and after it. Label the expected state and whether the Agent is active or in reserve. For a state that gates a switch or move, include a locked or unavailable sample and a fresh observation of the game result. Keep the presence of an Assist prompt, the selected Agent, and the confirmed Agent on field as separate signals.
 
 ## 8. Verification checklist
 
