@@ -17,13 +17,22 @@ CLAUDE.local.md
 .lingma/
 .qwen/
 .claude/*
+!/.claude/skills/
+/.claude/skills/ak-*
 .pai/
 !.claude/CLAUDE.md
 nul
 .kiro/
 /.agentkit/
-/.agents/
-/.codex/
+# Share project skills and keep AgentKit skills local.
+!/.agents/
+/.agents/*
+!/.agents/skills/
+/.agents/skills/ak-*
+!/.codex/
+/.codex/*
+!/.codex/skills/
+/.codex/skills/ak-*
 .devin/skills/
 .grok/
 skills-lock.json

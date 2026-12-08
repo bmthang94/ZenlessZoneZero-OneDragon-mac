@@ -34,7 +34,7 @@ Place concrete cases and lessons in `design.md`. Convert an incident to a rule s
 
 - Shared source lives in `skills/<dev-name>/`. The `zzz-od-` namespace prevents collisions with plugin and personal skills.
 - The Windows project convention uses an untracked junction from `.claude/skills/<dev-name>` to the shared source. Create one locally with `cmd /c mklink /J .claude\skills\<dev-name> skills\<dev-name>`. Junctions can be created without administrator privileges on Windows.
-- For this local English installation, keep the Chinese shared source in `skills/`. Place English copies in `.agents/skills/` and point the corresponding entries in `.claude/skills/` and `.codex/skills/` there. Check which copy a tool loads before editing.
+- On this fork, keep the Chinese shared source in `skills/`. Track English copies in `.agents/skills/` and use tracked relative symlinks in `.claude/skills/` and `.codex/skills/`. Check which copy a tool loads before editing.
 - A skill consists of `SKILL.md`, `design.md`, and any necessary supporting files inside its directory.
 
 ## Authoring workflow
@@ -44,7 +44,7 @@ Place concrete cases and lessons in `design.md`. Convert an incident to a rule s
 3. Write `design.md` with the motivation, scope, decisions, reasons, and placement.
 4. Check the four conventions and read the body as instructions to make sure each step is actionable.
 5. Connect it to the appropriate agent skill directory and verify that the agent can discover it after any required reload.
-6. For authorized commits to the shared project, commit the shared source under `skills/<dev-name>/`. The local agent mappings are Git-ignored.
+6. For authorized commits, version the shared source under `skills/<dev-name>/` and version the English copy with its agent symlinks when available. Leave AgentKit skills (`ak-*`) local.
 
 ## Relationship to `superpowers:writing-skills`
 

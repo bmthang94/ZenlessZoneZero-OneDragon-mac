@@ -1,14 +1,19 @@
 import sys
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
+from typing import TYPE_CHECKING
 
 from pynput import keyboard, mouse
 
 from one_dragon.utils import thread_utils
 from one_dragon.utils.i18_utils import gt
 
+if TYPE_CHECKING:
+    from Quartz import CGEventRef
+
 if sys.platform == 'darwin':
     from pynput.keyboard._darwin import Listener as DarwinKeyboardListener
+    from pynput.keyboard._darwin import NSSystemDefined
     from pynput.mouse._darwin import Listener as DarwinMouseListener
     from Quartz import (
         CFMachPortCreateRunLoopSource,
@@ -16,6 +21,7 @@ if sys.platform == 'darwin':
         CFRunLoopGetCurrent,
         CFRunLoopRunInMode,
         CFRunLoopStop,
+        CGEventGetFlags,
         CGEventTapEnable,
         kCFRunLoopDefaultMode,
         kCFRunLoopRunTimedOut,
@@ -51,7 +57,19 @@ if sys.platform == 'darwin':
 
 
     class MacKeyboardListener(MacListenerMixin, DarwinKeyboardListener):
-        pass
+        def _handle_message(
+            self,
+            _proxy: object,
+            event_type: int,
+            event: 'CGEventRef',
+            _refcon: object,
+            injected: bool,
+        ) -> None:
+            """跳过可能在后台线程触发崩溃的系统事件转换。"""
+            if event_type == NSSystemDefined:
+                self._flags = CGEventGetFlags(event)
+                return
+            return super()._handle_message(_proxy, event_type, event, _refcon, injected)
 
 
     class MacMouseListener(MacListenerMixin, DarwinMouseListener):

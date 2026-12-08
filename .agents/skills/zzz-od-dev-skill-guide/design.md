@@ -13,7 +13,7 @@ OneDragon skills are deployed across agent environments whose files and runtime 
 
 ## Placement decisions
 
-Root `skills/` serves as the shared source for multiple agent tools. The `zzz-od-dev-` prefix distinguishes development workflows from tool-provided skills. On Windows, local junctions avoid the privilege requirement of symlinks, and the mappings under `.claude/` are Git-ignored. The team uses Superpowers, so the shared authoring guide can reference `superpowers:writing-skills`. The local English mappings are a separate installation convention requested for this checkout.
+Root `skills/` serves as the shared source for multiple agent tools. The `zzz-od-dev-` prefix distinguishes development workflows from tool-provided skills. The original Windows setup used local junctions to avoid symlink privilege requirements. The team uses Superpowers, so the shared authoring guide can reference `superpowers:writing-skills`. This fork versions the English copies and their relative symlinks so they can be used from another checkout.
 
 ## Relationship to writing-skills
 

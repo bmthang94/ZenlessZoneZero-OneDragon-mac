@@ -113,8 +113,8 @@ As with the overall three-level promotion model, start new skills at the lowest 
 
 | Level | Location | Committed? | Description |
 |---|---|:---:|---|
-| **① Personal** | `.claude/skills/<name>/` (`.claude/*` is already gitignored, so these are uncommitted by default) or `~/.claude/skills/` | ❌ | Experiment here first and promote the skill after proving it useful. |
-| **② Tool-specific project level** | `.claude/skills/<name>/` (**committed** by allowing `.claude/skills/` in `.gitignore`) | ✅ | Shared with the team and specific to Claude Code. |
+| **① Personal** | Your agent's user-level skills directory, such as `~/.claude/skills/` | ❌ | Experiment here first and promote the skill after proving it useful. |
+| **② Tool-specific project level** | `.claude/skills/<name>/` (checked in when shared) | ✅ | Shared with the team and specific to Claude Code. |
 | **③ Project level (cross-tool source)** | Root-level `skills/<name>/` (**committed**) | ✅ | The single source of truth when multiple skill-aware tools need the skill. |
 
 **Promotion path**: ① Personal experiment → (proven useful) → ② Commit to `.claude/skills/` → (needed by multiple tools) → ③ Use the root-level `skills/` as the cross-tool source.
@@ -123,7 +123,9 @@ As with the overall three-level promotion model, start new skills at the lowest 
 
 ### Current Setup
 
-The root-level [`skills/`](../../../skills/) directory is the single source of truth for skills (③). Development skills (`zzz-od-dev-*`, superpowers-style) are automatically loaded by Claude Code through junctions (`.claude/skills/<name>` → root-level `skills/<name>`). **See the directory itself for the current skill list**; each SKILL.md includes a trigger description in its frontmatter. The list is not duplicated here to avoid becoming outdated as skills are added or removed.
+The root-level [`skills/`](../../../skills/) directory contains the project's Chinese source skills. The macOS fork also tracks English versions under [`.agents/skills/`](../../../.agents/skills/) when a translation is available. The corresponding entries under `.claude/skills/` and `.codex/skills/` are relative symlinks to the same English directories. On a checkout that supports symlinks, these entries resolve without a separate install step.
+
+Use the Chinese source for skills that have no English version yet. Each `SKILL.md` frontmatter describes when that skill applies. AgentKit packages with the `ak-` prefix remain local to each agent installation.
 
 Use the `zzz-od-` prefix for new skills, following the naming rules above.
 
