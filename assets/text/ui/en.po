@@ -3314,6 +3314,24 @@ msgstr "Disable to debug template files; normally leave enabled."
 msgid "闪避方式"
 msgstr "Dodge method"
 
+msgid "切换角色-下一个"
+msgstr "Switch Character – Next"
+
+msgid "切换角色-强攻"
+msgstr "Switch Character – Attack Agent"
+
+msgid "智能格挡"
+msgstr "Smart Block"
+
+msgid "本-格挡"
+msgstr "Ben – Block"
+
+msgid "闪A切下一个"
+msgstr "Dodge Counter + Switch – Next"
+
+msgid "闪A切强攻"
+msgstr "Dodge Counter + Switch – Attack Agent"
+
 msgid "大地图录制"
 msgstr "World map recording"
 

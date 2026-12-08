@@ -250,7 +250,7 @@ class AutoBattleContext:
         self.dodge_context.after_app_shutdown()
         self.target_context.after_app_shutdown()
 
-    def dodge(self, press: bool = False, press_time: float | None = None, release: bool = False):
+    def dodge(self, press: bool = False, press_time: float | None = None, release: bool = False) -> None:
         if press:
             e = BattleStateEnum.BTN_DODGE.value + '-按下'
         elif release:
@@ -258,7 +258,9 @@ class AutoBattleContext:
         else:
             e = BattleStateEnum.BTN_DODGE.value
 
-        self.ctx.controller.dodge(press=press, press_time=press_time, release=release)
+        dispatched = self.ctx.controller.dodge(press=press, press_time=press_time, release=release)
+        if dispatched is False:
+            return
         finish_time = time.time()
         self.state_record_service.update_state(StateRecord(e, finish_time))
         self._emit_debug_action(e)

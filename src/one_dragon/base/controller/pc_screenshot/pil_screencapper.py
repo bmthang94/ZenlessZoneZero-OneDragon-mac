@@ -1,6 +1,12 @@
+from __future__ import annotations
+
 import subprocess
 import sys
+import threading
+import time
+from collections.abc import Callable
 from pathlib import Path
+from typing import TYPE_CHECKING, TypeVar
 
 import cv2
 import numpy as np
@@ -11,11 +17,30 @@ from one_dragon.base.controller.pc_screenshot.screencapper_base import Screencap
 from one_dragon.base.geometry.rectangle import Rect
 
 if sys.platform == 'darwin':
+    import AppKit
     import Quartz
+
+    try:
+        import ScreenCaptureKit
+    except ImportError:
+        ScreenCaptureKit = None
+
+if TYPE_CHECKING:
+    from one_dragon.base.controller.pc_game_window import PcGameWindow
+
+CaptureResult = TypeVar('CaptureResult')
 
 
 class PilScreencapper(ScreencapperBase):
     """使用 PIL (pyautogui) 进行截图的策略"""
+
+    def __init__(self, game_win: PcGameWindow, standard_width: int, standard_height: int) -> None:
+        super().__init__(game_win, standard_width, standard_height)
+        self._capture_lock: threading.Lock = threading.Lock()
+        self._capture_window: tuple[int, Rect] | None = None
+        self._capture_filter: ScreenCaptureKit.SCContentFilter | None = None
+        self._capture_config: ScreenCaptureKit.SCStreamConfiguration | None = None
+        self._capture_retry_after: float = 0
 
     def init(self) -> bool:
         """初始化 PIL 截图方法
@@ -62,6 +87,24 @@ class PilScreencapper(ScreencapperBase):
         ):
             return None
 
+        screenshot = None
+        with self._capture_lock:
+            try:
+                image_ref = self._capture_screen_kit(window_id, outer)
+                if image_ref is not None:
+                    screenshot = self._mac_image_to_rgb(image_ref, rect, outer)
+                    if screenshot is None:
+                        raise RuntimeError('Could not convert the ScreenCaptureKit image')
+            except Exception:
+                # Native selectors, callbacks, and image conversion can all fail.
+                self._clear_screen_kit_filter()
+                self._capture_retry_after = time.monotonic() + 1
+
+        if not self._mac_window_matches(window_id, outer, rect):
+            return None
+        if screenshot is not None:
+            return screenshot
+
         # On macOS 14+ / 15+, CGWindowListCreateImage against PlayCover/Metal windows
         # stalls for 30s or returns None. /usr/sbin/screencapture is Apple's native
         # system utility that captures window ID without stall (~0.2s).
@@ -83,9 +126,14 @@ class PilScreencapper(ScreencapperBase):
                     y2 = round((rect.y2 - outer.y1) * height / outer.height)
                     if x2 > x1 and y2 > y1:
                         cropped = img[y1:y2, x1:x2]
-                        return cv2.cvtColor(cropped, cv2.COLOR_BGR2RGB)
+                        screenshot = cv2.cvtColor(cropped, cv2.COLOR_BGR2RGB)
         except Exception:
             pass
+
+        if not self._mac_window_matches(window_id, outer, rect):
+            return None
+        if screenshot is not None:
+            return screenshot
 
         image_ref = Quartz.CGWindowListCreateImage(
             Quartz.CGRectNull,
@@ -95,10 +143,66 @@ class PilScreencapper(ScreencapperBase):
         )
         if image_ref is None:
             return None
-        # Discard frames captured while window geometry is changing.
-        if self.game_win.window_rect != outer or self.game_win.win_rect != rect:
+        screenshot = self._mac_image_to_rgb(image_ref, rect, outer)
+        return screenshot if self._mac_window_matches(window_id, outer, rect) else None
+
+    def _mac_window_matches(self, window_id: int, outer: Rect, viewport: Rect) -> bool:
+        # Accessibility can report a new content viewport within unchanged Quartz bounds.
+        return (
+            self.game_win.get_hwnd() == window_id
+            and self.game_win.window_rect == outer
+            and self.game_win.win_rect == viewport
+        )
+
+    def _capture_screen_kit(self, window_id: int, outer: Rect) -> Quartz.CGImageRef | None:
+        """Capture a full window image while the caller holds the capture lock."""
+        if time.monotonic() < self._capture_retry_after:
+            return None
+        if ScreenCaptureKit is None or not hasattr(ScreenCaptureKit, 'SCScreenshotManager') or AppKit.NSApp() is None:
             return None
 
+        window_key = (window_id, outer)
+        if self._capture_window != window_key:
+            get_content = ScreenCaptureKit.SCShareableContent.getShareableContentExcludingDesktopWindows_onScreenWindowsOnly_completionHandler_
+            content = self._wait_for_capture(lambda completion: get_content(True, True, completion))
+            window = next(w for w in content.windows() if w.windowID() == window_id)
+            capture_filter = ScreenCaptureKit.SCContentFilter.alloc().initWithDesktopIndependentWindow_(window)
+            scale = capture_filter.pointPixelScale()
+            capture_config = ScreenCaptureKit.SCStreamConfiguration.alloc().init()
+            capture_config.setWidth_(round(outer.width * scale))
+            capture_config.setHeight_(round(outer.height * scale))
+            capture_config.setShowsCursor_(False)
+            capture_config.setIgnoreShadowsSingleWindow_(True)
+            self._capture_window = window_key
+            self._capture_filter = capture_filter
+            self._capture_config = capture_config
+        capture_image = ScreenCaptureKit.SCScreenshotManager.captureImageWithFilter_configuration_completionHandler_
+        return self._wait_for_capture(
+            lambda completion: capture_image(self._capture_filter, self._capture_config, completion)
+        )
+
+    @staticmethod
+    def _wait_for_capture(
+        start: Callable[[Callable[[CaptureResult | None, object], None]], None],
+    ) -> CaptureResult:
+        completed = threading.Event()
+        result: CaptureResult | None = None
+
+        def receive(value: CaptureResult | None, error: object) -> None:
+            nonlocal result
+            if error is None:
+                result = value
+            completed.set()
+
+        start(receive)
+        if not completed.wait(timeout=0.5):
+            raise TimeoutError('ScreenCaptureKit callback timed out')
+        if result is None:
+            raise RuntimeError('ScreenCaptureKit returned no result')
+        return result
+
+    @staticmethod
+    def _mac_image_to_rgb(image_ref: Quartz.CGImageRef, rect: Rect, outer: Rect) -> MatLike | None:
         width = int(Quartz.CGImageGetWidth(image_ref))
         height = int(Quartz.CGImageGetHeight(image_ref))
         if width <= 0 or height <= 0:
@@ -147,6 +251,12 @@ class PilScreencapper(ScreencapperBase):
         )[:, :, :3].copy()
         return screenshot
 
-    def cleanup(self):
-        """PIL不需要清理资源"""
-        pass
+    def _clear_screen_kit_filter(self) -> None:
+        self._capture_window = None
+        self._capture_filter = None
+        self._capture_config = None
+
+    def cleanup(self) -> None:
+        with self._capture_lock:
+            self._clear_screen_kit_filter()
+            self._capture_retry_after = 0

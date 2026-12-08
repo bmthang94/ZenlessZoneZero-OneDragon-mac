@@ -259,22 +259,22 @@ class ZPcController(PcControllerBase):
 
     def _touch_btn_or_action_btn(
             self, touch_action: str, key: str,
-            press: bool, press_time: float | None, release: bool) -> None:
-        """触屏模式下把战斗按钮动作路由到屏幕坐标点击;否则走键盘键。"""
+            press: bool, press_time: float | None, release: bool) -> bool | None:
+        """Return the touch click result, or None for keyboard input or a touch release."""
         if self.touch_ui_enabled:
-            # 屏幕按钮为瞬时触发,只处理点击;press/release 不区分,
-            # 但摇杆按住(_touch_held)或 release 语义时不触发
+            if release:
+                return None
             with self._touch_lock:
-                if not self._touch_held and not release:
-                    self.click(
-                        self.TOUCH_BUTTON_POS[touch_action],
-                        press_time=press_time or 0.1, pc_alt=False)
-            return
+                if self._touch_held:
+                    return False
+                return self.click(
+                    self.TOUCH_BUTTON_POS[touch_action],
+                    press_time=press_time or 0.1, pc_alt=False)
         self._action_btn(key, press, press_time, release)
 
-    def dodge(self, press: bool = False, press_time: float | None = None, release: bool = False) -> None:
-        """闪避"""
-        self._touch_btn_or_action_btn(
+    def dodge(self, press: bool = False, press_time: float | None = None, release: bool = False) -> bool | None:
+        """Dispatch dodge and report the touch click result when applicable."""
+        return self._touch_btn_or_action_btn(
             'dodge', self.action_keys['dodge'], press, press_time, release)
 
     def switch_next(self, press: bool = False, press_time: float | None = None, release: bool = False) -> None:
