@@ -3,7 +3,7 @@ from __future__ import annotations
 import os
 import time
 from concurrent.futures import ThreadPoolExecutor
-from threading import Event
+from threading import Event, Lock
 from typing import TYPE_CHECKING, Any
 
 from one_dragon.base.conditional_operation.atomic_op import AtomicOp
@@ -85,6 +85,8 @@ class AutoBattleOperator(ConditionalOperator):
         self.fallback_attack_enabled: bool = True  # 是否启用兜底普攻
 
         # 停止事件
+        self._lifecycle_lock = Lock()
+        self._pending_start: Event | None = None
         self._stop_event = Event()
         self._periodic_generation: int = 0  # 会话代际计数器
         self._guard_states: set[str] = set()
@@ -182,18 +184,41 @@ class AutoBattleOperator(ConditionalOperator):
         return self._guard_started_at
 
     def start_running_async(self, *, started_at: float | None = None) -> bool:
-        # Direct operator starts also need a lower bound for guarded steps.
-        if self._guard_states and not self.is_running:
-            self._guard_started_at = time.time() if started_at is None else started_at
-        success = ConditionalOperator.start_running_async(self)
-        if success:
-            self._periodic_generation += 1
-            self._stop_event.clear()
-            gen = self._periodic_generation
-            lock_f = _auto_battle_operator_executor.submit(self.operate_periodically, gen)
-            lock_f.add_done_callback(thread_utils.handle_future_result)
+        with self._lifecycle_lock:
+            if self.is_running or self._pending_start is not None:
+                return False
+            if not self._inited:
+                return super().start_running_async()
+            ready = self._pending_start = Event()
+            generation = self._periodic_generation + 1
 
-        return success
+        # Reserve the periodic worker before the scheduler can accept any input.
+        # A stop or a newer start may supersede us during submission.
+        started = False
+
+        def run_when_ready() -> None:
+            ready.wait()
+            if started and generation == self._periodic_generation:
+                self.operate_periodically(generation)
+
+        try:
+            future = _auto_battle_operator_executor.submit(run_when_ready)
+            future.add_done_callback(thread_utils.handle_future_result)
+            with self._lifecycle_lock:
+                if self._pending_start is not ready:
+                    return False
+                if self._guard_states:
+                    self._guard_started_at = time.time() if started_at is None else started_at
+                started = super().start_running_async()
+                if started:
+                    self._periodic_generation = generation
+                    self._stop_event.clear()
+                return started
+        finally:
+            with self._lifecycle_lock:
+                if self._pending_start is ready:
+                    self._pending_start = None
+            ready.set()
 
     def operate_periodically(self, generation: int) -> None:
         """
@@ -256,8 +281,11 @@ class AutoBattleOperator(ConditionalOperator):
         """
         停止执行
         """
-        self._stop_event.set()
-        ConditionalOperator.stop_running(self)
+        with self._lifecycle_lock:
+            self._pending_start = None
+            self._periodic_generation += 1
+            self._stop_event.set()
+        super().stop_running()
 
     @staticmethod
     def after_app_shutdown() -> None:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Event, Thread
 from types import SimpleNamespace
@@ -19,6 +20,7 @@ from zzz_od.application.battle_assistant.combo_editor.capabilities import (
 )
 from zzz_od.application.battle_assistant.combo_editor.model import Rule, Step
 from zzz_od.application.battle_assistant.combo_editor.rules import compile_rules
+from zzz_od.auto_battle import auto_battle_operator
 from zzz_od.auto_battle.auto_battle_context import AutoBattleContext
 from zzz_od.auto_battle.auto_battle_operator import AutoBattleOperator
 from zzz_od.game_data.agent import AgentEnum
@@ -345,3 +347,209 @@ def test_leaf_matched_on_prediction_requires_the_same_observed_front(
     assert session.calls == (
         ['basic', 'special', 'basic'] if observed == 'velina' else ['basic', 'basic']
     )
+
+
+@pytest.mark.parametrize('release_fails', [False, True])
+@pytest.mark.parametrize('secondary', [None, 'audio', 'move_w'])
+def test_stop_releases_each_input_once_even_on_failure(
+    session: Session, secondary: str | None, release_fails: bool
+) -> None:
+    battle = session.battle
+    del battle.normal_attack, battle.special_attack, battle._release_keys
+    held = Event()
+    events: list[str] = []
+    release_error = RuntimeError('release failed')
+    cleanup_error = RuntimeError('cleanup failed')
+
+    def record(name: str) -> None:
+        events.append(name)
+        if release_fails and name == 'normal_attack':
+            raise release_error
+        if name == secondary:
+            raise cleanup_error
+
+    class Inputs:
+        def __getattr__(self, name: str) -> Any:
+            def attempt(press: bool, press_time: float | None, release: bool) -> None:
+                if release:
+                    record(name)
+                else:
+                    assert name == 'normal_attack' and press
+                    events.append('hold')
+                    held.set()
+
+            return attempt
+
+    battle.ctx.controller = Inputs()
+    battle.dodge_context.stop_context = lambda: record('audio')
+    op = session.load(
+        [
+            Step('wait', 0.01),
+            Step('basic', 3, condition='special_ready'),
+            Step('special'),
+        ],
+        trigger=True,
+    )
+    battle.resume_auto_battle()
+    assert session.observe('remielle', 'remielle')
+    session.trigger()
+    assert held.wait(2)
+    if release_fails or secondary:
+        with pytest.raises((RuntimeError, ExceptionGroup)) as caught:
+            battle.stop_auto_battle()
+        if release_fails and secondary:
+            assert isinstance(caught.value, ExceptionGroup)
+            assert caught.value.exceptions == (release_error, cleanup_error)
+        else:
+            assert caught.value is (release_error if release_fails else cleanup_error)
+    else:
+        battle.stop_auto_battle()
+    assert not op.is_running and op.running_executor_cnt.get() == 0
+    assert events[:3] == ['hold', 'normal_attack', 'audio']
+    assert events[-1] == 'chain_right'
+    assert len(events) == len(set(events)) == 17
+
+
+@pytest.mark.parametrize('resume', [False, True])
+@pytest.mark.parametrize('trigger', [False, True])
+def test_rejected_periodic_submission_never_enables_dispatch(
+    session: Session, monkeypatch: pytest.MonkeyPatch, resume: bool, trigger: bool
+) -> None:
+    battle = session.battle
+    op = session.load([Step('basic')], trigger=trigger)
+    launch = battle.resume_auto_battle if resume else battle.start_auto_battle
+    starts: list[str] = []
+    battle.start_context_async = lambda: starts.append('audio')
+    rejected = ThreadPoolExecutor(max_workers=1)
+    rejected.shutdown()
+    with monkeypatch.context() as patch:
+        patch.setattr(auto_battle_operator, '_auto_battle_operator_executor', rejected)
+        with pytest.raises(RuntimeError, match='shutdown'):
+            launch()
+    assert not op.is_running
+    assert op.running_executor_cnt.get() == 0
+    assert not starts
+    session.observe('remielle', None)
+    if trigger:
+        op._trigger_scene(CHAIN)
+    assert not session.done.wait(0.05)
+
+    launch()
+    launch()
+    assert not op.start_running_async()
+    assert starts == ['audio']
+    assert op.is_running
+    session.observe('remielle', None)
+    if trigger:
+        session.trigger()
+    assert session.done.wait(2)
+    assert session.calls == ['basic']
+
+
+@pytest.mark.parametrize('reject', [False, True])
+def test_delayed_periodic_submission_cannot_replace_or_stop_a_new_run(
+    session: Session, monkeypatch: pytest.MonkeyPatch, reject: bool
+) -> None:
+    op = session.load([Step('basic')], trigger=True)
+    assert session.observe('remielle', None)
+    entered, finish = Event(), Event()
+    pool = auto_battle_operator._auto_battle_operator_executor
+    periodic_calls: list[int] = []
+    ran = Event()
+
+    def periodic(generation: int) -> None:
+        periodic_calls.append(generation)
+        ran.set()
+
+    op.operate_periodically = periodic
+
+    def delayed_submit(*args: Any) -> Any:
+        entered.set()
+        assert finish.wait(2)
+        if reject:
+            raise RuntimeError('periodic rejected')
+        return pool.submit(*args)
+
+    with ThreadPoolExecutor(max_workers=1) as caller:
+        try:
+            with monkeypatch.context() as patch:
+                patch.setattr(
+                    auto_battle_operator,
+                    '_auto_battle_operator_executor',
+                    SimpleNamespace(submit=delayed_submit),
+                )
+                old = caller.submit(op.start_running_async)
+                assert entered.wait(1)
+
+            assert not op.start_running_async()
+            op._trigger_scene(CHAIN)
+            assert not session.done.wait(0.05)
+            op.stop_running()
+            assert op.start_running_async()
+            current = op._periodic_generation
+        finally:
+            finish.set()
+        if reject:
+            with pytest.raises(RuntimeError, match='periodic rejected'):
+                old.result(timeout=1)
+        else:
+            assert old.result(timeout=1) is False
+    assert op.is_running and op._periodic_generation == current
+    session.trigger()
+    assert session.done.wait(1)
+    assert session.calls == ['basic']
+    assert ran.wait(1) and periodic_calls == [current]
+
+
+def test_normal_scheduler_rejection_releases_periodic_worker(
+    session: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from one_dragon.base.conditional_operation import operator
+
+    op = session.load([Step('basic')])
+    periodic_calls: list[int] = []
+    op.operate_periodically = periodic_calls.append
+    closed = ThreadPoolExecutor(max_workers=1)
+    closed.shutdown()
+    with ThreadPoolExecutor(max_workers=1) as periodic:
+        monkeypatch.setattr(
+            auto_battle_operator, '_auto_battle_operator_executor', periodic
+        )
+        with monkeypatch.context() as patch:
+            patch.setattr(operator, '_od_conditional_op_executor', closed)
+            with pytest.raises(RuntimeError, match='shutdown'):
+                op.start_running_async()
+        periodic.submit(lambda: None).result(timeout=1)
+        assert not periodic_calls and not op.is_running
+        assert op.start_running_async()
+        periodic.submit(lambda: None).result(timeout=1)
+        assert periodic_calls == [op._periodic_generation]
+
+
+def test_resume_and_duplicate_stop_during_context_cleanup(session: Session) -> None:
+    battle = session.battle
+    op = session.load([Step('basic')], trigger=True)
+    entered, finish = Event(), Event()
+    cleanups: list[str] = []
+
+    def cleanup() -> None:
+        cleanups.append('audio')
+        if len(cleanups) == 1:
+            entered.set()
+            assert finish.wait(2)
+
+    battle.stop_context = cleanup
+    battle.start_auto_battle()
+    with ThreadPoolExecutor(max_workers=1) as caller:
+        stopped = caller.submit(battle.stop_auto_battle)
+        try:
+            assert entered.wait(1)
+            battle.resume_auto_battle()
+            assert not op.is_running
+            battle.stop_auto_battle()
+            assert cleanups == ['audio']
+        finally:
+            finish.set()
+        stopped.result(timeout=1)
+    battle.resume_auto_battle()
+    assert op.is_running

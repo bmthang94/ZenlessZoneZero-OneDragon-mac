@@ -3,6 +3,7 @@ from __future__ import annotations
 import threading
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
+from functools import partial
 from typing import TYPE_CHECKING
 
 import cv2
@@ -74,6 +75,20 @@ class _BattleRecords(AutoBattleStateRecordService):
             super().batch_update_states(state_records)
 
 
+def _cleanup(*actions: Callable[[], None]) -> None:
+    """Attempt each cleanup once and report every failure in order."""
+    errors: list[Exception] = []
+    for action in actions:
+        try:
+            action()
+        except Exception as exc:
+            errors.append(exc)
+    if len(errors) == 1:
+        raise errors[0]
+    if errors:
+        raise ExceptionGroup('Auto Battle cleanup failed', errors)
+
+
 class AutoBattleContext:
 
     def __init__(self, ctx: ZContext):
@@ -85,6 +100,8 @@ class AutoBattleContext:
         self.atomic_op_factory: AtomicOpFactory = AtomicOpFactory(self)
         self.state_record_service: _BattleRecords = _BattleRecords()
 
+        self._cleanup_lock = threading.Lock()
+        self._released_inputs: set[Callable[..., None]] = set()
         self.auto_op: AutoBattleOperator | None = None
         self._op_cache: dict[str, AutoBattleOperator] = {}  # 缓存自动战斗配置
         self._verified_selection: tuple[
@@ -218,13 +235,14 @@ class AutoBattleContext:
         service = self.state_record_service
         with service.session_lock:
             op = self.auto_op
-            if op is None or op.is_running:
+            if op is None or op.is_running or self._cleanup_lock.locked():
                 return
             if not resume:
                 self.auto_ultimate_enabled = True
                 self.init_battle_context()
             service.started_at = time.time()
             self.clear_all_states()
+            self._released_inputs.clear()
             started = op.start_running_async(started_at=service.started_at)
         if started:
             self.start_context_async()
@@ -255,9 +273,16 @@ class AutoBattleContext:
         Returns:
             None
         """
-        if self.auto_op is not None:
-            self.auto_op.stop_running()
-        self.stop_context()
+        # The scheduler can finish before audio and remaining keys are released.
+        if not self._cleanup_lock.acquire(blocking=False):
+            return
+        try:
+            if self.auto_op is None:
+                self.stop_context()
+            else:
+                _cleanup(self.auto_op.stop_running, self.stop_context)
+        finally:
+            self._cleanup_lock.release()
 
     def init_battle_context(
             self,
@@ -315,6 +340,13 @@ class AutoBattleContext:
         self.dodge_context.after_app_shutdown()
         self.target_context.after_app_shutdown()
 
+    def _note_input(self, action: Callable[..., None], release: bool) -> None:
+        # An interrupted hold owns its release even when the controller raises.
+        if release:
+            self._released_inputs.add(action)
+        else:
+            self._released_inputs.discard(action)
+
     def dodge(self, press: bool = False, press_time: float | None = None, release: bool = False) -> None:
         if press:
             e = BattleStateEnum.BTN_DODGE.value + '-按下'
@@ -323,6 +355,7 @@ class AutoBattleContext:
         else:
             e = BattleStateEnum.BTN_DODGE.value
 
+        self._note_input(self.dodge, release)
         dispatched = self.ctx.controller.dodge(press=press, press_time=press_time, release=release)
         if dispatched is False:
             return
@@ -350,6 +383,7 @@ class AutoBattleContext:
             self.agent_context.switch_next_agent(time.time(), False, check_agent=True)
             if update_agent else []
         )
+        self._note_input(self.switch_next, release)
         self.ctx.controller.switch_next(press=press, press_time=press_time, release=release)
         self.state_record_service.batch_update_states([StateRecord(e, time.time()), *agent_records])
         self._emit_debug_action(e)
@@ -374,6 +408,7 @@ class AutoBattleContext:
             self.agent_context.switch_prev_agent(time.time(), False, check_agent=True)
             if update_agent else []
         )
+        self._note_input(self.switch_prev, release)
         self.ctx.controller.switch_prev(press=press, press_time=press_time, release=release)
         self.state_record_service.batch_update_states([StateRecord(e, time.time()), *agent_records])
         self._emit_debug_action(e)
@@ -386,6 +421,7 @@ class AutoBattleContext:
         else:
             e = BattleStateEnum.BTN_SWITCH_BACKUP.value
 
+        self._note_input(self.switch_backup, release)
         self.ctx.controller.switch_backup(press=press, press_time=press_time, release=release)
         finish_time = time.time()
         self.state_record_service.update_state(StateRecord(e, finish_time))
@@ -399,6 +435,7 @@ class AutoBattleContext:
         else:
             e = BattleStateEnum.BTN_SWITCH_NORMAL_ATTACK.value
 
+        self._note_input(self.normal_attack, release)
         self.ctx.controller.normal_attack(press=press, press_time=press_time, release=release)
         finish_time = time.time()
         self.state_record_service.update_state(StateRecord(e, finish_time))
@@ -412,6 +449,7 @@ class AutoBattleContext:
         else:
             e = BattleStateEnum.BTN_SWITCH_SPECIAL_ATTACK.value
 
+        self._note_input(self.special_attack, release)
         self.ctx.controller.special_attack(press=press, press_time=press_time, release=release)
         finish_time = time.time()
         self.state_record_service.update_state(StateRecord(e, finish_time))
@@ -425,6 +463,7 @@ class AutoBattleContext:
         else:
             e = BattleStateEnum.BTN_ULTIMATE.value
 
+        self._note_input(self.ultimate, release)
         self.ctx.controller.ultimate(press=press, press_time=press_time, release=release)
         finish_time = time.time()
         self.state_record_service.update_state(StateRecord(e, finish_time))
@@ -442,6 +481,7 @@ class AutoBattleContext:
             update_agent = True
 
         start_time = time.time()
+        self._note_input(self.chain_left, release)
         self.ctx.controller.chain_left(press=press, press_time=press_time, release=release)
 
         finish_time = time.time()
@@ -467,6 +507,7 @@ class AutoBattleContext:
             update_agent = True
 
         start_time = time.time()
+        self._note_input(self.chain_right, release)
         self.ctx.controller.chain_right(press=press, press_time=press_time, release=release)
 
         finish_time = time.time()
@@ -501,6 +542,7 @@ class AutoBattleContext:
         else:
             e = BattleStateEnum.BTN_MOVE_W.value
 
+        self._note_input(self.move_w, release)
         self.ctx.controller.move_w(press=press, press_time=press_time, release=release)
         finish_time = time.time()
         self.state_record_service.update_state(StateRecord(e, finish_time))
@@ -513,6 +555,7 @@ class AutoBattleContext:
         else:
             e = BattleStateEnum.BTN_MOVE_S.value
 
+        self._note_input(self.move_s, release)
         self.ctx.controller.move_s(press=press, press_time=press_time, release=release)
         finish_time = time.time()
         self.state_record_service.update_state(StateRecord(e, finish_time))
@@ -525,6 +568,7 @@ class AutoBattleContext:
         else:
             e = BattleStateEnum.BTN_MOVE_A.value
 
+        self._note_input(self.move_a, release)
         self.ctx.controller.move_a(press=press, press_time=press_time, release=release)
         finish_time = time.time()
         self.state_record_service.update_state(StateRecord(e, finish_time))
@@ -537,6 +581,7 @@ class AutoBattleContext:
         else:
             e = BattleStateEnum.BTN_MOVE_D.value
 
+        self._note_input(self.move_d, release)
         self.ctx.controller.move_d(press=press, press_time=press_time, release=release)
         finish_time = time.time()
         self.state_record_service.update_state(StateRecord(e, finish_time))
@@ -549,6 +594,7 @@ class AutoBattleContext:
         else:
             e = BattleStateEnum.BTN_LOCK.value
 
+        self._note_input(self.lock, release)
         self.ctx.controller.lock(press=press, press_time=press_time, release=release)
         finish_time = time.time()
         self.state_record_service.update_state(StateRecord(e, finish_time))
@@ -561,6 +607,7 @@ class AutoBattleContext:
         else:
             e = BattleStateEnum.BTN_CHAIN_CANCEL.value
 
+        self._note_input(self.chain_cancel, release)
         self.ctx.controller.chain_cancel(press=press, press_time=press_time, release=release)
         finish_time = time.time()
         self.state_record_service.update_state(StateRecord(e, finish_time))
@@ -1259,28 +1306,24 @@ class AutoBattleContext:
         暂停上下文
         :return:
         """
-        self.dodge_context.stop_context()
-
         log.info(gt('松开所有按键', model='log'))
-        self._release_keys()
-        self.switch_next(release=True)
-        self.switch_prev(release=True)
-        self.switch_backup(release=True)
-        self.lock(release=True)
-        self.ultimate(release=True)
-        self.chain_cancel(release=True)
-        self.chain_left(release=True)
-        self.chain_right(release=True)
+        buttons = (
+            *self._switch_release_buttons(),
+            self.switch_next, self.switch_prev, self.switch_backup, self.lock,
+            self.ultimate, self.chain_cancel, self.chain_left, self.chain_right,
+        )
+        _cleanup(
+            self.dodge_context.stop_context,
+            *(partial(button, release=True) for button in buttons if button not in self._released_inputs),
+        )
+
+    def _switch_release_buttons(self) -> tuple[Callable[..., None], ...]:
+        return (
+            self.dodge, self.normal_attack, self.special_attack,
+            self.move_w, self.move_s, self.move_a, self.move_d,
+        )
 
     def _release_keys(self) -> None:
-        """
-        松开可能影响下一个角色的按键，避免按键冲突（系统只能同时按下3个按键）
-        :return:
-        """
-        self.dodge(release=True)
-        self.normal_attack(release=True)
-        self.special_attack(release=True)
-        self.move_w(release=True)
-        self.move_s(release=True)
-        self.move_a(release=True)
-        self.move_d(release=True)
+        """Release buttons that can conflict with a switch."""
+        for button in self._switch_release_buttons():
+            button(release=True)
