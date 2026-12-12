@@ -17,6 +17,8 @@ import pytest
 import yaml
 
 from one_dragon.base.conditional_operation.loader import ConditionalOperatorLoader
+from one_dragon.base.conditional_operation.operation_executor import OperationExecutor
+from one_dragon.base.conditional_operation.state_recorder import StateRecord
 from one_dragon.utils import os_utils
 from zzz_od.application.battle_assistant.auto_battle_config import (
     get_auto_battle_op_config_list,
@@ -161,7 +163,9 @@ def test_templates_remain_references_and_follow_native_precedence(
     draft['scenes'][0]['handlers'] = [{'state_template': 'Team'}]
     write(presets / 'Original.sample.yml', draft)
     write(presets / 'Original.merged.yml', compiled())
-    imported = load_draft('Original')
+    with pytest.raises(storage.SourceChoiceRequired):
+        load_draft('Original')
+    imported = load_draft('Original', choice='source')
     assert imported == draft
     assert save_new('Copy', imported) == 'Copy'
     assert load_draft('Copy') == draft
@@ -357,3 +361,175 @@ def test_new_source_during_publish_cancels_copy(
     with pytest.raises(ValueError, match='source changed'):
         save_new('Edited', draft)
     assert list(presets.iterdir()) == [source]
+
+
+def single_action(action: str) -> dict[str, Any]:
+    return compile_preset(
+        ['remielle'], {'Hit': [Step(action)]}, [Rule('remielle', 'Hit')]
+    )
+
+
+@pytest.mark.parametrize('merged', [False, True])
+@pytest.mark.parametrize('suffix', ['.yml', '.sample.yml'])
+def test_divergent_variants_require_choice(
+    presets: Path, merged: bool, suffix: str
+) -> None:
+    source = single_action('basic')
+    combined = single_action('special')
+    write(presets / 'X.sample.yml', combined)
+    write(presets / f'X{suffix}', source)
+    write(presets / 'X.merged.yml', combined)
+    originals = {path: path.read_bytes() for path in presets.iterdir()}
+    with pytest.raises(ValueError, match='differ'):
+        load_draft('X')
+    with pytest.raises(storage.SourceChoiceRequired) as error:
+        load_draft('X', use_merged_file=merged)
+    info = error.value.sources
+    assert info.use_merged_file is merged
+    assert info.source_file == f'X{suffix}'
+    assert info.merged_file == 'X.merged.yml'
+    assert info.active_file == (info.merged_file if merged else info.source_file)
+    draft = load_draft('X', use_merged_file=merged, choice='active')
+    assert draft.sources == info
+    assert draft.filename == info.active_file
+    assert draft == ConditionalOperatorLoader.load_yaml_config(
+        ['auto_battle'], 'X', merged
+    )
+    assert load_draft('X', use_merged_file=merged, choice='source') == source
+    assert load_draft('X', use_merged_file=merged, choice='merged') == combined
+    save_new('Copy', deepcopy(draft))
+    check_selection('Copy', combined if merged else source)
+    assert all(path.read_bytes() == content for path, content in originals.items())
+    sibling = info.source_file if merged else info.merged_file
+    (presets / sibling).write_bytes(b'{}')
+    with pytest.raises(ValueError, match='source changed'):
+        save_new('Stale', draft.copy())
+
+
+def test_equivalent_templates_keep_references_and_track_dependencies(
+    presets: Path,
+) -> None:
+    source = single_action('basic')
+    combined = deepcopy(source)
+    combined.update(author='Different', check_agent_interval=0.5)
+    handler = source['scenes'][0]['handlers'][0]
+    template = presets.parent / 'auto_battle_operation/Hit.sample.yml'
+    write(template, {'operations': handler['operations']})
+    handler['operations'] = [{'operation_template': 'Hit'}]
+    write(presets / 'X.sample.yml', source)
+    write(presets / 'X.merged.yml', combined)
+    draft = load_draft('X')
+    assert draft == source
+    assert draft.filename == 'X.sample.yml'
+    assert draft.sources.active_file == 'X.merged.yml'
+    assert load_draft('X', choice='active') == combined
+    write(template.with_name('Hit.yml'), {'operations': [{'op_name': '按键-特殊攻击'}]})
+    with pytest.raises(ValueError, match='source changed'):
+        save_new('Stale', draft)
+    with pytest.raises(storage.SourceChoiceRequired):
+        load_draft('X')
+
+
+@pytest.mark.parametrize(
+    'key,value',
+    [
+        ('fallback_attack_enabled', True),
+        ('auto_turn_interval', 1),
+        ('check_agent_interval', 0.25),
+        ('team_list', [['蕾米埃尔', '维琳娜']]),
+    ],
+)
+def test_operational_difference_requires_choice(
+    presets: Path, key: str, value: Any
+) -> None:
+    data = single_action('basic')
+    write(presets / 'X.yml', data)
+    write(presets / 'X.merged.yml', {**data, key: value})
+    with pytest.raises(ValueError, match='differ'):
+        load_draft('X')
+
+
+def test_merged_only_never_imports_fallback(presets: Path) -> None:
+    data = single_action('basic')
+    write(presets / 'X.merged.yml', data)
+    write(presets / '全配队通用.yml', single_action('special'))
+    assert load_draft('X') == data
+    for choice in (None, 'active', 'source'):
+        with pytest.raises(storage.SourceChoiceRequired) as error:
+            load_draft('X', use_merged_file=False, choice=choice)
+        assert error.value.sources.active_file is None
+        assert error.value.sources.source_file is None
+        assert error.value.sources.merged_file == 'X.merged.yml'
+    assert load_draft('X', use_merged_file=False, choice='merged') == data
+
+
+@pytest.mark.parametrize('merged', [True, False])
+def test_same_context_dispatch_after_missing_preset_is_saved(
+    presets: Path, monkeypatch: pytest.MonkeyPatch, merged: bool
+) -> None:
+    write(presets / '全配队通用.yml', single_action('special'))
+    ctx = SimpleNamespace(
+        battle_assistant_config=SimpleNamespace(use_merged_file=merged)
+    )
+    battle = AutoBattleContext(cast('ZContext', ctx))
+    ctx.auto_battle_context = battle
+    # Skip model loading and updates to shared detector intervals.
+    for detector in (battle.dodge_context, battle.target_context):
+        monkeypatch.setattr(detector, 'init_auto_op', lambda auto_op: None)
+    calls = []
+    battle.normal_attack = lambda **_: calls.append('basic')
+    battle.special_attack = lambda **_: calls.append('special')
+
+    def dispatch(name: str) -> AutoBattleOperator:
+        battle.init_auto_op(name)
+        op = battle.auto_op
+        assert op is not None
+        now = 1_800_000_000.0
+        battle.state_record_service.update_state(StateRecord('前台-蕾米埃尔', now))
+        match = op.normal_scene.match_execution(now)
+        assert OperationExecutor(match.op_list, now).run_async().result(timeout=3)
+        return op
+
+    try:
+        fallback = dispatch('New')
+        assert fallback.get_template_name() == '全配队通用'
+        save_new('New', single_action('basic'))
+        assert battle.auto_op is fallback
+        actual = dispatch('New')
+        assert actual.get_template_name() == 'New'
+        assert calls == ['special', 'basic']
+        if merged:
+            assert dispatch('New') is actual
+            assert dispatch('全配队通用') is fallback
+    finally:
+        for operator in list(battle.state_record_service.op_list):
+            operator.dispose()
+
+
+def test_explicit_choice_validates_the_selected_original(presets: Path) -> None:
+    source = single_action('basic')
+    combined = single_action('special')
+    combined['scenes'][0]['handlers'][0]['unsupported'] = True
+    write(presets / 'X.yml', source)
+    write(presets / 'X.merged.yml', combined)
+    draft = load_draft('X', choice='active').copy()
+    assert draft.filename == 'X.merged.yml'
+    del draft['scenes'][0]['handlers'][0]['unsupported']
+    with pytest.raises(ValueError, match='unsupported'):
+        save_new('Invalid', draft)
+    assert not (presets / 'Invalid.yml').exists()
+    editable = load_draft('X', choice='source')
+    save_new('Copy', editable)
+    assert load_draft('Copy') == source
+
+
+def test_source_mode_tracks_new_merged_sibling(presets: Path) -> None:
+    write(presets / 'X.yml', single_action('basic'))
+    draft = load_draft('X', use_merged_file=False)
+    assert draft.sources.active_file == draft.filename == 'X.yml'
+    assert draft.sources.merged_file is None
+    with pytest.raises(storage.SourceChoiceRequired):
+        load_draft('X', choice='merged')
+    write(presets / 'X.merged.yml', single_action('special'))
+    with pytest.raises(ValueError, match='source changed'):
+        save_new('Stale', draft)

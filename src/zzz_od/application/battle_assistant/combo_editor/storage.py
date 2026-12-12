@@ -8,9 +8,10 @@ import subprocess
 import sys
 import tempfile
 import unicodedata
+from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 from uuid import uuid4
 
 import yaml
@@ -27,14 +28,8 @@ _TEMPLATES = {
     'operation_template': 'auto_battle_operation',
 }
 _SUFFIXES = ('.merged.yml', '.sample.yml', '.yml')
-_DOCUMENT_FIELDS = {
-    'author',
-    'homepage',
-    'thanks',
-    'version',
-    'introduction',
+_OPERATIONAL_FIELDS = {
     'team_list',
-    'scenes',
     'check_dodge_interval',
     'check_agent_interval',
     'check_chain_interval',
@@ -45,26 +40,68 @@ _DOCUMENT_FIELDS = {
     'auto_lock_interval',
     'auto_turn_interval',
     'fallback_attack_enabled',
+}
+_DOCUMENT_FIELDS = _OPERATIONAL_FIELDS | {
+    'author',
+    'homepage',
+    'thanks',
+    'version',
+    'introduction',
     'combo_editor',
+    'scenes',
 }
 
 
-class _Draft(dict[str, Any]):
+@dataclass(frozen=True)
+class PresetSources:
+    """Filenames for the current mode and the two editable alternatives."""
+
+    use_merged_file: bool
+    source_file: str | None
+    merged_file: str | None
+
+    @property
+    def active_file(self) -> str | None:
+        return (self.merged_file if self.use_merged_file else None) or self.source_file
+
+
+class SourceChoiceRequired(ValueError):
+    """The caller must show the available files before retrying with a choice."""
+
+    def __init__(self, sources: PresetSources, message: str) -> None:
+        super().__init__(message)
+        self.sources: PresetSources = sources
+
+
+class Draft(dict[str, Any]):
     """Carry provenance across edits without adding fields to the native mapping."""
 
     def __init__(
-        self, data: dict[str, Any], name: str, files: dict[Path, bytes]
+        self,
+        data: dict[str, Any],
+        name: str,
+        sources: PresetSources,
+        files: dict[Path, bytes],
+        documents: tuple[Path, ...],
     ) -> None:
         super().__init__(data)
         self.name: str = name
+        self.sources: PresetSources = sources
+        self.filename: str = documents[0].name
         self.files: dict[Path, bytes] = files
-        self.original: bytes = next(iter(files.values()))
+        self.documents: tuple[Path, ...] = documents
+        self.original: bytes = files[documents[0]]
 
-    def copy(self) -> _Draft:
-        return _Draft(self, self.name, self.files)
+    def copy(self) -> Draft:
+        return Draft(self, self.name, self.sources, self.files, self.documents)
 
     def check_source(self) -> None:
-        if _load(self.name).files != self.files:
+        files = _variants(self.name)
+        for path in self.documents:
+            if files.get(path) != self.files[path]:
+                raise ValueError('The source changed. Reopen the preset before saving.')
+            files.update(_templates(_parse(files[path])))
+        if files != self.files:
             raise ValueError('The source changed. Reopen the preset before saving.')
 
 
@@ -166,27 +203,90 @@ def _templates(data: dict[str, Any]) -> dict[Path, bytes]:
     return files
 
 
-def _load(name: str) -> _Draft:
+def _variants(name: str) -> dict[Path, bytes]:
     _check_name(name)
     directory = _directory(_PRESETS)
     files = {}
-    # Prefer editable source over generated output. Track both modes for stale edits.
-    for suffix in ('.yml', '.sample.yml', '.merged.yml'):
+    for suffix in _SUFFIXES:
         path = directory / f'{name}{suffix}'
         if path.exists() or path.is_symlink():
             files[path] = _read(path)
-    if not files:
-        raise ValueError(f'Preset {name!r} is missing. Refresh the preset list.')
-    source = next(iter(files))
-    data = _parse(files[source])
-    files.update(_templates(data))
-    return _Draft(data, name, files)
+    return files
 
 
-def load_draft(name: str) -> dict[str, Any]:
-    """Return the unexpanded document. Use deepcopy to keep its source checks."""
+def _behavior(name: str, data: dict[str, Any], merged: bool) -> dict[str, Any]:
+    """Use native defaults without initializing or registering an operator."""
+    from zzz_od.application.battle_assistant.combo_editor.rules import expand_preset
+    from zzz_od.auto_battle.auto_battle_context import AutoBattleContext
+    from zzz_od.auto_battle.auto_battle_operator import AutoBattleOperator
+
+    _check_document(data)
+    battle = AutoBattleContext(cast('ZContext', SimpleNamespace()))
+    operator = AutoBattleOperator(battle, _PRESETS, name, read_from_merged=merged)
+    if operator.get_template_name() != name:
+        raise ValueError('The operator selected a fallback preset.')
+    operator.load_other_info(data)
+    return {
+        'scenes': expand_preset(data)['scenes'],
+        **{key: getattr(operator, key) for key in _OPERATIONAL_FIELDS},
+    }
+
+
+def load_draft(
+    name: str,
+    *,
+    use_merged_file: bool = True,
+    choice: Literal['active', 'source', 'merged'] | None = None,
+) -> Draft:
+    """Keep equivalent source references. Pass the current Auto Battle setting.
+
+    On SourceChoiceRequired show the filenames and retry with an explicit choice.
+    Use deepcopy to retain checks for every sibling and compared template.
+    """
     try:
-        return _load(name)
+        files = _variants(name)
+        if not files:
+            raise ValueError(f'Preset {name!r} is missing. Refresh the preset list.')
+        directory = _directory(_PRESETS)
+        plain = directory / f'{name}.yml'
+        source = plain if plain in files else directory / f'{name}.sample.yml'
+        merged = directory / f'{name}.merged.yml'
+        sources = PresetSources(
+            use_merged_file,
+            source.name if source in files else None,
+            merged.name if merged in files else None,
+        )
+        options = {
+            'active': sources.active_file,
+            'source': sources.source_file,
+            'merged': sources.merged_file,
+        }
+        filename = options.get('active' if choice is None else choice)
+        if filename is None:
+            raise SourceChoiceRequired(
+                sources,
+                f'{name!r} is unavailable in the requested mode. Choose an available file.',
+            )
+
+        if choice is None and source in files and merged in files:
+            try:
+                data = _parse(files[source])
+                other = _parse(files[merged])
+                files.update(_templates(data))
+                if data != other:
+                    files.update(_templates(other))
+                    if _behavior(name, data, False) != _behavior(name, other, True):
+                        raise ValueError('The expanded scenes or settings differ.')
+            except (ValueError, OSError, yaml.YAMLError, RecursionError) as exc:
+                raise SourceChoiceRequired(
+                    sources, f'Choose {source.name} or {merged.name}. {exc}'
+                ) from exc
+            return Draft(data, name, sources, files, (source, merged))
+
+        selected = directory / filename
+        data = _parse(files[selected])
+        files.update(_templates(data))
+        return Draft(data, name, sources, files, (selected,))
     except (OSError, yaml.YAMLError, RecursionError) as exc:
         raise ValueError(
             f'Cannot open preset {name!r}. Check its YAML and files: {exc}'
@@ -333,7 +433,7 @@ def _publish(
     staging = f'.{uuid4().hex}.tmp'
 
     def check_dependencies() -> None:
-        if isinstance(draft, _Draft):
+        if isinstance(draft, Draft):
             draft.check_source()
         if _templates(data) != files:
             raise ValueError('A template changed. Reopen the preset before saving.')
@@ -410,7 +510,7 @@ def save_new(name: str, draft: dict[str, Any]) -> str:
         files = _templates(data)
         original = None
         validation_files = files.copy()
-        if isinstance(draft, _Draft):
+        if isinstance(draft, Draft):
             draft.check_source()
             original = draft.original
             validation_files.update(_templates(_parse(original)))

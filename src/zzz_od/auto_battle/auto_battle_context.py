@@ -112,21 +112,25 @@ class AutoBattleContext:
         key = f'{sub_dir}-{op_name}'
         # 只有是从合并文件读取 才使用缓存
         read_from_merged = self.ctx.battle_assistant_config.use_merged_file
-        if read_from_merged and key in self._op_cache:
-            self.auto_op = self._op_cache[key]
-        else:
-            self.auto_op = AutoBattleOperator(
+        cached = self._op_cache.get(key) if read_from_merged else None
+        if cached is None:
+            candidate = AutoBattleOperator(
                 ctx=self,
                 sub_dir=sub_dir,
                 template_name=op_name,
                 read_from_merged=read_from_merged,
             )
-            success, msg = self.auto_op.init_before_running()
-            if not success:
-                raise Exception(msg)
-
-        if read_from_merged and key not in self._op_cache:
-            self._op_cache[key] = self.auto_op
+            # A missing preset can be published later. Cache only the resolved name.
+            key = f'{sub_dir}-{candidate.get_template_name()}'
+            cached = self._op_cache.get(key) if read_from_merged else None
+            if cached is None:
+                success, msg = candidate.init_before_running()
+                if not success:
+                    raise Exception(msg)
+                cached = candidate
+                if read_from_merged:
+                    self._op_cache[key] = cached
+        self.auto_op = cached
 
         # 识别间隔
         self._check_chain_interval = self.auto_op.check_chain_interval
