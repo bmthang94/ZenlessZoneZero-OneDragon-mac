@@ -231,9 +231,8 @@ class AtomicConditionalStep(AtomicOp):
                     try:
                         self._release()
                     except Exception as exc:
-                        # Stop may be waiting for a release already in progress.
-                        if self._cancelled.is_set():
-                            self._release_error = exc
+                        # Stop can arrive before the worker publishes its failure.
+                        self._release_error = exc
                         raise
         self._cancelled.wait(delay)
         return True

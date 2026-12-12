@@ -304,3 +304,88 @@ def test_rejected_preemption_cannot_leave_a_phantom_owner(
     runtime.signal(START)
     assert runtime.finished.wait(1)
     assert runtime.calls == ['hold', 'release', 'suffix']
+
+
+def test_failure_blocks_preemption_before_worker_future_is_done(
+    runtime: Runtime, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    failure = RuntimeError('automatic release failed')
+    failed, publish, published = Event(), Event(), Event()
+    set_exception = Future.set_exception
+
+    def pause(future: Future[object], error: BaseException) -> None:
+        if error is failure and not failed.is_set():
+            failed.set()
+            assert publish.wait(2)
+            set_exception(future, error)
+            published.set()
+        else:
+            set_exception(future, error)
+
+    def attack(
+        press: bool = False, press_time: float | None = None, release: bool = False
+    ) -> None:
+        runtime.attack(press, press_time, release)
+        if release:
+            raise failure
+
+    runtime.battle.normal_attack = attack
+    op = runtime.load(guard({**BASIC, 'way': '按下', 'press': 0.01}, SPECIAL))
+    monkeypatch.setattr(Future, 'set_exception', pause)
+    assert op.start_running_async()
+    runtime.signal(SPECIAL)
+    runtime.signal(START)
+    try:
+        assert failed.wait(1)
+        step = op.running_executor._current_op
+        with pytest.raises(RuntimeError, match='automatic release failed'):
+            op._trigger_scene(INTERRUPT)
+        step.stop()
+        assert not op.is_running
+        assert op.running_executor is None
+        assert op.running_executor_cnt.get() == 0
+        assert runtime.calls == ['hold', 'release']
+    finally:
+        publish.set()
+    assert published.wait(1)
+    assert op.start_running_async()
+    runtime.signal(START)
+    assert runtime.finished.wait(1)
+    assert runtime.calls == ['hold', 'release', 'suffix']
+
+
+@pytest.mark.parametrize('fail', [False, True])
+def test_stop_during_automatic_release(runtime: Runtime, fail: bool) -> None:
+    releasing, finish = Event(), Event()
+
+    def attack(
+        press: bool = False, press_time: float | None = None, release: bool = False
+    ) -> None:
+        runtime.attack(press, press_time, release)
+        if release:
+            releasing.set()
+            assert finish.wait(2)
+            if fail:
+                raise RuntimeError('release failed')
+
+    runtime.battle.normal_attack = attack
+    op = runtime.load(guard({**BASIC, 'way': '按下', 'press': 0.01}, SPECIAL))
+    assert op.start_running_async()
+    runtime.signal(SPECIAL)
+    runtime.signal(START)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        try:
+            assert releasing.wait(1)
+            step = op.running_executor._current_op
+            stopped = pool.submit(op.stop_running)
+            assert step._cancelled.wait(1)
+        finally:
+            finish.set()
+        if fail:
+            with pytest.raises(RuntimeError, match='release failed'):
+                stopped.result(timeout=1)
+        else:
+            stopped.result(timeout=1)
+    step.stop()
+    assert op.running_executor_cnt.get() == 0
+    assert runtime.calls == ['hold', 'release']
