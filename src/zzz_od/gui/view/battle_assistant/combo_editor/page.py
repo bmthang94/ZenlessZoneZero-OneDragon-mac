@@ -224,7 +224,6 @@ class ComboEditorPage(QWidget):
         self.status.setObjectName('combo-editor-status')
         layout.addWidget(self.status)
         self._touch_issues: str = ''
-        self._guarded_activation: bool = False
         self.route_issue = button('View PlayCover issues', self._show_touch_issues)
         self.route_issue.setObjectName('combo-editor-route-issue')
         self.route_issue.hide()
@@ -562,27 +561,8 @@ class ComboEditorPage(QWidget):
         self.document_label.setText(
             f'{label}\n{self._source_files}' if self._source_files else label
         )
-        self._guarded_activation = self._uses_guarded_steps()
         self._check_touch()
         self._update_buttons()
-
-    def _uses_guarded_steps(self) -> bool:
-        if self.simple_mode:
-            return any(
-                step.condition is not None
-                for steps in self.simple.combos.values()
-                for step in steps
-            )
-        if self.draft is None or self.read_only:
-            return False
-
-        def has_guard(node: Preset) -> bool:
-            return any(
-                op.get('op_name') == 'conditional_step'
-                for op in node.get('operations', [])
-            ) or any(has_guard(item) for item in children(node))
-
-        return any(has_guard(scene) for scene in self.draft.get('scenes', []))
 
     def _check_touch(self) -> None:
         issue = ''
@@ -623,15 +603,10 @@ class ComboEditorPage(QWidget):
             and not self.dirty
             and self._select_preset
             and not self._touch_issues
-            and not self._guarded_activation
         )
         self.use_button.setEnabled(can_select)
         selection_help = ''
-        if self._guarded_activation:
-            selection_help = gt(
-                'Auto Battle selection for conditional steps is paused while runtime verification is pending.'
-            )
-        elif self._touch_issues:
+        if self._touch_issues:
             selection_help = gt(
                 'Correct the PlayCover input issues before selecting this preset.'
             )
@@ -708,7 +683,6 @@ class ComboEditorPage(QWidget):
             draft is None
             or not self.use_button.isEnabled()
             or self._select_preset is None
-            or self._uses_guarded_steps()
         ):
             return
         try:

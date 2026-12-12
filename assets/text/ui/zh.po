@@ -3879,9 +3879,6 @@ msgstr "选择前请保存并验证兼容的配置。"
 msgid "Correct the PlayCover input issues before selecting this preset."
 msgstr "选择此配置前请修正 PlayCover 输入问题。"
 
-msgid "Auto Battle selection for conditional steps is paused while runtime verification is pending."
-msgstr "运行时验证尚未完成，暂不能在自动战斗中选择含条件步骤的配置。"
-
 msgid "Unsupported action"
 msgstr "不受支持的动作"
 

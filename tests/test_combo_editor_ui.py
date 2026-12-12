@@ -498,6 +498,7 @@ def test_narrow_window_graph_and_trace(editor: ComboEditorPage) -> None:
 
 
 def test_guard_deadline_timeout_and_skip(editor: ComboEditorPage) -> None:
+    editor._touch_mode = lambda: True
     create_shared_routine(editor)
 
     def configure(dialog: StepDialog) -> None:
@@ -530,7 +531,8 @@ def test_guard_deadline_timeout_and_skip(editor: ComboEditorPage) -> None:
     assert editor.open_preset('Condition deadline')
     assert editor.simple.steps[2].on_false == 'wait'
     assert not editor.use_button.isEnabled()
-    assert 'runtime verification is pending' in editor.use_button.toolTip()
+    assert 'Correct the PlayCover input issues' in editor.use_button.toolTip()
+    assert 'Quick Assist' in editor._touch_issues
 
     def skip(dialog: StepDialog) -> None:
         key(dialog.on_false, Qt.Key.Key_Up)
@@ -593,10 +595,13 @@ def test_divergent_variant_requires_selection(
     assert not editor.use_button.isEnabled()
 
 
+@pytest.mark.parametrize('merged', [False, True])
 def test_battle_assistant_selects_only_verified_touch_safe_copy(
     editor: ComboEditorPage,
     qt_app: QApplication,
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    merged: bool,
 ) -> None:
     ctx = cast(
         'ZContext',
@@ -606,11 +611,12 @@ def test_battle_assistant_selects_only_verified_touch_safe_copy(
             key_stop_running='f10',
             is_playcover_touch_ui=True,
             battle_assistant_config=SimpleNamespace(
-                auto_battle_config=PRESET, use_merged_file=True
+                auto_battle_config=PRESET, use_merged_file=merged
             ),
         ),
     )
-    ctx.auto_battle_context = AutoBattleContext(ctx)
+    battle = ctx.auto_battle_context = AutoBattleContext(ctx)
+    monkeypatch.setattr(battle.dodge_context, 'init_auto_op', lambda auto_op: None)
     interface = BattleAssistantInterface(ctx)
     interface._init_layout()
     interface.resize(1160, 860)
@@ -674,8 +680,18 @@ def test_battle_assistant_selects_only_verified_touch_safe_copy(
         create_shared_routine(page)
         page.simple.steps_view.setCurrentRow(0)
         press(page.simple, 'Remove')
+
+        def add_guarded_special(dialog: StepDialog) -> None:
+            key(dialog.action, Qt.Key.Key_Down)
+            assert dialog.action.currentData() == 'special'
+            dialog.condition.setCurrentIndex(
+                choice_index(dialog.condition, 'special_ready')
+            )
+            key(dialog.apply)
+
+        modal(lambda: press(page.simple, 'Add step'), add_guarded_special)
+        assert page.simple.steps[1].condition == 'special_ready'
         assert not page._touch_issues
-        assert not page._guarded_activation
         page.name.setText('Touch-safe page selection')
         key(page.save_button)
         wait_save(page)
@@ -687,20 +703,21 @@ def test_battle_assistant_selects_only_verified_touch_safe_copy(
         )
         assert interface.config_opt.getValue() == 'Touch-safe page selection'
         assert interface.battle_pages.currentWidget() is interface.battle_page
-        assert ctx.auto_battle_context.auto_op is None
+        assert battle.auto_op is None and battle._verified_selection is not None
+        saved = load_draft('Touch-safe page selection', use_merged_file=merged)
+        battle.init_auto_op('Touch-safe page selection')
+        operator = battle.auto_op
+        assert operator is not None and not operator.is_running
+        assert operator.get_template_name() == 'Touch-safe page selection'
+        assert [scene.original_data for scene in operator.scenes] == saved['scenes']
+        assert battle._verified_selection is None
 
         press(interface, 'Combo Editor')
         page.name.setText('Changed after save')
         key(page.save_button)
         wait_save(page)
         modified = tmp_path / 'config' / 'auto_battle' / 'Changed after save.yml'
-        updated = yaml.safe_load(modified.read_text(encoding='utf-8'))
-        updated['scenes'][0]['handlers'][0]['operations'][0]['op_name'] = (
-            '按键-特殊攻击'
-        )
-        modified.write_text(
-            yaml.safe_dump(updated, allow_unicode=True), encoding='utf-8'
-        )
+        modified.write_bytes(modified.read_bytes() + b'\n# Changed after save\n')
         key(page.use_button)
         assert 'saved preset changed' in page.status.text().lower()
         assert (
@@ -709,22 +726,25 @@ def test_battle_assistant_selects_only_verified_touch_safe_copy(
         )
         assert interface.battle_pages.currentWidget() is page
     finally:
+        for operator in list(battle.state_record_service.op_list):
+            operator.dispose()
         dispose_widget(interface)
 
 
 @pytest.mark.parametrize('merged', [False, True])
-@pytest.mark.parametrize('guarded', [False, True])
+@pytest.mark.parametrize('condition', [None, 'special_ready', 'quick_assist_prompt'])
 def test_saved_simple_routine_reopens_clean(
     editor: ComboEditorPage,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     merged: bool,
-    guarded: bool,
+    condition: str | None,
 ) -> None:
     name = 'Saved simple routine'
+    keyboard_only = condition == 'quick_assist_prompt'
     steps = [
         ComboStep('basic'),
-        ComboStep('special', condition='special_ready' if guarded else None),
+        ComboStep('quick_assist' if keyboard_only else 'special', condition=condition),
     ]
     rule = Rule('remielle', 'Opener')
     metadata = {
@@ -751,7 +771,7 @@ def test_saved_simple_routine_reopens_clean(
             run_context=SimpleNamespace(run_status_text='Idle'),
             key_start_running='f9',
             key_stop_running='f10',
-            is_playcover_touch_ui=True,
+            is_playcover_touch_ui=not keyboard_only,
             battle_assistant_config=SimpleNamespace(
                 auto_battle_config=PRESET, use_merged_file=merged
             ),
@@ -778,33 +798,25 @@ def test_saved_simple_routine_reopens_clean(
             assert changes.count() == 0
             assert page.simple.metadata() == metadata
             assert page.draft == expected
-            assert page.use_button.isEnabled() is not guarded
+            assert page.use_button.isEnabled(), page.use_button.toolTip()
 
         reopen()
         assert ctx.battle_assistant_config.auto_battle_config == PRESET
         assert battle.auto_op is None
-        if guarded:
-            assert 'runtime verification is pending' in page.use_button.toolTip()
-            key(page.use_button)
-            assert ctx.battle_assistant_config.auto_battle_config == PRESET
-            assert battle._verified_selection is None
-        else:
-            key(page.use_button)
-            assert ctx.battle_assistant_config.auto_battle_config == name
-            assert interface.battle_pages.currentWidget() is interface.battle_page
-            assert battle.auto_op is None
-            assert battle._verified_selection is not None
-            battle.init_auto_op(name)
-            operator = battle.auto_op
-            assert operator is not None and not operator.is_running
-            assert operator.get_template_name() == name
-            assert operator.team_list == expected['team_list']
-            assert [scene.original_data for scene in operator.scenes] == expected[
-                'scenes'
-            ]
-            assert battle._verified_selection is None
-            press(interface, 'Combo Editor')
-            reopen()
+        key(page.use_button)
+        assert ctx.battle_assistant_config.auto_battle_config == name
+        assert interface.battle_pages.currentWidget() is interface.battle_page
+        assert battle.auto_op is None
+        assert battle._verified_selection is not None
+        battle.init_auto_op(name)
+        operator = battle.auto_op
+        assert operator is not None and not operator.is_running
+        assert operator.get_template_name() == name
+        assert operator.team_list == expected['team_list']
+        assert [scene.original_data for scene in operator.scenes] == expected['scenes']
+        assert battle._verified_selection is None
+        press(interface, 'Combo Editor')
+        reopen()
 
         def edit_basic(dialog: StepDialog) -> None:
             key(dialog.hold)
@@ -928,7 +940,16 @@ def test_use_saved_preset_from_fresh_editor(
 
 
 @pytest.mark.parametrize(
-    'variant', ['sample', 'merged', 'conflict', 'collision', 'guarded', 'read-only']
+    'variant',
+    [
+        'sample',
+        'merged',
+        'conflict',
+        'collision',
+        'unsafe-guard',
+        'invalid-guard',
+        'read-only',
+    ],
 )
 def test_reopening_keeps_ineligible_presets_unselectable(
     editor: ComboEditorPage,
@@ -936,14 +957,21 @@ def test_reopening_keeps_ineligible_presets_unselectable(
     variant: str,
 ) -> None:
     selected: list[str] = []
-    page = ComboEditorPage(select_preset=lambda name, draft: selected.append(name))
+    page = ComboEditorPage(
+        touch_mode=lambda: True,
+        select_preset=lambda name, draft: selected.append(name),
+    )
     directory = tmp_path / 'config' / 'auto_battle'
     steps = [Step('basic')]
-    if variant == 'guarded':
+    if variant == 'unsafe-guard':
+        steps.append(Step('quick_assist', condition='quick_assist_prompt'))
+    if variant == 'invalid-guard':
         steps.append(Step('special', condition='special_ready'))
     data = compile_rules(['remielle'], {'Hit': steps}, [Rule('remielle', 'Hit')])
     if variant == 'read-only':
         data['combo_editor'] = {'version': 999}
+    elif variant == 'invalid-guard':
+        data['scenes'][0]['handlers'][0]['operations'][1]['data'][1] = 'invalid'
     content = yaml.safe_dump(data, allow_unicode=True)
     suffix = f'.{variant}' if variant in ('sample', 'merged') else ''
     (directory / f'Choice{suffix}.yml').write_text(content, encoding='utf-8')
@@ -965,9 +993,11 @@ def test_reopening_keeps_ineligible_presets_unselectable(
             assert page.open_preset('Choice')
         assert not page.use_button.isEnabled()
         assert not selected
-        if variant == 'guarded':
-            assert 'runtime verification is pending' in page.use_button.toolTip()
-        elif variant == 'read-only':
+        if variant == 'unsafe-guard':
+            assert not page.read_only
+            assert 'Correct the PlayCover input issues' in page.use_button.toolTip()
+            assert 'Quick Assist' in page._touch_issues
+        elif variant in ('read-only', 'invalid-guard'):
             assert page.read_only
         elif variant == 'collision':
             assert 'unique name' in page.use_button.toolTip()
