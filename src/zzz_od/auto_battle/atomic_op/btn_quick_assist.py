@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, ClassVar
 from one_dragon.base.conditional_operation.atomic_op import AtomicOp
 from one_dragon.base.conditional_operation.operation_def import OperationDef
 from zzz_od.auto_battle.atomic_op.btn_common import BtnRunStatus
+from zzz_od.controller.button_dispatch import ButtonDispatch
 
 if TYPE_CHECKING:
     from zzz_od.auto_battle.auto_battle_context import AutoBattleContext
@@ -25,12 +26,14 @@ class AtomicBtnQuickAssist(AtomicOp):
 
         AtomicOp.__init__(self, op_name=AtomicBtnQuickAssist.OP_NAME)
 
+        self._dispatch: ButtonDispatch = ButtonDispatch()
         self._status: BtnRunStatus = BtnRunStatus.WAIT
         self._update_lock: threading.Lock = threading.Lock()
 
     def for_execution(self) -> AtomicBtnQuickAssist:
         """A stopped worker must never suppress a later assist."""
         action = copy(self)
+        action._dispatch = ButtonDispatch()
         action._update_lock = threading.Lock()
         action._status = BtnRunStatus.WAIT
         return action
@@ -45,7 +48,8 @@ class AtomicBtnQuickAssist(AtomicOp):
             time.sleep(self.pre_delay)
 
         if self._status == BtnRunStatus.RUNNING:
-            self.ctx.quick_assist()
+            with self._dispatch.bind():
+                self.ctx.quick_assist()
 
         if self._status == BtnRunStatus.RUNNING and self.post_delay > 0:
             time.sleep(self.post_delay)
@@ -56,4 +60,5 @@ class AtomicBtnQuickAssist(AtomicOp):
 
     def stop(self) -> None:
         with self._update_lock:
+            self._dispatch.cancelled.set()
             self._status = BtnRunStatus.STOP

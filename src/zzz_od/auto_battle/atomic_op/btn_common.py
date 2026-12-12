@@ -5,11 +5,12 @@ import time
 from collections.abc import Callable
 from copy import copy
 from enum import IntEnum, StrEnum
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, ClassVar
 
 from one_dragon.base.conditional_operation.atomic_op import AtomicOp
 from one_dragon.base.conditional_operation.operation_def import OperationDef
 from zzz_od.auto_battle.auto_battle_state import BattleStateEnum
+from zzz_od.controller.button_dispatch import ButtonDispatch
 
 if TYPE_CHECKING:
     from zzz_od.auto_battle.auto_battle_context import AutoBattleContext
@@ -55,6 +56,7 @@ class AtomicBtnCommon(AtomicOp):
         AtomicOp.__init__(self, op_name=op_name,
                           async_op=self.is_press and self.press_time is None)
 
+        self._dispatch: ButtonDispatch = ButtonDispatch()
         self._status: BtnRunStatus = BtnRunStatus.WAIT
         self._update_lock: threading.Lock = threading.Lock()
         self._held: bool = False
@@ -95,6 +97,7 @@ class AtomicBtnCommon(AtomicOp):
     def for_execution(self) -> AtomicBtnCommon:
         """Keep the native binding but isolate cancellation from the next match."""
         action = copy(self)
+        action._dispatch = ButtonDispatch()
         action._update_lock = threading.Lock()
         action._status = BtnRunStatus.WAIT
         action._held = False
@@ -119,7 +122,12 @@ class AtomicBtnCommon(AtomicOp):
                 self._held = self.is_press
 
             # Timed presses block here. Stop must be able to release them.
-            self._method(press=self.is_press, press_time=self.press_time, release=self.is_release)
+            with self._dispatch.bind():
+                self._method(
+                    press=self.is_press,
+                    press_time=self.press_time,
+                    release=self.is_release,
+                )
             if self.press_time is not None:
                 with self._update_lock:
                     self._held = False
@@ -133,8 +141,37 @@ class AtomicBtnCommon(AtomicOp):
 
     def stop(self) -> None:
         with self._update_lock:
+            self._dispatch.cancelled.set()
             self._status = BtnRunStatus.STOP
             release, self._held = self._held, False
 
         if release:
-            self._method(release=True)
+            with self._dispatch.bind(cleanup=True):
+                self._method(release=True)
+
+
+class AtomicSplitAttack(AtomicBtnCommon):
+    """Preserve legacy Down and Release names and share native button cancellation."""
+
+    attack: ClassVar[BattleStateEnum]
+
+    def __init__(
+        self,
+        ctx: AutoBattleContext,
+        press: bool = False,
+        press_time: float | None = None,
+        release: bool = False,
+    ) -> None:
+        way = BtnWayEnum.TAP
+        if press:
+            way = BtnWayEnum.PRESS
+        elif release:
+            way = BtnWayEnum.RELEASE
+        operation = OperationDef(
+            {'op_name': self.attack.value, 'way': way.value, 'press': press_time}
+        )
+        super().__init__(ctx, operation)
+        self.press: bool = press
+        self.release: bool = release
+        if press or release:
+            self.op_name += way.value

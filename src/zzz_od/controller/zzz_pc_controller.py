@@ -14,6 +14,11 @@ from one_dragon.base.geometry.point import Point
 from one_dragon.utils import cv2_utils
 from zzz_od.config.game_config import GameConfig
 from zzz_od.const import game_const
+from zzz_od.controller.button_dispatch import (
+    ButtonDispatch,
+    check_dispatch,
+    check_release,
+)
 from zzz_od.screen_area.screen_normal_world import ScreenNormalWorldEnum
 
 
@@ -66,6 +71,7 @@ class ZPcController(PcControllerBase):
         self._touch_move_actions: set[str] = set()
         self._touch_vec: Point = Point(0, 0)
         self._touch_owner: str | None = None
+        self._touch_dispatch: ButtonDispatch | None = None
         self._touch_lock: threading.RLock = threading.RLock()
         self._touch_generation: int = 0
         self._touch_move_tokens: dict[str, object] = {}
@@ -250,6 +256,7 @@ class ZPcController(PcControllerBase):
 
     def _action_btn(self, key: str, press: bool = False, press_time: float | None = None, release: bool = False) -> None:
         """通用按键动作：按下/释放/点按"""
+        check_dispatch()
         if press:
             self.btn_press(key, press_time)
         elif release:
@@ -265,6 +272,7 @@ class ZPcController(PcControllerBase):
             if release:
                 return None
             with self._touch_lock:
+                check_dispatch()
                 if self._touch_held:
                     return False
                 return self.click(
@@ -294,13 +302,16 @@ class ZPcController(PcControllerBase):
                       press_time: float | None, release: bool) -> None:
         """按住或释放指定攻击，忽略其他动作占用的触点。"""
         with self._touch_lock:
+            dispatch = check_dispatch()
             if press:
                 if self._touch_held or not self.touch_down(pos):
                     return
                 self._touch_owner = owner
+                self._touch_dispatch = dispatch
                 self._touch_generation += 1
                 generation = self._touch_generation
             elif release:
+                check_release(self._touch_dispatch)
                 if self._touch_owner == owner:
                     self._touch_owner = None
                     self.touch_up()
@@ -322,6 +333,7 @@ class ZPcController(PcControllerBase):
         """抬起触点并清除对应动作状态。"""
         with self._touch_lock:
             self._touch_owner = None
+            self._touch_dispatch = None
             self._touch_move_actions.clear()
             self._touch_move_tokens.clear()
             self._touch_vec = Point(0, 0)
