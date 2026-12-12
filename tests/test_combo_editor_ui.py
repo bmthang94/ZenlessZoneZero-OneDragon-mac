@@ -23,6 +23,7 @@ from zzz_od.application.battle_assistant.combo_editor.model import (
     Step,
     compile_preset,
 )
+from zzz_od.application.battle_assistant.combo_editor.rules import compile_rules
 from zzz_od.application.battle_assistant.combo_editor.storage import load_draft
 from zzz_od.auto_battle.auto_battle_context import AutoBattleContext
 from zzz_od.gui.view.battle_assistant.battle_assistant_interface import (
@@ -686,6 +687,198 @@ def test_battle_assistant_selects_only_verified_touch_safe_copy(
         dispose_widget(interface)
 
 
+@pytest.mark.parametrize('merged', [False, True])
+def test_use_saved_preset_from_fresh_editor(
+    editor: ComboEditorPage,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    merged: bool,
+) -> None:
+    directory = tmp_path / 'config' / 'auto_battle'
+    expected = compile_preset(
+        ['remielle'], {'Hit': [Step('basic', 0.7)]}, [Rule('remielle', 'Hit')]
+    )
+    (directory / 'Source.yml').write_text(
+        yaml.safe_dump(expected, allow_unicode=True), encoding='utf-8'
+    )
+    assert editor.open_preset('Source')
+    editor.name.setText('Saved routine')
+    key(editor.save_button)
+    wait_save(editor)
+    assert 'Validated and saved' in editor.status.text()
+    names_before = set(directory.iterdir())
+
+    ctx = cast(
+        'ZContext',
+        SimpleNamespace(
+            run_context=SimpleNamespace(run_status_text='Idle'),
+            key_start_running='f9',
+            key_stop_running='f10',
+            is_playcover_touch_ui=True,
+            battle_assistant_config=SimpleNamespace(
+                auto_battle_config=PRESET, use_merged_file=merged
+            ),
+        ),
+    )
+    battle = ctx.auto_battle_context = AutoBattleContext(ctx)
+    for detector in (battle.dodge_context, battle.target_context):
+        monkeypatch.setattr(detector, 'init_auto_op', lambda auto_op: None)
+    interface = BattleAssistantInterface(ctx)
+    interface._init_layout()
+    interface.show()
+    QApplication.processEvents()
+    try:
+        press(interface, 'Combo Editor')
+        page = interface.combo_editor
+        assert page is not None and page is not editor
+        page.refresh_presets('Saved routine')
+        key(page.open_button)
+        assert page.source == 'Saved routine'
+        assert page.use_button.isEnabled()
+        assert ctx.battle_assistant_config.auto_battle_config == PRESET
+        assert battle.auto_op is None
+
+        key(page.use_button)
+        assert ctx.battle_assistant_config.auto_battle_config == 'Saved routine'
+        assert interface.config_opt.getValue() == 'Saved routine'
+        assert battle.auto_op is None
+
+        ctx.battle_assistant_config.use_merged_file = not merged
+        with pytest.raises(ValueError, match='mode changed'):
+            battle.init_auto_op('Saved routine')
+        assert battle.auto_op is None
+        ctx.battle_assistant_config.use_merged_file = merged
+        saved_path = directory / 'Saved routine.yml'
+        content = saved_path.read_bytes()
+        saved_path.write_bytes(content + b'\n# Changed after selection\n')
+        with pytest.raises(ValueError, match='source changed'):
+            battle.init_auto_op('Saved routine')
+        assert battle.auto_op is None
+        saved_path.write_bytes(content)
+        battle.init_auto_op('Saved routine')
+        operator = battle.auto_op
+        assert operator is not None and not operator.is_running
+        assert operator.get_template_name() == 'Saved routine'
+        assert [scene.original_data for scene in operator.scenes] == expected['scenes']
+        assert set(directory.iterdir()) == names_before
+
+        press(interface, 'Combo Editor')
+        assert not page.open_preset('Missing preset')
+        assert 'Cannot open Missing preset' in page.status.text()
+        assert page.source == 'Saved routine'
+        assert not page.use_button.isEnabled()
+        assert ctx.battle_assistant_config.auto_battle_config == 'Saved routine'
+        assert page.open_preset('Saved routine')
+        assert page.use_button.isEnabled()
+
+        def edit_hold(dialog: ActionsDialog) -> None:
+            def change_duration(action: OperationDialog) -> None:
+                action.duration.setValue(0.8)
+                key(action.apply)
+
+            modal(lambda: press(dialog, 'Edit'), change_duration)
+            key(dialog.apply)
+
+        modal(lambda: key(page.graph.edit_actions), edit_hold)
+        assert page.dirty
+        assert not page.use_button.isEnabled()
+        assert ctx.battle_assistant_config.auto_battle_config == 'Saved routine'
+        assert load_draft('Saved routine') == expected
+
+    finally:
+        for operator in list(battle.state_record_service.op_list):
+            operator.dispose()
+        dispose_widget(interface)
+
+
+@pytest.mark.parametrize(
+    'variant', ['sample', 'merged', 'conflict', 'collision', 'guarded', 'read-only']
+)
+def test_reopening_keeps_ineligible_presets_unselectable(
+    editor: ComboEditorPage,
+    tmp_path: Path,
+    variant: str,
+) -> None:
+    selected: list[str] = []
+    page = ComboEditorPage(select_preset=lambda name, draft: selected.append(name))
+    directory = tmp_path / 'config' / 'auto_battle'
+    steps = [Step('basic')]
+    if variant == 'guarded':
+        steps.append(Step('special', condition='special_ready'))
+    data = compile_rules(['remielle'], {'Hit': steps}, [Rule('remielle', 'Hit')])
+    if variant == 'read-only':
+        data['combo_editor'] = {'version': 999}
+    content = yaml.safe_dump(data, allow_unicode=True)
+    suffix = f'.{variant}' if variant in ('sample', 'merged') else ''
+    (directory / f'Choice{suffix}.yml').write_text(content, encoding='utf-8')
+    if variant == 'conflict':
+        alternate = deepcopy(data)
+        alternate['scenes'][0]['handlers'][0]['operations'][0]['op_name'] = (
+            '按键-特殊攻击'
+        )
+        (directory / 'Choice.merged.yml').write_text(
+            yaml.safe_dump(alternate, allow_unicode=True), encoding='utf-8'
+        )
+    elif variant == 'collision':
+        (directory / 'Ｃｈｏｉｃｅ.sample.yml').write_text(content, encoding='utf-8')
+    try:
+        page.show()
+        if variant == 'conflict':
+            modal(lambda: page.open_preset('Choice'), lambda dialog: key(dialog.apply))
+        else:
+            assert page.open_preset('Choice')
+        assert not page.use_button.isEnabled()
+        assert not selected
+        if variant == 'guarded':
+            assert 'runtime verification is pending' in page.use_button.toolTip()
+        elif variant == 'read-only':
+            assert page.read_only
+        elif variant == 'collision':
+            assert 'unique name' in page.use_button.toolTip()
+    finally:
+        dispose_widget(page)
+
+
+@pytest.mark.parametrize('change', ['bytes', 'shadow', 'collision', 'deleted'])
+def test_reopened_preset_rechecks_disk_before_selection(
+    editor: ComboEditorPage,
+    tmp_path: Path,
+    change: str,
+) -> None:
+    selected = []
+    page = ComboEditorPage(select_preset=lambda name, draft: selected.append(name))
+    directory = tmp_path / 'config' / 'auto_battle'
+    data = compile_preset(
+        ['remielle'], {'Hit': [Step('basic')]}, [Rule('remielle', 'Hit')]
+    )
+    content = yaml.safe_dump(data, allow_unicode=True)
+    path = directory / 'Choice.yml'
+    path.write_text(content, encoding='utf-8')
+    try:
+        assert page.open_preset('Choice')
+        assert page.use_button.isEnabled()
+        if change == 'deleted':
+            path.unlink()
+        elif change == 'shadow':
+            (directory / 'Choice.merged.yml').write_text(content, encoding='utf-8')
+        elif change == 'collision':
+            (directory / 'Ｃｈｏｉｃｅ.sample.yml').write_text(
+                content, encoding='utf-8'
+            )
+        else:
+            path.write_text(content + '\n# Changed after opening\n', encoding='utf-8')
+        key(page.use_button)
+        assert not page.use_button.isEnabled()
+        assert page.draft == data
+        assert not selected
+        if change == 'collision':
+            assert 'unique name' in page.status.text()
+        else:
+            assert 'Reopen it before selecting it' in page.status.text()
+    finally:
+        dispose_widget(page)
+
+
 @pytest.fixture
 def compiled_ui_catalogs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     polib = pytest.importorskip('polib')
@@ -761,111 +954,54 @@ def test_localized_signal_labels(
         dispose_widget(dialog)
 
 
-def test_guide_candidate_labels(
+def set_observation(page: ComboEditorPage, signal: str, value: int) -> None:
+    def fill(dialog: ObservationDialog) -> None:
+        index = choice_index(dialog.signal, signal)
+        assert index >= 0
+        dialog.signal.setCurrentIndex(index)
+        dialog.present.setChecked(True)
+        dialog.age.setValue(0)
+        dialog.amount.setValue(value)
+        key(dialog.apply)
+
+    modal(lambda: key(page.graph.observe), fill)
+
+
+def test_observation_dialog_distinguishes_observed_zero_and_missing(
     editor: ComboEditorPage,
     tmp_path: Path,
-    compiled_ui_catalogs: None,
 ) -> None:
-    candidate = os.environ.get('COMBO_EDITOR_GUIDE_CANDIDATE')
-    if not candidate:
-        pytest.skip('The guide review artifact is supplied separately')
-    source = Path(candidate)
-    destination = tmp_path / 'config' / 'auto_battle' / source.name
-    original = source.read_bytes()
-    destination.write_bytes(original)
-    editor.refresh_presets(source.stem)
-    editor.resize(1500, 1080)
-    key(editor.open_button)
-    assert editor.source == source.stem
-    assert editor.source in editor.document_label.text()
-    assert editor.graph.trail.text() == 'Routine / Remielle'
-    assert not editor.read_only
-    assert not editor.use_button.isEnabled()
-    output = os.environ.get('COMBO_EDITOR_GUIDE_SCREENSHOTS')
-
-    def capture(filename: str) -> None:
-        if output:
-            QApplication.processEvents()
-            assert editor.grab().save(str(Path(output) / filename))
-
-    editor.graph.observations = {'蕾米埃尔-虚曜': (0, 3), '蕾米埃尔-浮晖': (0, 100)}
-    key(editor.graph.step)
-    assert editor.graph.result.path == (0, 0, 2)
-    assert 'Flag “Shift attempted”' in editor.graph.condition.text()
-    assert 'Flag “Spend attempted”' in editor.graph.operations.text()
-    assert (
-        'Phoenix in reserve slot 1' in editor.graph.canvas._buttons[4, False].toolTip()
+    pips = '蕾米埃尔-虚曜'
+    radiance = '蕾米埃尔-浮晖'
+    data = compile_preset(
+        ['remielle'], {'Hit': [Step('basic', 0.4)]}, [Rule('remielle', 'Hit')]
     )
-    capture('guide-graph.png')
-    editor.graph.observations = {'蕾米埃尔-虚曜': (0, 0), '蕾米埃尔-浮晖': (0, 97)}
+    rule = data['scenes'][0]['handlers'][0]
+    rule['sub_handlers'] = [
+        {'states': f'[{pips}]{{1,3}}', 'operations': rule.pop('operations')},
+        {
+            'states': f'[{pips}]{{0,0}} & [{radiance}]{{80,100}}',
+            'operations': [{'op_name': '按键-特殊攻击', 'way': '按下', 'press': 0.6}],
+        },
+    ]
+    path = tmp_path / 'config' / 'auto_battle' / 'Observation checks.yml'
+    path.write_text(yaml.safe_dump(data, allow_unicode=True), encoding='utf-8')
+    assert editor.open_preset(path.stem)
+
+    set_observation(editor, pips, 3)
+    set_observation(editor, radiance, 100)
     key(editor.graph.step)
-    assert editor.graph.result.path == (0, 0, 3)
-    assert 'Set flag · Flag “Shift attempted”' in editor.graph.trace_detail.text()
-    assert '自定义-' not in editor.graph.trace_detail.text()
-    assert (
-        '自定义-Shift attempted'
-        in editor.graph.trace.currentItem().data(Qt.ItemDataRole.UserRole)[1]
-    )
-    editor.graph.details.setCurrentIndex(1)
-    capture('guide-trace.png')
-
-    editor.graph.front.setCurrentIndex(choice_index(editor.graph.front, '维琳娜'))
-    editor.graph.observations.clear()
-
-    def observe_windbloom(dialog: ObservationDialog) -> None:
-        index = choice_index(dialog.signal, '维琳娜-风华')
-        assert dialog.signal.itemText(index) == 'Velina Windbloom'
-        dialog.signal.setCurrentIndex(index)
-        dialog.amount.setValue(135)
-        key(dialog.apply)
-
-    modal(lambda: key(editor.graph.observe), observe_windbloom)
+    assert 'Hold Basic Attack · 0.4 s' in editor.graph.trace_detail.text()
+    set_observation(editor, pips, 0)
+    set_observation(editor, radiance, 97)
     key(editor.graph.step)
-    assert editor.graph.result.path == (0, 2, 3)
-    assert 'Velina Windbloom · 90–135' in editor.graph.condition.text()
-    assert 'Velina Windbloom · 135' in editor.graph.observed.text()
-    assert 'Windbite' not in editor.graph.condition.text()
-    editor.graph.details.setCurrentIndex(0)
-    capture('guide-velina-windbloom.png')
-    editor.resize(520, 660)
-    QApplication.processEvents()
-    # The splitter's orientation change posts another layout request.
-    for _ in range(4):
-        if editor.graph_scroll.horizontalScrollBar().maximum() == 0:
-            break
-        QApplication.processEvents()
-    assert editor.graph_scroll.horizontalScrollBar().maximum() == 0
-    assert 'Velina Windbloom' in editor.graph.canvas._buttons[3, False].accessibleName()
-    key(editor.graph.canvas, Qt.Key.Key_Left)
-    capture('guide-narrow.png')
+    assert 'Hold Special Attack · 0.6 s' in editor.graph.trace_detail.text()
 
-    editor.resize(1500, 1080)
-    QApplication.processEvents()
-    leaf = (0, 2, 3)
-    condition = node_at(editor.draft, leaf)['states']
-
-    def edit_hold(dialog: ActionsDialog) -> None:
-        dialog.actions.setCurrentRow(2)
-
-        def change_duration(action: OperationDialog) -> None:
-            assert action.duration.value() == 2.5
-            action.duration.setValue(2.75)
-            key(action.apply)
-
-        modal(lambda: press(dialog, 'Edit'), change_duration)
-        key(dialog.apply)
-
-    modal(lambda: key(editor.graph.edit_actions), edit_hold)
-    assert editor.graph.selected == leaf
-    assert 'Hold Basic Attack · 2.75 s' in editor.graph.operations.text()
-    key(editor.graph.branch_buttons[2])
-    assert editor.graph.selected == (0, 2, 2)
-    moved = node_at(editor.draft, (0, 2, 2))
-    assert moved['debug_name'] == 'Eye of the Storm'
-    assert moved['states'] == condition
-    assert moved['operations'][2]['press'] == 2.75
-    assert not editor.use_button.isEnabled()
-    assert destination.read_bytes() == original == source.read_bytes()
+    key(editor.graph.reset)
+    set_observation(editor, radiance, 97)
+    key(editor.graph.step)
+    assert 'No matching leaf' in editor.graph.trace_detail.text()
+    assert not editor.graph.result.operations
 
 
 def test_review_screenshots(editor: ComboEditorPage) -> None:

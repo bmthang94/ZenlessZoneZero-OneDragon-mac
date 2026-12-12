@@ -36,6 +36,7 @@ from zzz_od.application.battle_assistant.combo_editor.rules import (
 from zzz_od.application.battle_assistant.combo_editor.storage import (
     Draft,
     SourceChoiceRequired,
+    _check_available,
     load_draft,
     save_new,
 )
@@ -152,8 +153,8 @@ class ComboEditorPage(QWidget):
         self.source: str = ''
         self.draft: Preset | None = None
         self.original: Preset | None = None
-        self.last_saved: dict[str, Draft] = {}
-        self.saved_name: str = ''
+        self._selection_draft: Draft | None = None
+        self._selection_issue: str = ''
         self.issue: str = ''
         self.simple_mode: bool = True
         self.dirty: bool = False
@@ -301,12 +302,14 @@ class ComboEditorPage(QWidget):
             self.open_preset(name)
 
     def open_preset(self, name: str) -> bool:
+        self._set_selection_draft(None)
         try:
             try:
                 draft = load_draft(name, use_merged_file=self._use_merged_file())
             except SourceChoiceRequired as problem:
                 dialog = SourceDialog(problem, self)
                 if not dialog.exec():
+                    self._update_buttons()
                     return False
                 draft = load_draft(
                     name,
@@ -327,7 +330,6 @@ class ComboEditorPage(QWidget):
         )
         self.draft = draft
         self.original = deepcopy(draft)
-        self.saved_name = name if self.last_saved.get(name) == draft else ''
         self.dirty = False
         self.read_only = False
         self.simple_mode = False
@@ -371,6 +373,7 @@ class ComboEditorPage(QWidget):
                 'Template-backed rules can be inspected. Edit a routine without templates to save changes here.'
             )
         self.issue = reason
+        self._set_selection_draft(draft)
         self._load_graph(expanded, fresh=True)
         self._update_document()
         if self.simple_mode:
@@ -388,7 +391,7 @@ class ComboEditorPage(QWidget):
         self.preset_choice.setCurrentIndex(0)
         self.original = None
         self.draft = None
-        self.saved_name = ''
+        self._set_selection_draft(None)
         self.dirty = False
         self.read_only = False
         self.simple_mode = True
@@ -426,7 +429,7 @@ class ComboEditorPage(QWidget):
 
     def _simple_changed(self) -> None:
         self.dirty = True
-        self.saved_name = ''
+        self._set_selection_draft(None)
         self._build_simple()
         if self.pages.currentWidget() is self.graph_scroll:
             self._load_graph()
@@ -530,7 +533,7 @@ class ComboEditorPage(QWidget):
             return
         self.draft = draft
         self.dirty = True
-        self.saved_name = ''
+        self._set_selection_draft(None)
         self.graph.selected = path
         self._load_graph()
         self._set_status(gt('Applied to draft.'))
@@ -616,7 +619,7 @@ class ComboEditorPage(QWidget):
         )
         can_select = bool(
             available
-            and self.saved_name
+            and self._selection_draft is not None
             and not self.dirty
             and self._select_preset
             and not self._touch_issues
@@ -633,8 +636,8 @@ class ComboEditorPage(QWidget):
                 'Correct the PlayCover input issues before selecting this preset.'
             )
         elif not can_select:
-            selection_help = gt(
-                'Save and validate a compatible preset before selecting it.'
+            selection_help = self._selection_issue or gt(
+                'Open a compatible plain preset or save a new copy.'
             )
         self.use_button.setToolTip(selection_help)
         self.simple_button.setEnabled(self.simple_mode and not self.saving)
@@ -666,15 +669,14 @@ class ComboEditorPage(QWidget):
         self.refresh_presets(name)
         self.preset_saved.emit(name)
         if saved is None:
-            self.saved_name = ''
+            self._set_selection_draft(None)
             self._set_status(
                 gt('Saved {name}, but reopening failed. {reason}').format(
                     name=name, reason=error
                 )
             )
             return
-        self.saved_name = name
-        self.last_saved[name] = saved
+        self._set_selection_draft(saved)
         self.dirty = False
         self._set_status(gt('Validated and saved {name}.').format(name=name))
         self._update_document()
@@ -683,20 +685,55 @@ class ComboEditorPage(QWidget):
         else:
             self.open_button.setFocus()
 
+    def _set_selection_draft(self, draft: Draft | None) -> None:
+        self._selection_draft = None
+        self._selection_issue = ''
+        if self.read_only or draft is None or draft.filename != f'{draft.name}.yml':
+            return
+        try:
+            # Share the save path's case, Unicode and variant collision check.
+            _check_available(draft.documents[0].parent, draft.name, published=True)
+        except ValueError:
+            self._selection_issue = gt(
+                'This preset name is shared by multiple files. Save a copy with a unique name.'
+            )
+        except OSError as exc:
+            self._selection_issue = str(exc)
+        else:
+            self._selection_draft = draft
+
     def _use_saved(self) -> None:
+        draft = self._selection_draft
         if (
-            not self.use_button.isEnabled()
+            draft is None
+            or not self.use_button.isEnabled()
             or self._select_preset is None
             or self._uses_guarded_steps()
         ):
             return
-        draft = self.last_saved[self.saved_name]
         try:
             if self._touch_mode():
                 validate_touch_preset(draft)
-            self._select_preset(self.saved_name, draft)
-        except (ValueError, OSError) as exc:
+        except ValueError as exc:
             self._check_touch()
+            self._set_status(str(exc))
+            return
+        try:
+            draft.check_source()
+        except (ValueError, OSError):
+            self._set_selection_draft(None)
+            self._set_status(
+                gt('The saved preset changed. Reopen it before selecting it.')
+            )
+            return
+
+        self._set_selection_draft(draft)
+        if self._selection_draft is None:
+            self._set_status(self._selection_issue)
+            return
+        try:
+            self._select_preset(draft.name, draft)
+        except (ValueError, OSError) as exc:
             self._set_status(str(exc))
             return
         self.preset_selected.emit()

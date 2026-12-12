@@ -4040,3 +4040,12 @@ msgstr "{agent}在后台 {slot} 号位"
 
 msgid "Velina Windbloom"
 msgstr "维琳娜风华"
+
+msgid "Open a compatible plain preset or save a new copy."
+msgstr "请打开兼容的普通配置或另存为新配置。"
+
+msgid "The saved preset changed. Reopen it before selecting it."
+msgstr "已保存的配置发生了变化。请重新打开后再选择。"
+
+msgid "This preset name is shared by multiple files. Save a copy with a unique name."
+msgstr "多个文件使用了这个配置名称。请另存为名称唯一的新配置。"
