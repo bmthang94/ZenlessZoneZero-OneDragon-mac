@@ -19,6 +19,12 @@ if TYPE_CHECKING:
 _state_record_service_executor = ThreadPoolExecutor(thread_name_prefix='od_state_record_service', max_workers=16)
 
 
+class ObservationRecord(StateRecord):
+    """Identify the states that must be read from one complete batch."""
+
+    related_states: frozenset[str]
+
+
 class StateRecordService(ABC):
 
     def __init__(self) -> None:
@@ -26,12 +32,30 @@ class StateRecordService(ABC):
         self._write_lock = Lock()
         self._generation: int = 0
         self._batch_generation: ContextVar[int] = ContextVar('batch_generation')
+        self._observed_states: frozenset[str] = frozenset()
+        self._observation_version: int = 0
+        self._publishing: int = 0
+        self._incomplete: bool = False
+
+    def observation_version(self, states: set[str]) -> int | None:
+        """A matching version before and after a read excludes overlapping writes."""
+        with self._write_lock:
+            if self._observed_states.isdisjoint(states):
+                return 0
+            if self._publishing or self._incomplete:
+                return None
+            return self._observation_version
 
     def invalidate_pending_updates(self) -> None:
         """Discard pending writes at a run boundary unless another operator still needs them."""
         with self._write_lock:
             if not any(op.is_running for op in self.op_list.copy()):
                 self._generation += 1
+                self._observation_version += 1
+                # Restarting an operator directly does not reset its recorders.
+                # Only a complete replacement can make partial writes usable.
+                self._incomplete = self._incomplete or self._publishing > 0
+                self._publishing = 0
 
     def register_operator(self, op: ConditionalOperator):
         """
@@ -80,12 +104,27 @@ class StateRecordService(ABC):
         # Bind the callbacks before writing. A stop can separate any two writes.
         generation = self._generation
         callbacks = [op.batch_update_states for op in self.op_list.copy()]
+        observation = next((r for r in state_records if isinstance(r, ObservationRecord)), None)
+        if observation is not None:
+            with self._write_lock:
+                if generation != self._generation:
+                    return
+                self._observed_states = observation.related_states
+                self._publishing += 1
+        complete = False
         token = self._batch_generation.set(generation)
         try:
             for state_record in state_records:
                 self._update_state_recorder(state_record)
+            complete = True
         finally:
             self._batch_generation.reset(token)
+            if observation is not None:
+                with self._write_lock:
+                    if generation == self._generation:
+                        self._publishing -= 1
+                        self._incomplete = not complete
+                        self._observation_version += 1
 
         if generation != self._generation:
             return

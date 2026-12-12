@@ -171,9 +171,12 @@ class AtomicConditionalStep(AtomicOp):
 
     def _ready(self) -> bool:
         # A recent detection does not prove that the prompt remains visible.
-        recorder = self._context.state_record_service.get_state_recorder(
-            self.spec.state
-        )
+        service = self._context.state_record_service
+        states = {self.spec.state}
+        version = service.observation_version(states)
+        if version is None:
+            return False
+        recorder = service.get_state_recorder(self.spec.state)
         if recorder is None:
             return False
         timestamp = recorder.last_record_time
@@ -181,6 +184,7 @@ class AtomicConditionalStep(AtomicOp):
             timestamp > 0
             and timestamp >= self._started_at()
             and 0 <= time.time() - timestamp <= 1
+            and version == service.observation_version(states)
         )
 
     def execute(self) -> None:

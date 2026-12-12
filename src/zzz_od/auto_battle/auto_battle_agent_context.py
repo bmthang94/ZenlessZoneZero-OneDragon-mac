@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 import cv2
 from cv2.typing import MatLike
 
+from one_dragon.base.conditional_operation.state_record_service import ObservationRecord
 from one_dragon.base.conditional_operation.state_recorder import (
     StateRecord,
     StateRecorder,
@@ -23,6 +24,7 @@ from zzz_od.game_data.agent import (
     AgentEnum,
     AgentStateCheckWay,
     AgentStateDef,
+    AgentTypeEnum,
     CommonAgentStateEnum,
 )
 
@@ -48,8 +50,18 @@ _agent_state_check_method: dict[AgentStateCheckWay, Callable] = {
 }
 
 
-class FrontReadiness(StateRecord):
+class FrontReadiness(ObservationRecord):
     """Mark a team update so an older frame cannot overwrite a later switch."""
+
+    # Include the previous front, which the new front clears through mutual
+    # exclusion. Quick Assist is a separate observation of a target prompt.
+    related_states = frozenset({
+        *(f'前台-{entry.value.agent_name}' for entry in AgentEnum),
+        *(f'前台-{entry.value}' for entry in AgentTypeEnum),
+        '前台-能量', '前台-特殊技可用', '前台-终结技可用',
+        BattleStateEnum.STATUS_SPECIAL_READY.value,
+        BattleStateEnum.STATUS_ULTIMATE_READY.value,
+    })
 
     def __init__(self, button: BattleStateEnum, timestamp: float, ready: bool) -> None:
         super().__init__(button.value, timestamp, is_clear=not ready)

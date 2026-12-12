@@ -155,10 +155,8 @@ class ConditionalOperator(ConditionalOperatorLoader):
                 elapsed = now - self.last_trigger_time.get(normal_scene_id, 0)
                 cooldown = self.normal_scene.interval_seconds - elapsed
                 if self._task_future is None and cooldown <= 0:
-                    info = self.normal_scene.match_execution(now)
-                    if info is None:
-                        idle = True
-                    else:
+                    info, idle = self._match_scene(self.normal_scene, now)
+                    if info is not None:
                         log.debug(gt('当前场景 主循环 当前条件 {expr_display}', model='log').format(expr_display=info.expr_display))
                         info.priority = self.normal_scene.priority
                         self._emit_debug_decision(
@@ -179,6 +177,16 @@ class ConditionalOperator(ConditionalOperatorLoader):
                     return
             else:
                 time.sleep(0.02)
+
+    def _match_scene(self, scene: Scene, now: float) -> tuple[ExecutionInfo | None, bool]:
+        """Return a stable first match. A partial observation must not cause an idle attack."""
+        version = self.state_record_service.observation_version(scene.usage_states)
+        if version is None:
+            return None, False
+        info = scene.match_execution(now)
+        if version != self.state_record_service.observation_version(scene.usage_states):
+            return None, False
+        return info, info is None
 
     def _on_normal_scene_idle(self, trigger_time: float) -> None:
         """
@@ -203,7 +211,7 @@ class ConditionalOperator(ConditionalOperatorLoader):
             if trigger_time - last_trigger_time < scene.interval_seconds:  # 冷却时间没过 不触发
                 return
 
-            new_execution_info = scene.match_execution(trigger_time)
+            new_execution_info, _ = self._match_scene(scene, trigger_time)
             # 若new_execution_info为空，即无匹配state，则不打断当前运行
             if new_execution_info is None:
                 return
