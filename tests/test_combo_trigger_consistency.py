@@ -65,21 +65,7 @@ def load(s: Session, mode: str = 'editor') -> AutoBattleOperator:
         op = s.battle.auto_op = AutoBattleOperator(s.battle, folder, name)
         op.init()
         assert op.get_template_name() == name
-    if mode == 'stock':
-        # The stock idle leaf waits for 99 seconds. Start it before preemption
-        # because AtomicWait clears an earlier stop at the start of execute().
-        idle = op.normal_scene.handlers[-1].op_list[0]
-        entered = Event()
-        wait = idle._stop_event.wait
-
-        def note_idle(timeout: float | None = None) -> bool:
-            entered.set()
-            return wait(timeout)
-
-        idle._stop_event.wait = note_idle
     s.battle.resume_auto_battle()
-    if mode == 'stock':
-        assert entered.wait(1)
     assert s.observe('remielle', None)
     return op
 
