@@ -48,6 +48,13 @@ _agent_state_check_method: dict[AgentStateCheckWay, Callable] = {
 }
 
 
+class FrontReadiness(StateRecord):
+    """Mark a team update so an older frame cannot overwrite a later switch."""
+
+    def __init__(self, button: BattleStateEnum, timestamp: float, ready: bool) -> None:
+        super().__init__(button.value, timestamp, is_clear=not ready)
+
+
 class AgentInfo:
 
     def __init__(self, agent: Agent | None, energy: int = 0,
@@ -70,6 +77,10 @@ class TeamInfo:
         self.agent_list_diff_since: float = 0  # 名单开始持续不一致的时间 0 表示还没开始计
         self.agent_count_max: int = 0  # 全量识别期间认到过的最多人数 用来识别残缺结果
         self.update_agent_lock = threading.Lock()
+        self.observed_at: float = 0
+        self.switched_at: float = 0
+        self.first_frame_after_switch: float = 0
+        self.predicted_front: Agent | None = None
         self.agent_update_time: float = 0  # 识别角色的更新时间
 
         if agent_names is not None:
@@ -143,6 +154,9 @@ class TeamInfo:
 
             if update_time < self.agent_update_time:  # 可能是过时的截图 这时候不更新
                 return False
+            if self.observed_at <= self.switched_at < update_time:
+                self.first_frame_after_switch = update_time
+            self.observed_at = update_time
             self.agent_update_time = update_time
 
             # log.debug('当前角色列表 %s', [
@@ -190,6 +204,11 @@ class TeamInfo:
             self.agent_list_diff_since = 0
             self.agent_count_max = 0
 
+    def _predict_switch(self, agents: list[AgentInfo], update_time: float) -> None:
+        self.agent_list = agents
+        self.agent_update_time = self.switched_at = update_time
+        self.predicted_front = agents[0].agent
+
     def switch_next_agent(self, update_time: float) -> bool:
         """
         切换到下一个代理人
@@ -202,8 +221,6 @@ class TeamInfo:
 
             if self.agent_list is None or len(self.agent_list) == 0:
                 return False
-            self.agent_update_time = update_time
-
             not_none_agent_list = []
             none_cnt: int = 0
             for i in self.agent_list:
@@ -221,7 +238,7 @@ class TeamInfo:
             for _ in range(none_cnt):
                 next_agent_list.append(AgentInfo(None, 0))
 
-            self.agent_list = next_agent_list
+            self._predict_switch(next_agent_list, update_time)
 
             # log.debug('切换下一个 更新后角色列表 %s 更新时间 %.4f',
             #           [ i.agent.agent_name if i.agent is not None else 'none' for i in self.agent_list],
@@ -241,8 +258,6 @@ class TeamInfo:
 
             if self.agent_list is None or len(self.agent_list) == 0:
                 return False
-            self.agent_update_time = update_time
-
             not_none_agent_list = []
             none_cnt: int = 0
             for i in self.agent_list:
@@ -259,7 +274,7 @@ class TeamInfo:
 
             for _ in range(none_cnt):
                 next_agent_list.append(AgentInfo(None, 0))
-            self.agent_list = next_agent_list
+            self._predict_switch(next_agent_list, update_time)
 
             # log.debug('切换上一个 更新后角色列表 %s 更新时间 %.4f',
             #           [ i.agent.agent_name if i.agent is not None else 'none' for i in self.agent_list],
@@ -327,7 +342,6 @@ class AutoBattleAgentContext:
 
         # 上一次识别的时间
         self._last_check_agent_time: float = 0
-        self._last_switch_agent_time: float = 0
         self._last_ultimate_time: float = 0  # 上次释放终结技的时间
 
     def init_screen_area(self) -> None:
@@ -358,7 +372,6 @@ class AutoBattleAgentContext:
         self.team_info: TeamInfo = TeamInfo()
         # 上一次识别的时间
         self._last_check_agent_time: float = 0
-        self._last_switch_agent_time: float = 0
 
     def get_possible_agent_list(self) -> list[tuple[Agent, str | None]] | None:
         """
@@ -907,11 +920,26 @@ class AutoBattleAgentContext:
                 return []
 
             # 构建新的列表，目标角色在第一位
-            self.team_info.agent_list = [target_agent_info] + other_agent_infos
-            self.team_info.agent_update_time = update_time
+            if update_time < self.team_info.agent_update_time:
+                return []
+            self.team_info._predict_switch([target_agent_info] + other_agent_infos, update_time)
 
         # 使用通用的状态生成函数来创建所有更新记录
         return self._get_agent_state_records(update_time, switch=True)
+
+    def readiness_since(self, execution_time: float) -> float:
+        """A step following a switch needs a new frame of the intended front."""
+        team = self.team_info
+        with team.update_agent_lock:
+            if not team.switched_at:
+                return 0
+            if team.observed_at <= team.switched_at or not team.agent_list:
+                return float('inf')
+            # A leaf may also have matched the predicted front before the first frame.
+            if (execution_time <= team.first_frame_after_switch
+                    and team.agent_list[0].agent != team.predicted_front):
+                return float('inf')
+            return team.observed_at
 
     def _get_agent_state_records(self, update_time: float, switch: bool = False) -> list[StateRecord]:
         """
@@ -921,9 +949,21 @@ class AutoBattleAgentContext:
         :return:
         """
         state_records = []
-        for i in range(len(self.team_info.agent_list)):
+        team = self.team_info
+        with team.update_agent_lock:
+            if update_time < team.agent_update_time:
+                return []
+            agents = team.agent_list
+            switched_at = team.switched_at
+            observed = not switch and update_time == team.observed_at and update_time > switched_at
+        for i, agent_info in enumerate(agents):
             prefix = '前台-' if i == 0 else f'后台-{i}-'
-            agent_info = self.team_info.agent_list[i]
+            special_ready = observed and agent_info.agent is not None and agent_info.special_ready
+            ultimate_ready = observed and agent_info.agent is not None and agent_info.ultimate_ready
+            if i == 0 and not observed:
+                # Invalidate the old buttons before publishing a predicted front.
+                state_records.append(FrontReadiness(BattleStateEnum.STATUS_SPECIAL_READY, update_time, False))
+                state_records.append(FrontReadiness(BattleStateEnum.STATUS_ULTIMATE_READY, update_time, False))
 
             # 需要识别到角色的状态
             agent = agent_info.agent
@@ -936,22 +976,21 @@ class AutoBattleAgentContext:
                 if i == 0 and switch:
                     state_records.append(StateRecord(f'切换角色-{agent.agent_name}', update_time))
                     state_records.append(StateRecord(f'切换角色-{agent.agent_type.value}', update_time))
-                    self._last_switch_agent_time = update_time
 
                 state_records.append(StateRecord(f'{agent.agent_name}-能量', update_time, agent_info.energy))
 
                 # 只有距离上次切换超过0.3秒才更新终结技和特殊技状态，防止丢失
-                if update_time - self._last_switch_agent_time >= 0.1:
-                    state_records.append(StateRecord(f'{agent.agent_name}-终结技可用', update_time, is_clear=not agent_info.ultimate_ready))
-                    state_records.append(StateRecord(f'{agent.agent_name}-特殊技可用', update_time, is_clear=not agent_info.special_ready))
+                if observed and update_time - switched_at >= 0.1:
+                    state_records.append(StateRecord(f'{agent.agent_name}-终结技可用', update_time, is_clear=not ultimate_ready))
+                    state_records.append(StateRecord(f'{agent.agent_name}-特殊技可用', update_time, is_clear=not special_ready))
 
             # 特殊技和终结技的按钮
-            if i == 0:
-                state_records.append(StateRecord(BattleStateEnum.STATUS_SPECIAL_READY.value, update_time, is_clear=not agent_info.special_ready))
-                state_records.append(StateRecord(BattleStateEnum.STATUS_ULTIMATE_READY.value, update_time, is_clear=not agent_info.ultimate_ready))
+            if i == 0 and observed:
+                state_records.append(FrontReadiness(BattleStateEnum.STATUS_SPECIAL_READY, update_time, special_ready))
+                state_records.append(FrontReadiness(BattleStateEnum.STATUS_ULTIMATE_READY, update_time, ultimate_ready))
 
                 # 自动释放终结技逻辑
-                if (agent_info.ultimate_ready and
+                if (ultimate_ready and
                     self.ctx.auto_battle_context.auto_ultimate_enabled and
                     self.ctx.auto_battle_context.auto_op is not None and
                     self.ctx.auto_battle_context.auto_op.is_running):
@@ -963,8 +1002,8 @@ class AutoBattleAgentContext:
                         self._last_ultimate_time = update_time
 
             state_records.append(StateRecord(f'{prefix}能量', update_time, agent_info.energy))
-            state_records.append(StateRecord(f'{prefix}特殊技可用', update_time, is_clear=not agent_info.special_ready))
-            state_records.append(StateRecord(f'{prefix}终结技可用', update_time, is_clear=not agent_info.ultimate_ready))
+            state_records.append(StateRecord(f'{prefix}特殊技可用', update_time, is_clear=not special_ready))
+            state_records.append(StateRecord(f'{prefix}终结技可用', update_time, is_clear=not ultimate_ready))
 
         return state_records
 

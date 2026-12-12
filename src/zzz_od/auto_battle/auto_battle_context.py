@@ -19,7 +19,10 @@ from one_dragon.utils import cal_utils, cv2_utils, gpu_executor, str_utils, thre
 from one_dragon.utils.i18_utils import gt
 from one_dragon.utils.log_utils import log
 from zzz_od.auto_battle.atomic_op.atomic_op_factory import AtomicOpFactory
-from zzz_od.auto_battle.auto_battle_agent_context import AutoBattleAgentContext
+from zzz_od.auto_battle.auto_battle_agent_context import (
+    AutoBattleAgentContext,
+    FrontReadiness,
+)
 from zzz_od.auto_battle.auto_battle_custom_context import AutoBattleCustomContext
 from zzz_od.auto_battle.auto_battle_dodge_context import AutoBattleDodgeContext
 from zzz_od.auto_battle.auto_battle_operator import AutoBattleOperator
@@ -42,6 +45,35 @@ _battle_state_check_executor = ThreadPoolExecutor(thread_name_prefix='od_battle_
 BTN_BAN_CHECK_INTERVAL: float = 0.02  # 按键禁用的识别间隔秒
 
 
+class _BattleRecords(AutoBattleStateRecordService):
+    """Serialize detector publication with resetting and launching a battle."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.session_lock = threading.RLock()
+        self.started_at: float = 0
+        self._front_time: float = 0
+
+    def batch_update_states(self, state_records: list[StateRecord]) -> None:
+        # Scripted flags can be backdated and interrupted by a detector event.
+        if all(record.state_name.startswith('自定义-') for record in state_records):
+            super().batch_update_states(state_records)
+            return
+        with self.session_lock:
+            # A frame captured before the reset can finish processing afterwards.
+            for record in state_records:
+                if 0 < record.trigger_time < self.started_at:
+                    return
+                if isinstance(record, FrontReadiness):
+                    # Discard delayed team batches as a unit, including their front.
+                    if record.trigger_time < self._front_time:
+                        # Keep input events completed after this frame.
+                        state_records = [r for r in state_records if r.trigger_time > record.trigger_time]
+                        break
+                    self._front_time = record.trigger_time
+            super().batch_update_states(state_records)
+
+
 class AutoBattleContext:
 
     def __init__(self, ctx: ZContext):
@@ -51,7 +83,7 @@ class AutoBattleContext:
         self.custom_context: AutoBattleCustomContext = AutoBattleCustomContext(self.ctx)
         self.target_context: AutoBattleTargetContext = AutoBattleTargetContext(self.ctx)
         self.atomic_op_factory: AtomicOpFactory = AtomicOpFactory(self)
-        self.state_record_service: AutoBattleStateRecordService = AutoBattleStateRecordService()
+        self.state_record_service: _BattleRecords = _BattleRecords()
 
         self.auto_op: AutoBattleOperator | None = None
         self._op_cache: dict[str, AutoBattleOperator] = {}  # 缓存自动战斗配置
@@ -177,28 +209,25 @@ class AutoBattleContext:
         self.target_context.init_auto_op(auto_op=self.auto_op)
 
     def start_auto_battle(self) -> None:
-        """
-        开始自动战斗
-        """
-        if self.auto_op is not None:
-            # 清空之前检测到的状态
-            self.auto_ultimate_enabled = True  # 默认每次开启自动战斗时 开启自动终结技
-
-            self.init_battle_context()
-            self.auto_op.start_running_async()
-            self.start_context_async()
-            self.clear_all_states()
+        self._launch_auto_battle(resume=False)
 
     def resume_auto_battle(self) -> None:
-        """
-        恢复自动战斗
-        """
-        if self.auto_op is not None:
-            # 清空之前检测到的状态
+        self._launch_auto_battle(resume=True)
 
-            self.auto_op.start_running_async()
-            self.start_context_async()
+    def _launch_auto_battle(self, *, resume: bool) -> None:
+        service = self.state_record_service
+        with service.session_lock:
+            op = self.auto_op
+            if op is None or op.is_running:
+                return
+            if not resume:
+                self.auto_ultimate_enabled = True
+                self.init_battle_context()
+            service.started_at = time.time()
             self.clear_all_states()
+            started = op.start_running_async(started_at=service.started_at)
+        if started:
+            self.start_context_async()
 
     def clear_all_states(self) -> None:
         """
@@ -316,17 +345,13 @@ class AutoBattleContext:
         if update_agent and not release:
             self._release_keys()
 
-        start_time = time.time()
+        # Capture the intended front before a frame can arrive during the press.
+        agent_records = (
+            self.agent_context.switch_next_agent(time.time(), False, check_agent=True)
+            if update_agent else []
+        )
         self.ctx.controller.switch_next(press=press, press_time=press_time, release=release)
-
-        finish_time = time.time()
-        state_records = [StateRecord(e, finish_time)]
-        if update_agent:
-            # 切换角色的状态时间应该是按键开始时间
-            agent_records = self.agent_context.switch_next_agent(start_time, False, check_agent=True)
-            for i in agent_records:
-                state_records.append(i)
-        self.state_record_service.batch_update_states(state_records)
+        self.state_record_service.batch_update_states([StateRecord(e, time.time()), *agent_records])
         self._emit_debug_action(e)
 
     def switch_prev(self, press: bool = False, press_time: float | None = None, release: bool = False):
@@ -344,17 +369,13 @@ class AutoBattleContext:
         if update_agent and not release:
             self._release_keys()
 
-        start_time = time.time()
+        # Capture the intended front before a frame can arrive during the press.
+        agent_records = (
+            self.agent_context.switch_prev_agent(time.time(), False, check_agent=True)
+            if update_agent else []
+        )
         self.ctx.controller.switch_prev(press=press, press_time=press_time, release=release)
-
-        finish_time = time.time()
-        state_records = [StateRecord(e, finish_time)]
-        if update_agent:
-            # 切换角色的状态时间应该是按键开始时间
-            agent_records = self.agent_context.switch_prev_agent(start_time, False, check_agent=True)
-            for i in agent_records:
-                state_records.append(i)
-        self.state_record_service.batch_update_states(state_records)
+        self.state_record_service.batch_update_states([StateRecord(e, time.time()), *agent_records])
         self._emit_debug_action(e)
 
     def switch_backup(self, press: bool = False, press_time: float | None = None, release: bool = False):

@@ -16,6 +16,7 @@ from one_dragon.utils.log_utils import log
 from zzz_od.auto_battle.atomic_op.btn_lock import AtomicBtnLock
 from zzz_od.auto_battle.atomic_op.conditional_step import AtomicConditionalStep
 from zzz_od.auto_battle.atomic_op.turn import AtomicTurn
+from zzz_od.auto_battle.auto_battle_state import BattleStateEnum
 from zzz_od.context.zzz_context import ZContext
 
 if TYPE_CHECKING:
@@ -158,10 +159,11 @@ class AutoBattleOperator(ConditionalOperator):
                 else ()
             )
             step = self.ctx.atomic_op_factory.get_atomic_op(
-                op_def, team_names=team, started_at=lambda: self._guard_started_at,
+                op_def, team_names=team, started_at=lambda: self._guard_since(state),
             )
             if isinstance(step, AtomicConditionalStep):
-                self._guard_states.add(step.spec.state)
+                state = step.spec.state
+                self._guard_states.add(state)
             return step
         return self.ctx.atomic_op_factory.get_atomic_op(op_def)
 
@@ -172,10 +174,17 @@ class AutoBattleOperator(ConditionalOperator):
         """
         ConditionalOperator.dispose(self)
 
-    def start_running_async(self) -> bool:
-        # The context clears recorders after scheduling the first match on resume.
+    def _guard_since(self, state: str) -> float:
+        if state in (BattleStateEnum.STATUS_SPECIAL_READY.value, BattleStateEnum.STATUS_ULTIMATE_READY.value):
+            executor = self.running_executor
+            since = self.ctx.agent_context.readiness_since(executor.trigger_time if executor else 0)
+            return max(self._guard_started_at, since)
+        return self._guard_started_at
+
+    def start_running_async(self, *, started_at: float | None = None) -> bool:
+        # Direct operator starts also need a lower bound for guarded steps.
         if self._guard_states and not self.is_running:
-            self._guard_started_at = time.time()
+            self._guard_started_at = time.time() if started_at is None else started_at
         success = ConditionalOperator.start_running_async(self)
         if success:
             self._periodic_generation += 1
