@@ -20,6 +20,8 @@ from one_dragon.utils import os_utils, yaml_utils
 
 if TYPE_CHECKING:
     from one_dragon.base.conditional_operation.state_handler import StateHandler
+    from zzz_od.auto_battle.auto_battle_context import AutoBattleContext
+    from zzz_od.auto_battle.auto_battle_operator import AutoBattleOperator
     from zzz_od.context.zzz_context import ZContext
 
 _PRESETS = 'auto_battle'
@@ -324,35 +326,102 @@ def _check_leaves(handlers: list[StateHandler]) -> None:
             raise ValueError('Add a supported operation to each leaf.')
 
 
-def _check_operators(name: str, expected: dict[str, Any]) -> None:
-    from one_dragon.base.conditional_operation.loader import ConditionalOperatorLoader
-    from zzz_od.application.battle_assistant.combo_editor.rules import expand_preset
-    from zzz_od.auto_battle.auto_battle_context import AutoBattleContext
+def _checked_operator(
+    battle: AutoBattleContext, name: str, merged: bool, expected: dict[str, Any]
+) -> AutoBattleOperator:
     from zzz_od.auto_battle.auto_battle_operator import AutoBattleOperator
 
-    scenes = expand_preset(expected)['scenes']
-    if not scenes:
+    operator = AutoBattleOperator(battle, _PRESETS, name, read_from_merged=merged)
+    try:
+        if operator.get_template_name() != name:
+            raise ValueError('The operator selected a fallback preset.')
+        operator.init()
+        if [scene.original_data for scene in operator.scenes] != expected['scenes']:
+            raise ValueError(
+                'The selected scenes differ. Check the active preset variant.'
+            )
+        if any(getattr(operator, key) != expected[key] for key in _OPERATIONAL_FIELDS):
+            raise ValueError(
+                'The selected settings differ. Check the active preset variant.'
+            )
+        for scene in operator.scenes:
+            _check_leaves(scene.handlers)
+        return operator
+    except Exception:
+        operator.dispose()
+        raise
+
+
+def _check_operators(name: str, expected: dict[str, Any]) -> None:
+    from one_dragon.base.conditional_operation.loader import ConditionalOperatorLoader
+    from zzz_od.auto_battle.auto_battle_context import AutoBattleContext
+
+    behavior = _behavior(name, expected, False)
+    if not behavior['scenes']:
         raise ValueError('Add at least one scene before saving.')
     for merged in (False, True):
+        if (
+            ConditionalOperatorLoader.load_yaml_config([_PRESETS], name, merged)
+            != expected
+        ):
+            raise ValueError('The selected preset differs from the draft.')
         battle = AutoBattleContext(cast('ZContext', SimpleNamespace()))
-        operator = AutoBattleOperator(battle, _PRESETS, name, read_from_merged=merged)
-        try:
-            if operator.get_template_name() != name:
-                raise ValueError('The operator selected a fallback preset.')
-            if (
-                ConditionalOperatorLoader.load_yaml_config([_PRESETS], name, merged)
-                != expected
-            ):
-                raise ValueError('The selected preset differs from the draft.')
-            operator.init()
-            if [scene.original_data for scene in operator.scenes] != scenes:
+        _checked_operator(battle, name, merged, behavior).dispose()
+
+
+def verify_selection(ctx: ZContext, name: str, draft: dict[str, Any]) -> None:
+    """Verify a saved plain preset before assigning its name in Battle Assistant.
+
+    The next matching load repeats the checks against the same file snapshots.
+    Keep the original Draft for template references. A plain mapping cannot
+    establish which template bytes were validated. No battle is started here.
+    """
+    from zzz_od.application.battle_assistant.combo_editor.rules import validate_preset
+    from zzz_od.auto_battle.auto_battle_context import AutoBattleContext
+
+    try:
+        merged = ctx.battle_assistant_config.use_merged_file
+        saved = load_draft(name, use_merged_file=merged, choice='source')
+        if saved.filename != f'{name}.yml' or saved != draft:
+            raise ValueError(
+                'The saved preset changed. Reopen it and validate a new copy.'
+            )
+        for path, content in _templates(saved).items():
+            if not isinstance(draft, Draft) or draft.files.get(path) != content:
                 raise ValueError(
-                    'The selected scenes differ from the validated scenes.'
+                    'A template changed or lacks a snapshot. Reopen the saved preset.'
                 )
-            for scene in operator.scenes:
-                _check_leaves(scene.handlers)
-        finally:
-            operator.dispose()
+        validate_preset(saved)
+        expected = _behavior(name, saved, False)
+        active = saved
+        if saved.sources.active_file != saved.filename:
+            active = load_draft(name, use_merged_file=merged, choice='active')
+            validate_preset(active)
+
+        def load(battle: AutoBattleContext, current_mode: bool) -> AutoBattleOperator:
+            if current_mode != merged:
+                raise ValueError(
+                    'Auto Battle mode changed. Select the saved preset again.'
+                )
+            saved.check_source()
+            if active is not saved:
+                active.check_source()
+            return _checked_operator(battle, name, merged, expected)
+
+        isolated = AutoBattleContext(cast('ZContext', SimpleNamespace()))
+        load(isolated, merged).dispose()
+        ctx.auto_battle_context.prepare_verified_selection(name, load)
+    except (
+        OSError,
+        yaml.YAMLError,
+        TypeError,
+        KeyError,
+        RuntimeError,
+        AttributeError,
+    ) as exc:
+        raise ValueError(
+            f'Cannot verify {name!r}. Reopen the saved preset: {exc}'
+        ) from exc
 
 
 def _validate_child(name: str) -> None:

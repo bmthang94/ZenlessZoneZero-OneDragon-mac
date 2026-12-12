@@ -31,6 +31,8 @@ from zzz_od.auto_battle.auto_battle_target_context import AutoBattleTargetContex
 from zzz_od.game_data.agent import Agent, AgentEnum
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from one_dragon.base.geometry.rectangle import Rect
     from zzz_od.context.zzz_context import ZContext
 
@@ -53,6 +55,9 @@ class AutoBattleContext:
 
         self.auto_op: AutoBattleOperator | None = None
         self._op_cache: dict[str, AutoBattleOperator] = {}  # 缓存自动战斗配置
+        self._verified_selection: tuple[
+            str, Callable[[AutoBattleContext, bool], AutoBattleOperator]
+        ] | None = None
 
         # 识别区域
         self._check_distance_area: ScreenArea | None = None
@@ -94,6 +99,20 @@ class AutoBattleContext:
         self._last_btn_ban_time: float = 0
         self._last_btn_ban_result: dict[str, bool] = {}
 
+    def _check_selection_idle(self, name: str) -> None:
+        for operator in (self.auto_op, self._op_cache.get(f'auto_battle-{name}')):
+            if operator is not None and (
+                operator.is_running or operator.running_executor_cnt.get() > 0
+            ):
+                raise ValueError('Stop Auto Battle before selecting a saved preset.')
+
+    def prepare_verified_selection(
+        self, name: str, load: Callable[[AutoBattleContext, bool], AutoBattleOperator]
+    ) -> None:
+        """Recheck the editor selection on the next matching Auto Battle load."""
+        self._check_selection_idle(name)
+        self._verified_selection = (name, load)
+
     def init_auto_op(
         self,
         op_name: str,
@@ -106,14 +125,27 @@ class AutoBattleContext:
             sub_dir: 子文件夹
             op_name: 模板名称
         """
-        # 先设置为空 防止中途错误又保留了旧的值
+        key = f'{sub_dir}-{op_name}'
+        read_from_merged = self.ctx.battle_assistant_config.use_merged_file
+        pending = self._verified_selection
+        load = (
+            pending[1] if pending and sub_dir == 'auto_battle' and pending[0] == op_name
+            else None
+        )
+        if load is not None:
+            self._check_selection_idle(op_name)
         self.auto_op = None
 
-        key = f'{sub_dir}-{op_name}'
-        # 只有是从合并文件读取 才使用缓存
-        read_from_merged = self.ctx.battle_assistant_config.use_merged_file
         cached = self._op_cache.get(key) if read_from_merged else None
-        if cached is None:
+        if load is not None:
+            cached = load(self, read_from_merged)
+            previous = self._op_cache.pop(key, None)
+            if previous is not None:
+                previous.dispose()
+            if read_from_merged:
+                self._op_cache[key] = cached
+            self._verified_selection = None
+        elif cached is None:
             candidate = AutoBattleOperator(
                 ctx=self,
                 sub_dir=sub_dir,

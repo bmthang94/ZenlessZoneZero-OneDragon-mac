@@ -37,6 +37,8 @@ from zzz_od.auto_battle.auto_battle_context import AutoBattleContext
 from zzz_od.auto_battle.auto_battle_operator import AutoBattleOperator
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
+
     from zzz_od.context.zzz_context import ZContext
 
 SOURCE = 'Remielle M2 - Phoenix - Velina'
@@ -463,47 +465,55 @@ def test_merged_only_never_imports_fallback(presets: Path) -> None:
     assert load_draft('X', use_merged_file=False, choice='merged') == data
 
 
-@pytest.mark.parametrize('merged', [True, False])
-def test_same_context_dispatch_after_missing_preset_is_saved(
-    presets: Path, monkeypatch: pytest.MonkeyPatch, merged: bool
-) -> None:
-    write(presets / '全配队通用.yml', single_action('special'))
-    ctx = SimpleNamespace(
-        battle_assistant_config=SimpleNamespace(use_merged_file=merged)
-    )
+@pytest.fixture
+def selection_context(
+    monkeypatch: pytest.MonkeyPatch,
+) -> Iterator[tuple[ZContext, list[str]]]:
+    ctx = SimpleNamespace(battle_assistant_config=SimpleNamespace(use_merged_file=True))
     battle = AutoBattleContext(cast('ZContext', ctx))
     ctx.auto_battle_context = battle
     # Skip model loading and updates to shared detector intervals.
     for detector in (battle.dodge_context, battle.target_context):
         monkeypatch.setattr(detector, 'init_auto_op', lambda auto_op: None)
-    calls = []
+    calls: list[str] = []
     battle.normal_attack = lambda **_: calls.append('basic')
     battle.special_attack = lambda **_: calls.append('special')
-
-    def dispatch(name: str) -> AutoBattleOperator:
-        battle.init_auto_op(name)
-        op = battle.auto_op
-        assert op is not None
-        now = 1_800_000_000.0
-        battle.state_record_service.update_state(StateRecord('前台-蕾米埃尔', now))
-        match = op.normal_scene.match_execution(now)
-        assert OperationExecutor(match.op_list, now).run_async().result(timeout=3)
-        return op
-
     try:
-        fallback = dispatch('New')
-        assert fallback.get_template_name() == '全配队通用'
-        save_new('New', single_action('basic'))
-        assert battle.auto_op is fallback
-        actual = dispatch('New')
-        assert actual.get_template_name() == 'New'
-        assert calls == ['special', 'basic']
-        if merged:
-            assert dispatch('New') is actual
-            assert dispatch('全配队通用') is fallback
+        yield cast('ZContext', ctx), calls
     finally:
         for operator in list(battle.state_record_service.op_list):
             operator.dispose()
+
+
+def dispatch(ctx: ZContext, name: str) -> AutoBattleOperator:
+    battle = ctx.auto_battle_context
+    battle.init_auto_op(name, sub_dir='auto_battle')
+    op = battle.auto_op
+    assert op is not None
+    now = 1_800_000_000.0
+    battle.state_record_service.update_state(StateRecord('前台-蕾米埃尔', now))
+    match = op.normal_scene.match_execution(now)
+    assert OperationExecutor(match.op_list, now).run_async().result(timeout=3)
+    return op
+
+
+@pytest.mark.parametrize('merged', [True, False])
+def test_same_context_dispatch_after_missing_preset_is_saved(
+    presets: Path, selection_context: tuple[ZContext, list[str]], merged: bool
+) -> None:
+    write(presets / '全配队通用.yml', single_action('special'))
+    ctx, calls = selection_context
+    ctx.battle_assistant_config.use_merged_file = merged
+    fallback = dispatch(ctx, 'New')
+    assert fallback.get_template_name() == '全配队通用'
+    save_new('New', single_action('basic'))
+    assert ctx.auto_battle_context.auto_op is fallback
+    actual = dispatch(ctx, 'New')
+    assert actual.get_template_name() == 'New'
+    assert calls == ['special', 'basic']
+    if merged:
+        assert dispatch(ctx, 'New') is actual
+        assert dispatch(ctx, '全配队通用') is fallback
 
 
 def test_explicit_choice_validates_the_selected_original(presets: Path) -> None:
@@ -533,3 +543,144 @@ def test_source_mode_tracks_new_merged_sibling(presets: Path) -> None:
     write(presets / 'X.merged.yml', single_action('special'))
     with pytest.raises(ValueError, match='source changed'):
         save_new('Stale', draft)
+
+
+@pytest.mark.parametrize('merged', [True, False])
+def test_verified_selection_replaces_only_the_republished_name(
+    presets: Path, selection_context: tuple[ZContext, list[str]], merged: bool
+) -> None:
+    ctx, calls = selection_context
+    battle = ctx.auto_battle_context
+    ctx.battle_assistant_config.use_merged_file = merged
+    write(presets / 'Other.yml', single_action('special'))
+    unrelated = dispatch(ctx, 'Other')
+    path = presets / 'X.yml'
+    write(path, single_action('special'))
+    old = dispatch(ctx, 'X')
+    path.unlink()
+    expected = single_action('basic')
+    expected['check_quick_interval'] = 0.25
+    save_new('X', expected)
+    content = path.read_bytes()
+    assert storage.verify_selection(ctx, 'X', expected) is None
+    assert battle.auto_op is old
+    assert calls == ['special', 'special']
+    actual = dispatch(ctx, 'X')
+    assert actual.get_template_name() == 'X'
+    assert actual.check_quick_interval == 0.25
+    assert calls[-1] == 'basic'
+    assert path.read_bytes() == content
+    if merged:
+        assert old not in battle.state_record_service.op_list
+        assert dispatch(ctx, 'X') is actual
+        assert dispatch(ctx, 'Other') is unrelated
+
+
+@pytest.mark.parametrize('change', ['missing', 'actions', 'settings', 'shadow'])
+def test_selection_rejects_changes_before_and_after_verification(
+    presets: Path, selection_context: tuple[ZContext, list[str]], change: str
+) -> None:
+    ctx, calls = selection_context
+    expected = single_action('basic')
+    path = presets / 'X.yml'
+    write(path, expected)
+    write(presets / '全配队通用.yml', expected)
+    storage.verify_selection(ctx, 'X', expected)
+    if change == 'missing':
+        path.unlink()
+    elif change == 'actions':
+        write(path, single_action('special'))
+    elif change == 'settings':
+        write(path, {**expected, 'auto_lock_interval': 2})
+    else:
+        write(presets / 'X.merged.yml', {**expected, 'fallback_attack_enabled': True})
+    with pytest.raises(ValueError):
+        ctx.auto_battle_context.init_auto_op('X')
+    with pytest.raises(ValueError):
+        storage.verify_selection(ctx, 'X', expected)
+    assert not calls
+    assert not ctx.auto_battle_context.state_record_service.op_list
+
+
+def test_selection_checks_current_mode_and_rechecks_mode_at_load(
+    presets: Path, selection_context: tuple[ZContext, list[str]]
+) -> None:
+    ctx, calls = selection_context
+    expected = single_action('basic')
+    write(presets / 'X.yml', expected)
+    write(presets / 'X.merged.yml', single_action('special'))
+    ctx.battle_assistant_config.use_merged_file = False
+    storage.verify_selection(ctx, 'X', expected)
+    ctx.battle_assistant_config.use_merged_file = True
+    with pytest.raises(ValueError, match='mode'):
+        ctx.auto_battle_context.init_auto_op('X')
+    assert not calls
+    ctx.battle_assistant_config.use_merged_file = False
+    storage.verify_selection(ctx, 'X', expected)
+    dispatch(ctx, 'X')
+    assert calls == ['basic']
+
+
+def test_selection_does_not_replace_a_running_operator(
+    presets: Path,
+    selection_context: tuple[ZContext, list[str]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ctx, calls = selection_context
+    expected = single_action('basic')
+    write(presets / 'X.yml', expected)
+    old = dispatch(ctx, 'X')
+    storage.verify_selection(ctx, 'X', expected)
+    monkeypatch.setattr(old, 'is_running', True)
+    with pytest.raises(ValueError, match='Stop'):
+        storage.verify_selection(ctx, 'X', expected)
+    with pytest.raises(ValueError, match='Stop'):
+        ctx.auto_battle_context.init_auto_op('X')
+    assert ctx.auto_battle_context.auto_op is old and old.is_running
+    assert calls == ['basic']
+
+
+def test_selection_checks_saved_template_actions(
+    presets: Path, selection_context: tuple[ZContext, list[str]]
+) -> None:
+    ctx, calls = selection_context
+    source = single_action('basic')
+    handler = source['scenes'][0]['handlers'][0]
+    template = presets.parent / 'auto_battle_operation/Hit.yml'
+    write(template, {'operations': handler['operations']})
+    handler['operations'] = [{'operation_template': 'Hit'}]
+    write(presets / 'Source.yml', source)
+    draft = load_draft('Source')
+    save_new('X', draft)
+    storage.verify_selection(ctx, 'X', draft)
+    dispatch(ctx, 'X')
+    assert calls == ['basic']
+    write(template, {'operations': [{'op_name': '按键-特殊攻击'}]})
+    with pytest.raises(ValueError, match='template'):
+        storage.verify_selection(ctx, 'X', draft)
+
+
+def test_equivalent_merged_selection_preserves_unrelated_cache_and_rechecks_template(
+    presets: Path, selection_context: tuple[ZContext, list[str]]
+) -> None:
+    ctx, calls = selection_context
+    expected = single_action('basic')
+    write(presets / 'X.yml', expected)
+    write(presets / 'Other.yml', single_action('special'))
+    unrelated = dispatch(ctx, 'Other')
+    active = deepcopy(expected)
+    active['check_agent_interval'] = 0.5
+    handler = active['scenes'][0]['handlers'][0]
+    template = presets.parent / 'auto_battle_operation/Hit.yml'
+    write(template, {'operations': handler['operations']})
+    handler['operations'] = [{'operation_template': 'Hit'}]
+    write(presets / 'X.merged.yml', active)
+    storage.verify_selection(ctx, 'X', expected)
+    assert dispatch(ctx, 'Other') is unrelated
+    write(template, {'operations': [{'op_name': '按键-特殊攻击'}]})
+    with pytest.raises(ValueError, match='changed'):
+        ctx.auto_battle_context.init_auto_op('X')
+    with pytest.raises(ValueError, match='scenes differ'):
+        storage.verify_selection(ctx, 'X', expected)
+    assert ctx.auto_battle_context.state_record_service.op_list == {unrelated}
+    assert calls == ['special', 'special']
