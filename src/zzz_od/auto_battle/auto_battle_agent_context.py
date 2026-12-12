@@ -574,7 +574,9 @@ class AutoBattleAgentContext:
 
         return None, None
 
-    def _check_agent_state_in_parallel(self, screen: MatLike, screenshot_time: float, agent_state_list: list[CheckAgentState]) -> list[StateRecord]:
+    def _check_agent_state_in_parallel(
+        self, screen: MatLike, screenshot_time: float, agent_state_list: list[CheckAgentState],
+    ) -> list[StateRecord | None]:
         """
         并行识别多个角色状态
         :param screen: 游戏画面
@@ -586,12 +588,11 @@ class AutoBattleAgentContext:
         for state in agent_state_list:
             future_list.append(_battle_agent_context_executor.submit(self._check_agent_state, screen, screenshot_time, state))
 
-        result_list: list[StateRecord | None] = []
-        for future in future_list:
+        # The first three groups use fixed offsets, including unavailable readings.
+        result_list: list[StateRecord | None] = [None] * len(future_list)
+        for index, future in enumerate(future_list):
             try:
-                record = future.result()
-                if record is not None:
-                    result_list.append(record)
+                result_list[index] = future.result()
             except Exception:
                 log.error(gt('识别角色状态失败', model='log'), exc_info=True)
 
@@ -605,12 +606,11 @@ class AutoBattleAgentContext:
         :param to_check: 需要识别的状态
         :return:
         """
-        value: int = -1
         state = to_check.state
         check_method = _agent_state_check_method[state.check_way]
         value = check_method(ctx=self.ctx, screen=screen, state_def=state, total=to_check.total, pos=to_check.pos)
 
-        if value > -1 and value >= state.min_value_trigger_state:
+        if value is not None and value > -1 and value >= state.min_value_trigger_state:
             # 对于切人-冷却和格挡破碎，值为0时视为清除信号
             should_clear = False
             if state.state_name in [CommonAgentStateEnum.SWITCH_BAN.value.state_name,
@@ -620,20 +620,10 @@ class AutoBattleAgentContext:
 
             return StateRecord(state.state_name, screenshot_time, value, is_clear=should_clear)
 
-    def _check_all_agent_state(self, screen: MatLike, screenshot_time: float,
-                               screen_agent_list: list[tuple[Agent, str | None]]
-                               ) -> tuple[list[StateRecord], list[StateRecord], list[StateRecord], list[StateRecord]]:
-        """
-        识别所有需要的角色状态
-        - 能量条
-        - 角色独有状态
-        - 血量扣减
-        :param screen: 游戏画面
-        :param screenshot_time: 截图时间
-        :param screen_agent_list: 当前截图的角色列表
-        :return: 三个状态记录 能量、终结技、角色状态
-        """
-
+    def _check_all_agent_state(
+        self, screen: MatLike, screenshot_time: float, screen_agent_list: list[tuple[Agent, str | None]],
+    ) -> tuple[list[StateRecord | None], list[StateRecord | None], list[StateRecord | None], list[StateRecord]]:
+        """Return energy, Special and Ultimate by slot, then the observed optional states."""
         if screen_agent_list is None or len(screen_agent_list) == 0:
             return [], [], [], []
 
@@ -714,7 +704,10 @@ class AutoBattleAgentContext:
         energy_result_list = all_state_result_list[:energy_len]
         special_result_list = all_state_result_list[energy_len:energy_len + special_len]
         ultimate_result_list = all_state_result_list[energy_len + special_len:energy_len + special_len + ultimate_len]
-        other_result_list = all_state_result_list[energy_len + special_len + ultimate_len:]
+        other_result_list = [
+            record for record in all_state_result_list[energy_len + special_len + ultimate_len:]
+            if record is not None
+        ]
 
         return energy_result_list, special_result_list, ultimate_result_list, other_result_list
 

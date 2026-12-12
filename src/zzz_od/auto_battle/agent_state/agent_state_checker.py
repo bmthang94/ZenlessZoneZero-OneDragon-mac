@@ -1,15 +1,21 @@
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
 import cv2
 import numpy as np
 from cv2.typing import MatLike
-from typing import Optional
 
 from one_dragon.utils import cv2_utils
-from zzz_od.context.zzz_context import ZContext
-from zzz_od.game_data.agent import AgentStateDef
-from one_dragon.utils.log_utils import log
+
+if TYPE_CHECKING:
+    from one_dragon.base.screen.template_info import TemplateInfo
+    from zzz_od.context.zzz_context import ZContext
+    from zzz_od.game_data.agent import AgentStateDef
+
 
 def get_template(ctx: ZContext, state_def: AgentStateDef,
-                 total: Optional[int] = None, pos: Optional[int] = None):
+                 total: int | None = None, pos: int | None = None) -> TemplateInfo | None:
     """
     获取对应的角色状态模版
     :param ctx: 上下文
@@ -22,9 +28,9 @@ def get_template(ctx: ZContext, state_def: AgentStateDef,
         template_id = state_def.template_id
     else:
         if total == 2 and pos == 2:  # 只有22位置比较特殊
-            template_id = ('%s_%d_%d' % (state_def.template_id, total, pos))
+            template_id = f'{state_def.template_id}_{total}_{pos}'
         else:
-            template_id = ('%s_%d_%d' % (state_def.template_id, 3, pos))
+            template_id = f'{state_def.template_id}_3_{pos}'
     template = ctx.template_loader.get_template('agent_state', template_id)
     return template
 
@@ -33,8 +39,8 @@ def check_cnt_by_color_range(
         ctx: ZContext,
         screen: MatLike,
         state_def: AgentStateDef,
-        total: Optional[int] = None,
-        pos: Optional[int] = None
+        total: int | None = None,
+        pos: int | None = None
 ) -> int:
     """
     在指定区域内，按颜色判断连通块有多少个
@@ -71,8 +77,8 @@ def check_exist_by_color_range(
         ctx: ZContext,
         screen: MatLike,
         state_def: AgentStateDef,
-        total: Optional[int] = None,
-        pos: Optional[int] = None
+        total: int | None = None,
+        pos: int | None = None
 ) -> int:
     """
     在指定区域内，按颜色判断是否有出现
@@ -91,8 +97,8 @@ def check_length_by_background_gray(
         ctx: ZContext,
         screen: MatLike,
         state_def: AgentStateDef,
-        total: Optional[int] = None,
-        pos: Optional[int] = None
+        total: int | None = None,
+        pos: int | None = None
 ) -> int:
     """
     在指定区域内，按背景的灰度色来反推横条的长度
@@ -148,27 +154,22 @@ def check_length_by_foreground_gray(
         ctx: ZContext,
         screen: MatLike,
         state_def: AgentStateDef,
-        total: Optional[int] = None,
-        pos: Optional[int] = None
+        total: int | None = None,
+        pos: int | None = None
 ) -> int:
-    """
-    在指定区域内，按背景的灰度色来反推横条的长度
-    :param ctx: 上下文
-    :param screen: 游戏画面
-    :param state_def: 角色状态定义
-    :param total: 总角色数量
-    :param pos: 角色位置 从1开始
-    :return: 0~100
-    """
+    """Measure bar length, or return -1 when there are no usable columns."""
     template = get_template(ctx, state_def, total, pos)
     if template is None:
-        return 0
+        return -1
     part = cv2_utils.crop_image_only(screen, template.get_template_rect_by_point())
-    # 模版需要保证高度是1
+    if part.size == 0:
+        return -1
     gray = cv2.cvtColor(part, cv2.COLOR_RGB2GRAY).mean(axis=0)
     if state_def.split_color_range is not None:
         split_mask = (gray >= state_def.split_color_range[0]) & (gray <= state_def.split_color_range[1])
-        gray = gray[np.where(split_mask == False)]
+        gray = gray[~split_mask]
+        if gray.size == 0:
+            return -1
 
     mask = (gray >= state_def.lower_color) & (gray <= state_def.upper_color)
     mask_idx = np.where(mask)
@@ -190,8 +191,8 @@ def check_length_by_foreground_color(
         ctx: ZContext,
         screen: MatLike,
         state_def: AgentStateDef,
-        total: Optional[int] = None,
-        pos: Optional[int] = None
+        total: int | None = None,
+        pos: int | None = None
 ) -> int:
     """
     在指定区域内，按前景色(彩色)来计算横条的长度
@@ -236,8 +237,8 @@ def check_template_not_found(
         ctx: ZContext,
         screen: MatLike,
         state_def: AgentStateDef,
-        total: Optional[int] = None,
-        pos: Optional[int] = None
+        total: int | None = None,
+        pos: int | None = None
 ) -> int:
     """
     在指定区域内，找不到对应模板
@@ -262,8 +263,8 @@ def check_template_found(
         ctx: ZContext,
         screen: MatLike,
         state_def: AgentStateDef,
-        total: Optional[int] = None,
-        pos: Optional[int] = None
+        total: int | None = None,
+        pos: int | None = None
 ) -> int:
     """
     在指定区域内，找到对应模板
@@ -288,8 +289,8 @@ def check_cnt_by_color_channel_max_range(
         ctx: ZContext,
         screen: MatLike,
         state_def: AgentStateDef,
-        total: Optional[int] = None,
-        pos: Optional[int] = None
+        total: int | None = None,
+        pos: int | None = None
 ) -> int:
     """
     在指定区域内，按颜色通道的最大值判断连通块有多少个
@@ -327,8 +328,8 @@ def check_exist_by_color_channel_max_range(
         ctx: ZContext,
         screen: MatLike,
         state_def: AgentStateDef,
-        total: Optional[int] = None,
-        pos: Optional[int] = None
+        total: int | None = None,
+        pos: int | None = None
 ) -> int:
     """
     在指定区域内，按颜色通道的最大值判断是否有出现
@@ -346,8 +347,8 @@ def check_cnt_by_color_channel_equal_range(
         ctx: ZContext,
         screen: MatLike,
         state_def: AgentStateDef,
-        total: Optional[int] = None,
-        pos: Optional[int] = None
+        total: int | None = None,
+        pos: int | None = None
 ) -> int:
     # 1. 获取模板并裁剪目标区域
     template = get_template(ctx, state_def, total, pos)
@@ -372,8 +373,8 @@ def check_exist_by_color_channel_equal_range(
         ctx: ZContext,
         screen: MatLike,
         state_def: AgentStateDef,
-        total: Optional[int] = None,
-        pos: Optional[int] = None
+        total: int | None = None,
+        pos: int | None = None
 ) -> int:
     """
     在指定区域内，按颜色通道相等性判断是否有出现
