@@ -30,6 +30,7 @@ from zzz_od.auto_battle.auto_battle_context import AutoBattleContext
 from zzz_od.auto_battle.auto_battle_operator import AutoBattleOperator
 from zzz_od.config.game_config import GameConfig
 from zzz_od.controller.zzz_pc_controller import ZPcController
+from zzz_od.game_data.agent import AgentEnum
 from zzz_od.gui.view.battle_assistant.combo_editor.dialogs import (
     NameDialog,
     RuleDialog,
@@ -310,13 +311,21 @@ def test_saved_routine_rechecks_special_at_touch_dispatch(
         assert touches == [(pos, 0.1, False) for pos in positions]
         assert other_input == []
 
-        # A rejected click still predicts Phoenix. A later HUD observation
-        # determines which front-agent rule can match.
-        assert phoenix.last_record_time > 0
-        observed_at = max(now, phoenix.last_record_time) + 0.1
-        assert op.normal_scene.match_execution(observed_at) is None
-        service.update_state(StateRecord(REMIELLE_FRONT, observed_at))
-        assert op.normal_scene.match_execution(observed_at) is not None
+        # Rejection leaves the Remielle rule intact. Real team observations
+        # must still be able to disable and then restore that rule.
+        assert phoenix.last_record_time == -1
+        assert op.normal_scene.match_execution(now) is not None
+        agents = {entry.value.agent_id: entry.value for entry in AgentEnum}
+        agent_context = battle.agent_context
+        for slot in (1, 0):
+            now += 0.1
+            order = [(agents[name], None) for name in TEAM[slot:] + TEAM[:slot]]
+            assert agent_context.team_info.update_agent_list(
+                order, [0] * 3, [0] * 3, [0] * 3, now
+            )
+            service.batch_update_states(agent_context._get_agent_state_records(now))
+            assert (op.normal_scene.match_execution(now) is None) == (slot == 1)
+            assert phoenix.last_record_time == (now if slot else 0)
         assert all(record.levelname != 'ERROR' for record in caplog.records)
     finally:
         op.dispose()

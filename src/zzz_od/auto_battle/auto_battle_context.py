@@ -54,6 +54,7 @@ class _BattleRecords(AutoBattleStateRecordService):
         self.session_lock = threading.RLock()
         self.started_at: float = 0
         self._front_time: float = 0
+        self.last_touch_at: float = -1
 
     def batch_update_states(self, state_records: list[StateRecord]) -> None:
         # Scripted flags can be backdated and interrupted by a detector event.
@@ -67,7 +68,7 @@ class _BattleRecords(AutoBattleStateRecordService):
                     return
                 if isinstance(record, FrontReadiness):
                     # Discard delayed team batches as a unit, including their front.
-                    if record.trigger_time < self._front_time:
+                    if record.trigger_time < self._front_time or record.trigger_time <= self.last_touch_at:
                         # Keep input events completed after this frame.
                         state_records = [r for r in state_records if r.trigger_time > record.trigger_time]
                         break
@@ -386,30 +387,49 @@ class AutoBattleContext:
         self.state_record_service.update_state(StateRecord(e, finish_time))
         self._emit_debug_action(e)
 
-    def switch_next(self, press: bool = False, press_time: float | None = None, release: bool = False):
-        update_agent = False
+    def switch_next(self, press: bool = False, press_time: float | None = None, release: bool = False) -> None:
+        e = BattleStateEnum.BTN_SWITCH_NEXT.value
         if press:
-            e = BattleStateEnum.BTN_SWITCH_NEXT.value + '-按下'
-            update_agent = True
+            e += '-按下'
         elif release:
-            e = BattleStateEnum.BTN_SWITCH_NEXT.value + '-松开'
-        else:
-            e = BattleStateEnum.BTN_SWITCH_NEXT.value
-            update_agent = True
+            e += '-松开'
 
-        # 切换角色前先松开所有按键，避免按键冲突（系统只能同时按下3个按键）
-        if update_agent and not release:
+        if not release:
             self._release_keys()
 
-        # Capture the intended front before a frame can arrive during the press.
-        agent_records = (
-            self.agent_context.switch_next_agent(time.time(), False, check_agent=True)
-            if update_agent else []
-        )
         self._note_input(self.switch_next, release)
-        self.ctx.controller.switch_next(press=press, press_time=press_time, release=release)
-        self.state_record_service.batch_update_states([StateRecord(e, time.time()), *agent_records])
+        if release:
+            self.ctx.controller.switch_next(press=press, press_time=press_time, release=True)
+            self.state_record_service.update_state(StateRecord(e, time.time()))
+        elif not self._dispatch_next(e, check_agent=True, press=press, press_time=press_time):
+            return
         self._emit_debug_action(e)
+
+    def _dispatch_next(
+        self, button: str, *, check_agent: bool, press: bool = False, press_time: float | None = None,
+    ) -> bool:
+        team = self.agent_context.team_info
+        with team.update_agent_lock:
+            started = time.time()
+            order = team.next_agent_order()
+
+        # Cancellation can raise here. Neither it nor a rejected touch commits a switch.
+        result = self.ctx.controller.switch_next(press=press, press_time=press_time, release=False)
+        if result is False:
+            return False
+        service = self.state_record_service
+        with service.session_lock:
+            if team is not self.agent_context.team_info or started < service.started_at:
+                return False
+            records = self.agent_context.finish_next_input(
+                started, order, touch=result is True, check_agent=check_agent,
+            )
+            service.batch_update_states([StateRecord(button, time.time()), *records])
+            if result is True:
+                # Also reject a batch built before dispatch but published later
+                # with the exact same timestamp as the touch.
+                service.last_touch_at = max(service.last_touch_at, started)
+        return True
 
     def switch_prev(self, press: bool = False, press_time: float | None = None, release: bool = False):
         update_agent = False
@@ -635,46 +655,21 @@ class AutoBattleContext:
         finish_time = time.time()
         self.state_record_service.update_state(StateRecord(e, finish_time))
 
-    def quick_assist(self):
-        # 切换角色的状态时间应该是按键开始时间
-        start_time = time.time()
-        pos, state_records = self.agent_context.switch_quick_assist(start_time, False)
-
-        if pos == 2:
-            self.ctx.controller.switch_next()
-            btn_name = BattleStateEnum.BTN_SWITCH_NEXT.value
-        elif pos == 3:
-            self.ctx.controller.switch_prev()
-            btn_name = BattleStateEnum.BTN_SWITCH_PREV.value
-        else:
-            return
-
-        finish_time = time.time()
-        state_records.append(StateRecord(btn_name, finish_time))
-        self.state_record_service.batch_update_states(state_records)
+    def quick_assist(self) -> None:
+        self._switch_to_position(self.agent_context.quick_assist_position(), check_agent=False)
 
     def switch_by_name(self, agent_name: str) -> None:
-        """
-        根据代理人名称 切换到指定的代理人
-        :param agent_name: 代理人名称
-        :return:
-        """
-        # 切换角色的状态时间应该是按键开始时间
-        start_time = time.time()
-        pos, state_records = self.agent_context.switch_by_agent_name(agent_name, update_time=start_time, update_state=False)
+        pos = self.agent_context.team_info.get_agent_pos_by_name(agent_name)
+        self._switch_to_position(pos, check_agent=True)
 
+    def _switch_to_position(self, pos: int, *, check_agent: bool) -> None:
         if pos == 2:
-            self.ctx.controller.switch_next()
-            btn_name = BattleStateEnum.BTN_SWITCH_NEXT.value
+            self._dispatch_next(BattleStateEnum.BTN_SWITCH_NEXT.value, check_agent=check_agent)
         elif pos == 3:
+            records = self.agent_context.switch_prev_agent(time.time(), False, check_agent=check_agent)
             self.ctx.controller.switch_prev()
-            btn_name = BattleStateEnum.BTN_SWITCH_PREV.value
-        else:
-            return
-
-        finish_time = time.time()
-        state_records.append(StateRecord(btn_name, finish_time))
-        self.state_record_service.batch_update_states(state_records)
+            records.append(StateRecord(BattleStateEnum.BTN_SWITCH_PREV.value, time.time()))
+            self.state_record_service.batch_update_states(records)
 
     def check_battle_state(
         self,

@@ -57,7 +57,7 @@ class FrontReadiness(ObservationRecord):
     # exclusion. Quick Assist is a separate observation of a target prompt.
     related_states = frozenset({
         *(f'前台-{entry.value.agent_name}' for entry in AgentEnum),
-        *(f'前台-{entry.value}' for entry in AgentTypeEnum),
+        *(f'前台-{entry.value}' for entry in AgentTypeEnum if entry != AgentTypeEnum.UNKNOWN),
         '前台-能量', '前台-特殊技可用', '前台-终结技可用',
         BattleStateEnum.STATUS_SPECIAL_READY.value,
         BattleStateEnum.STATUS_ULTIMATE_READY.value,
@@ -91,6 +91,7 @@ class TeamInfo:
         self.update_agent_lock = threading.Lock()
         self.observed_at: float = 0
         self.switched_at: float = 0
+        self.last_touch_at: float = -1
         self.first_frame_after_switch: float = 0
         self.predicted_front: Agent | None = None
         self.agent_update_time: float = 0  # 识别角色的更新时间
@@ -119,6 +120,8 @@ class TeamInfo:
         """
         with self.update_agent_lock:
 
+            if update_time <= self.last_touch_at:
+                return False
             same_as_confirmed: bool = self.is_same_agent_list(current_agent_list)
 
             if self.should_check_all_agents:
@@ -221,41 +224,17 @@ class TeamInfo:
         self.agent_update_time = self.switched_at = update_time
         self.predicted_front = agents[0].agent
 
+    def next_agent_order(self) -> list[AgentInfo]:
+        """Compute the intended rotation without changing the current team."""
+        known = [info for info in self.agent_list if info.agent is not None]
+        unknown = [AgentInfo(None) for info in self.agent_list if info.agent is None]
+        return known[1:] + known[:1] + unknown
+
     def switch_next_agent(self, update_time: float) -> bool:
-        """
-        切换到下一个代理人
-        :param update_time: 更新时间
-        :return: 是否更新了代理人列表
-        """
         with self.update_agent_lock:
-            if update_time < self.agent_update_time:
+            if update_time < self.agent_update_time or not self.agent_list:
                 return False
-
-            if self.agent_list is None or len(self.agent_list) == 0:
-                return False
-            not_none_agent_list = []
-            none_cnt: int = 0
-            for i in self.agent_list:
-                if i.agent is None:
-                    none_cnt += 1
-                else:
-                    not_none_agent_list.append(i)
-
-            next_agent_list = []
-            if len(not_none_agent_list) > 0:
-                for i in range(1, len(not_none_agent_list)):
-                    next_agent_list.append(not_none_agent_list[i])
-                next_agent_list.append(not_none_agent_list[0])
-
-            for _ in range(none_cnt):
-                next_agent_list.append(AgentInfo(None, 0))
-
-            self._predict_switch(next_agent_list, update_time)
-
-            # log.debug('切换下一个 更新后角色列表 %s 更新时间 %.4f',
-            #           [ i.agent.agent_name if i.agent is not None else 'none' for i in self.agent_list],
-            #           update_time)
-
+            self._predict_switch(self.next_agent_order(), update_time)
             return True
 
     def switch_prev_agent(self, update_time: float) -> bool:
@@ -739,6 +718,40 @@ class AutoBattleAgentContext:
 
         return energy_result_list, special_result_list, ultimate_result_list, other_result_list
 
+    def finish_next_input(
+        self, started: float, order: list[AgentInfo], *, touch: bool, check_agent: bool,
+    ) -> list[StateRecord]:
+        """Keep the intended target for guards even if a frame arrived during input."""
+        team = self.team_info
+        with team.update_agent_lock:
+            if team.switched_at > started:
+                return []
+            if team.observed_at > started:
+                team.switched_at = started
+                team.predicted_front = order[0].agent if order else None
+                team.first_frame_after_switch = team.observed_at
+            elif order:
+                team._predict_switch(order, started)
+            elif touch:
+                team.agent_update_time = team.switched_at = started
+                team.predicted_front = None
+            if touch:
+                team.last_touch_at = started
+
+        if check_agent or touch:
+            self._last_check_agent_time = 0
+        if not touch:
+            return self._get_agent_state_records(started, switch=True)
+
+        # Keep relative routing for explicit consecutive switches, but withhold
+        # the front and its buttons from subsequent matches until a newer HUD.
+        return [
+            FrontReadiness(BattleStateEnum.STATUS_SPECIAL_READY, started, False),
+            FrontReadiness(BattleStateEnum.STATUS_ULTIMATE_READY, started, False),
+            *(StateRecord(name, started, is_clear=True)
+              for name in FrontReadiness.related_states if name.startswith('前台-')),
+        ]
+
     def switch_next_agent(self, update_time: float, update_state: bool = True, check_agent: bool = False) -> list[StateRecord]:
         """
         代理人列表 切换下一个
@@ -771,13 +784,8 @@ class AutoBattleAgentContext:
             return records
         return []
 
-    def switch_quick_assist(self, update_time: float, update_state: bool = True) -> tuple[int, list[StateRecord]]:
-        """
-        切换到快速支援的角色
-        :param update_time: 更新时间
-        :param update_state: 是否更新状态
-        :return:
-        """
+    def quick_assist_position(self) -> int:
+        """Resolve the prompt without predicting that its input succeeded."""
         # 由于快速支援没法固定是上一个或者下一个 因此要靠快速支援的识别结果来判断是哪个角色
         switch_agent: Agent | None = None
         latest_recorder: StateRecorder | None = None
@@ -792,10 +800,16 @@ class AutoBattleAgentContext:
                 latest_recorder = state_recorder
                 switch_agent = agent
 
-        if switch_agent is None:
-            return 0, []
+        return self.team_info.get_agent_pos(switch_agent) if switch_agent else 0
 
-        target_agent_pos = self.team_info.get_agent_pos(switch_agent)
+    def switch_quick_assist(self, update_time: float, update_state: bool = True) -> tuple[int, list[StateRecord]]:
+        """
+        切换到快速支援的角色
+        :param update_time: 更新时间
+        :param update_state: 是否更新状态
+        :return:
+        """
+        target_agent_pos = self.quick_assist_position()
         if target_agent_pos == 2:  # 在下一个
             return target_agent_pos, self.switch_next_agent(update_time, update_state=update_state)
         elif target_agent_pos == 3:  # 在上一个
@@ -963,7 +977,7 @@ class AutoBattleAgentContext:
         state_records = []
         team = self.team_info
         with team.update_agent_lock:
-            if update_time < team.agent_update_time:
+            if update_time < team.agent_update_time or (not switch and update_time <= team.last_touch_at):
                 return []
             agents = team.agent_list
             switched_at = team.switched_at
