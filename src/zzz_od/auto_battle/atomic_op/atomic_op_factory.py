@@ -22,12 +22,18 @@ from zzz_od.auto_battle.atomic_op.btn_switch_backup import AtomicBtnSwitchBackup
 from zzz_od.auto_battle.atomic_op.btn_switch_next import AtomicBtnSwitchNext
 from zzz_od.auto_battle.atomic_op.btn_switch_prev import AtomicBtnSwitchPrev
 from zzz_od.auto_battle.atomic_op.btn_ultimate import AtomicBtnUltimate
+from zzz_od.auto_battle.atomic_op.conditional_step import (
+    AtomicConditionalStep,
+    parse_conditional_step,
+)
 from zzz_od.auto_battle.atomic_op.state_clear import AtomicClearState
 from zzz_od.auto_battle.atomic_op.state_set import AtomicSetState
 from zzz_od.auto_battle.atomic_op.wait import AtomicWait
 from zzz_od.auto_battle.auto_battle_state import BattleStateEnum
 
 if TYPE_CHECKING:
+    from collections.abc import Callable, Sequence
+
     from zzz_od.auto_battle.auto_battle_context import AutoBattleContext
 
 
@@ -36,12 +42,18 @@ class AtomicOpFactory:
     def __init__(self, auto_battle_context: AutoBattleContext):
         self.auto_battle_context = auto_battle_context
 
-    def get_atomic_op(self, op_def: OperationDef) -> AtomicOp:
+    def get_atomic_op(
+        self, op_def: OperationDef, *, team_names: Sequence[str] = (),
+        started_at: Callable[[], float] | None = None,
+    ) -> AtomicOp:
         """
         获取一个原子操作
         :return:
         """
         op_name = op_def.op_name
+        if op_name == 'conditional_step':
+            spec = parse_conditional_step(op_def.original_data, team_names)
+            return AtomicConditionalStep(self.auto_battle_context, spec, started_at or (lambda: 0.0))
         op_data = op_def.data
         # 有几个特殊参数 在这里统一提取
         press: bool = op_name.endswith('-按下')

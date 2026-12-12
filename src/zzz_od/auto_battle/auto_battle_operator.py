@@ -14,6 +14,7 @@ from one_dragon.utils import thread_utils
 from one_dragon.utils.i18_utils import gt
 from one_dragon.utils.log_utils import log
 from zzz_od.auto_battle.atomic_op.btn_lock import AtomicBtnLock
+from zzz_od.auto_battle.atomic_op.conditional_step import AtomicConditionalStep
 from zzz_od.auto_battle.atomic_op.turn import AtomicTurn
 from zzz_od.context.zzz_context import ZContext
 
@@ -85,6 +86,8 @@ class AutoBattleOperator(ConditionalOperator):
         # 停止事件
         self._stop_event = Event()
         self._periodic_generation: int = 0  # 会话代际计数器
+        self._guard_states: set[str] = set()
+        self._guard_started_at: float = 0.0
 
     def load_other_info(self, data: dict[str, Any]) -> None:
         """
@@ -124,6 +127,20 @@ class AutoBattleOperator(ConditionalOperator):
             log.error(gt('自动战斗初始化失败 如果是共享配队文件请在群内提醒对应作者修复', model='log'), exc_info=True)
             return False, '初始化失败'
 
+    def load_template_for_operation(
+        self, operation: OperationDef, usage_operation_templates: set[str]
+    ) -> list[OperationDef]:
+        # The native loader would replace the entire guard before factory validation.
+        if operation.op_name == 'conditional_step' and operation.operation_template is not None:
+            raise ValueError('Remove operation_template from the guarded step.')
+        return super().load_template_for_operation(operation, usage_operation_templates)
+
+    def build(self) -> None:
+        self._guard_states.clear()
+        super().build()
+        if self._guard_states:
+            self.usage_states.update(self._guard_states)
+
     def get_atomic_op(self, op_def: OperationDef) -> AtomicOp:
         """
         获取一个原子操作
@@ -134,6 +151,18 @@ class AutoBattleOperator(ConditionalOperator):
         Returns:
             AtomicOp: 原子操作
         """
+        if op_def.op_name == 'conditional_step':
+            team = (
+                self.team_list[0]
+                if isinstance(self.team_list, list) and len(self.team_list) == 1
+                else ()
+            )
+            step = self.ctx.atomic_op_factory.get_atomic_op(
+                op_def, team_names=team, started_at=lambda: self._guard_started_at,
+            )
+            if isinstance(step, AtomicConditionalStep):
+                self._guard_states.add(step.spec.state)
+            return step
         return self.ctx.atomic_op_factory.get_atomic_op(op_def)
 
     def dispose(self) -> None:
@@ -144,6 +173,9 @@ class AutoBattleOperator(ConditionalOperator):
         ConditionalOperator.dispose(self)
 
     def start_running_async(self) -> bool:
+        # The context clears recorders after scheduling the first match on resume.
+        if self._guard_states and not self.is_running:
+            self._guard_started_at = time.time()
         success = ConditionalOperator.start_running_async(self)
         if success:
             self._periodic_generation += 1

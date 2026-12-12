@@ -50,7 +50,10 @@ class OperationExecutor:
                 if not self.running:
                     # 被stop中断了 不继续后续的操作
                     break
-                self._current_op = self.op_list[idx]
+                # Only operations with per-execution cancellation state opt in.
+                operation = self.op_list[idx]
+                prepare = getattr(type(operation), 'for_execution', None)
+                self._current_op = operation if prepare is None else prepare(operation)
                 if self._current_op.async_op:
                     self._async_ops.append(self._current_op)
                 future: Future = _od_op_task_executor.submit(self._current_op.execute)
