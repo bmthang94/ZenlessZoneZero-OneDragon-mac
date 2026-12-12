@@ -222,7 +222,7 @@ class RoutineEditor(QWidget):
 
     def restore(self, metadata: Preset) -> None:
         doc = metadata['routine']
-        self.blockSignals(True)
+        was_blocked = self.blockSignals(True)
         try:
             for slot, value in zip(self.slots, doc['slots'], strict=True):
                 index = choice_index(slot, value)
@@ -237,7 +237,7 @@ class RoutineEditor(QWidget):
             self._refresh_combos(next(iter(self.combos), None))
             self._refresh_rules(0)
         finally:
-            self.blockSignals(False)
+            self.blockSignals(was_blocked)
         self.changed.emit()
 
     def show_issue(self, text: str) -> None:

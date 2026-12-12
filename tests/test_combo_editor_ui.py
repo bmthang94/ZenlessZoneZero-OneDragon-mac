@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import shutil
 from copy import deepcopy
+from dataclasses import asdict
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, cast
@@ -12,12 +13,13 @@ from typing import TYPE_CHECKING, cast
 import pytest
 import yaml
 from PySide6.QtCore import QCoreApplication, QEvent, QEventLoop, Qt, QTimer
-from PySide6.QtTest import QTest
+from PySide6.QtTest import QSignalSpy, QTest
 from PySide6.QtWidgets import QApplication, QLabel, QPlainTextEdit
 from qfluentwidgets import PushButton, Theme, qconfig, setTheme
 
 from one_dragon.utils import i18_utils, os_utils
 from one_dragon.utils.i18_utils import get_default_lang, update_default_lang
+from zzz_od.application.battle_assistant.combo_editor.capabilities import ComboStep
 from zzz_od.application.battle_assistant.combo_editor.model import (
     Rule,
     Step,
@@ -228,6 +230,29 @@ def test_create_and_edit_shared_routine_with_keyboard(
     assert editor.open_preset('Keyboard draft')
     assert editor.simple.combos['Assist combo'][1].seconds == 1.25
     assert not editor.use_button.isEnabled()
+
+
+@pytest.mark.parametrize('blocked', [False, True])
+def test_routine_restore_preserves_signal_state(
+    editor: ComboEditorPage, blocked: bool
+) -> None:
+    routine = editor.simple
+    metadata = routine.metadata()
+    metadata['routine']['slots'] = ['remielle', '', '']
+    changes = QSignalSpy(routine.changed)
+    routine.blockSignals(blocked)
+    routine.restore(metadata)
+
+    assert routine.signalsBlocked() is blocked
+    assert changes.count() == int(not blocked)
+    assert routine.metadata() == metadata
+
+    invalid = deepcopy(metadata)
+    invalid['routine']['slots'][1] = 'unregistered-agent'
+    with pytest.raises(ValueError, match='unavailable agent'):
+        routine.restore(invalid)
+    assert routine.signalsBlocked() is blocked
+    assert changes.count() == int(not blocked)
 
 
 def wait_save(page: ComboEditorPage) -> None:
@@ -684,6 +709,117 @@ def test_battle_assistant_selects_only_verified_touch_safe_copy(
         )
         assert interface.battle_pages.currentWidget() is page
     finally:
+        dispose_widget(interface)
+
+
+@pytest.mark.parametrize('merged', [False, True])
+@pytest.mark.parametrize('guarded', [False, True])
+def test_saved_simple_routine_reopens_clean(
+    editor: ComboEditorPage,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    merged: bool,
+    guarded: bool,
+) -> None:
+    name = 'Saved simple routine'
+    steps = [
+        ComboStep('basic'),
+        ComboStep('special', condition='special_ready' if guarded else None),
+    ]
+    rule = Rule('remielle', 'Opener')
+    metadata = {
+        'version': 1,
+        'routine': {
+            'slots': ['remielle', '', ''],
+            'combos': {'Opener': [asdict(step) for step in steps]},
+            'rules': [asdict(rule)],
+        },
+    }
+    expected = compile_rules(['remielle'], {'Opener': steps}, [rule])
+    expected['combo_editor'] = metadata
+    editor.simple.restore(metadata)
+    editor.name.setText(name)
+    key(editor.save_button)
+    wait_save(editor)
+    path = tmp_path / 'config' / 'auto_battle' / f'{name}.yml'
+    content = path.read_bytes()
+    assert yaml.safe_load(content) == expected
+
+    ctx = cast(
+        'ZContext',
+        SimpleNamespace(
+            run_context=SimpleNamespace(run_status_text='Idle'),
+            key_start_running='f9',
+            key_stop_running='f10',
+            is_playcover_touch_ui=True,
+            battle_assistant_config=SimpleNamespace(
+                auto_battle_config=PRESET, use_merged_file=merged
+            ),
+        ),
+    )
+    battle = ctx.auto_battle_context = AutoBattleContext(ctx)
+    monkeypatch.setattr(battle.dodge_context, 'init_auto_op', lambda auto_op: None)
+    interface = BattleAssistantInterface(ctx)
+    interface._init_layout()
+    interface.resize(1240, 930)
+    interface.show()
+    QApplication.processEvents()
+    try:
+        press(interface, 'Combo Editor')
+        page = interface.combo_editor
+        assert page is not None and page is not editor
+        changes = QSignalSpy(page.simple.changed)
+
+        def reopen() -> None:
+            page.preset_choice.setCurrentIndex(choice_index(page.preset_choice, name))
+            key(page.open_button)
+            assert page.source == name and page.simple_mode and not page.read_only
+            assert not page.dirty and 'Unsaved edits' not in page.document_label.text()
+            assert changes.count() == 0
+            assert page.simple.metadata() == metadata
+            assert page.draft == expected
+            assert page.use_button.isEnabled() is not guarded
+
+        reopen()
+        assert ctx.battle_assistant_config.auto_battle_config == PRESET
+        assert battle.auto_op is None
+        if guarded:
+            assert 'runtime verification is pending' in page.use_button.toolTip()
+            key(page.use_button)
+            assert ctx.battle_assistant_config.auto_battle_config == PRESET
+            assert battle._verified_selection is None
+        else:
+            key(page.use_button)
+            assert ctx.battle_assistant_config.auto_battle_config == name
+            assert interface.battle_pages.currentWidget() is interface.battle_page
+            assert battle.auto_op is None
+            assert battle._verified_selection is not None
+            battle.init_auto_op(name)
+            operator = battle.auto_op
+            assert operator is not None and not operator.is_running
+            assert operator.get_template_name() == name
+            assert operator.team_list == expected['team_list']
+            assert [scene.original_data for scene in operator.scenes] == expected[
+                'scenes'
+            ]
+            assert battle._verified_selection is None
+            press(interface, 'Combo Editor')
+            reopen()
+
+        def edit_basic(dialog: StepDialog) -> None:
+            key(dialog.hold)
+            dialog.duration.setValue(0.8)
+            key(dialog.apply)
+
+        page.simple.steps_view.setCurrentRow(0)
+        modal(lambda: press(page.simple, 'Edit'), edit_basic)
+        assert page.simple.steps[0].seconds == 0.8
+        assert changes.count() == 1
+        assert page.dirty and not page.use_button.isEnabled()
+        assert path.read_bytes() == content
+    finally:
+        for operator in list(battle.state_record_service.op_list):
+            operator.dispose()
         dispose_widget(interface)
 
 
