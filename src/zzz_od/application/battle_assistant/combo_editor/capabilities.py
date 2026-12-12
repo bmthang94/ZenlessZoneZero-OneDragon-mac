@@ -9,6 +9,10 @@ from typing import TYPE_CHECKING, Any
 from zzz_od.application.battle_assistant.combo_editor.model import Step, _operation
 from zzz_od.auto_battle.atomic_op.btn_quick_assist import AtomicBtnQuickAssist
 from zzz_od.auto_battle.atomic_op.btn_switch_agent import AtomicBtnSwitchAgent
+from zzz_od.auto_battle.atomic_op.conditional_step import (
+    MAX_WAIT_SECONDS,
+    parse_conditional_step,
+)
 from zzz_od.auto_battle.atomic_op.wait import AtomicWait
 from zzz_od.auto_battle.auto_battle_state import BattleStateEnum as Battle
 from zzz_od.game_data.agent import AgentEnum
@@ -47,19 +51,28 @@ BUTTONS = (
 
 @dataclass(frozen=True)
 class ComboStep(Step):
-    """Repeat a native Basic or Special attack, including its post-delay."""
+    """Keep the fixed action duration distinct from a guard deadline."""
 
     repeat: int = 1
+    timeout_seconds: float | None = None
 
 
 def step_operation(step: Step, team: Sequence[str], path: str) -> dict[str, Any]:
     """A switch dispatch is an attempt. The engine can predict the front agent."""
     if not isinstance(step.action, str):
         raise ValueError(f'{path}.action: select an action.')
-    if step.on_false != 'skip':
-        raise ValueError(
-            f'{path}.on_false: choose Skip. Bounded waiting requires runtime support.'
-        )
+    timeout = step.timeout_seconds if isinstance(step, ComboStep) else None
+    if step.on_false == 'wait':
+        if step.condition is None:
+            raise ValueError(f'{path}.condition: select a signal to wait for.')
+        if type(timeout) not in (int, float) or not 0 < timeout <= MAX_WAIT_SECONDS:
+            raise ValueError(
+                f'{path}.on_false: set timeout_seconds above zero and at most {MAX_WAIT_SECONDS:g} seconds.'
+            )
+    elif step.on_false != 'skip':
+        raise ValueError(f'{path}.on_false: choose Skip or Wait.')
+    elif timeout is not None:
+        raise ValueError(f'{path}.timeout_seconds: remove the timeout for Skip.')
     if step.condition is not None and (
         not isinstance(step.condition, str) or step.condition not in CONDITIONS
     ):
@@ -88,10 +101,9 @@ def step_operation(step: Step, team: Sequence[str], path: str) -> dict[str, Any]
             'agent_name': AGENTS[target],
             'post_delay': 0.1,
         }
-    # Guard selection belongs to the handler. Reuse the existing duration and tap encoding.
-    operation = _operation(
-        step if step.action == 'quick_assist' else replace(step, condition=None), path
-    )
+    # Encode the inner native action for both the preview and the rule compiler.
+    condition = step.condition if step.action == 'quick_assist' else None
+    operation = _operation(replace(step, condition=condition, on_false='skip'), path)
     if repeat > 1:
         operation['repeat'] = repeat
     return operation
@@ -186,7 +198,12 @@ def check_operations(
         name = operation.get('op_name')
         if not isinstance(name, str):
             raise ValueError(f'{field}.op_name: choose an action.')
-        if name in ('设置状态', '清除状态'):
+        if name == 'conditional_step':
+            try:
+                parse_conditional_step(operation, team_names)
+            except ValueError as exc:
+                raise ValueError(f'{field}: {exc}') from exc
+        elif name in ('设置状态', '清除状态'):
             writes.update(_flag_operation(operation, field))
         elif name == AtomicWait.OP_NAME:
             check_fields(operation, {'op_name', 'seconds'}, field)

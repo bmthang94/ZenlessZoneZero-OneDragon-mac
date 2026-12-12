@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 from copy import deepcopy
 from math import isfinite
@@ -19,6 +20,7 @@ from one_dragon.utils import os_utils
 from zzz_od.application.battle_assistant.combo_editor.capabilities import (
     AGENTS,
     CONDITIONS,
+    ComboStep,
     check_fields,
     check_operations,
     detectable_states,
@@ -35,22 +37,36 @@ if TYPE_CHECKING:
 def _branch(name: str, steps: Sequence[Step], team: Sequence[str]) -> dict[str, Any]:
     if not isinstance(name, str) or not name.strip() or not steps:
         raise ValueError(f'Combo {name!r}: enter a name and add a step.')
+    # Keep existing first-step skip branches intact, including their shared suffix.
+    first = steps[0]
+    leading_guard = (
+        first.condition if first.on_false == 'skip' and len(steps) > 1 else None
+    )
     actions = []
     for index, step in enumerate(steps, 1):
         path = f'Combo {name!r}, step {index}'
-        if index > 1 and step.condition is not None:
-            raise ValueError(
-                f'{path}.condition: move the guard to step 1 until runtime support is available.'
-            )
-        actions.append(step_operation(step, team, path))
-    condition = steps[0].condition
-    if condition is None:
+        action = step_operation(step, team, path)
+        if step.condition is not None and (index > 1 or leading_guard is None):
+            if 'repeat' in action:
+                raise ValueError(
+                    f'{path}.repeat: choose one execution for this guarded action.'
+                )
+            timeout = step.timeout_seconds if isinstance(step, ComboStep) else None
+            action = {
+                'op_name': 'conditional_step',
+                'data': [
+                    CONDITIONS[step.condition],
+                    step.on_false,
+                    '0' if timeout is None else str(timeout),
+                    json.dumps(action, ensure_ascii=False, allow_nan=False),
+                ],
+            }
+        actions.append(action)
+    if leading_guard is None:
         return {'operations': actions}
-    if len(actions) == 1:
-        raise ValueError(f'Combo {name!r}, step 1: add a following step for Skip.')
     return {
         'sub_handlers': [
-            {'states': f'[{CONDITIONS[condition]}]', 'operations': actions},
+            {'states': f'[{CONDITIONS[leading_guard]}]', 'operations': actions},
             {'states': '', 'operations': actions[1:]},
         ]
     }

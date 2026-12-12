@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import shutil
 import time
 from copy import deepcopy
@@ -30,6 +31,15 @@ from zzz_od.application.battle_assistant.combo_editor.rules import (
     compile_rules,
     expand_preset,
     validate_preset,
+)
+from zzz_od.application.battle_assistant.combo_editor.storage import (
+    load_draft,
+    save_new,
+)
+from zzz_od.auto_battle.atomic_op.conditional_step import (
+    MAX_WAIT_SECONDS,
+    AtomicConditionalStep,
+    parse_conditional_step,
 )
 from zzz_od.auto_battle.auto_battle_agent_context import TeamInfo
 from zzz_od.auto_battle.auto_battle_context import AutoBattleContext
@@ -361,8 +371,15 @@ def test_unavailable_step_is_not_runnable(step: Step, error: str) -> None:
 
 
 def test_later_guard_cannot_be_hoisted() -> None:
-    with pytest.raises(ValueError, match='step 2.condition'):
-        compile_steps(Step('basic'), ASSIST, Step('special'))
+    draft = compile_steps(Step('basic'), ASSIST, Step('special'))
+    handler = draft['scenes'][0]['handlers'][0]
+    assert handler['states'] == '[前台-蕾米埃尔]'
+    guard = handler['operations'][1]
+    assert guard['data'][:3] == [PROMPT, 'skip', '0']
+    assert parse_conditional_step(guard, draft['team_list'][0]).operation == {
+        'op_name': '按键-快速支援',
+        'post_delay': 0.1,
+    }
 
 
 @pytest.mark.parametrize(
@@ -451,3 +468,169 @@ def test_reject_operation_cycle_with_nested_template_location(
         ValueError, match=r'/A.operations.*?/B.operations.*recursive template'
     ):
         validate_preset(data)
+
+
+@pytest.mark.parametrize(
+    'outcome', ['true', 'false', 'expired', 'wait', 'timeout', 'cancel']
+)
+def test_saved_guard_observes_changes_inside_one_leaf(
+    battle: AutoBattleContext,
+    monkeypatch: pytest.MonkeyPatch,
+    outcome: str,
+) -> None:
+    waiting = outcome in ('wait', 'timeout', 'cancel')
+    timeout = 0.06 if outcome == 'timeout' else MAX_WAIT_SECONDS
+    guard = (
+        ComboStep(
+            'quick_assist',
+            condition='quick_assist_prompt',
+            on_false='wait',
+            timeout_seconds=timeout,
+        )
+        if waiting
+        else ASSIST
+    )
+    draft = compile_steps(Step('basic'), guard, Step('special'))
+    name = save_new('Guarded', draft)
+    loaded = load_draft(name)
+    assert loaded == draft
+    validate_preset(loaded)
+    calls = []
+    service = battle.state_record_service
+    checked, returned = Event(), Event()
+    ready = AtomicConditionalStep._ready
+    execute = AtomicConditionalStep.execute
+
+    def observe(step: AtomicConditionalStep) -> bool:
+        value = ready(step)
+        checked.set()
+        return value
+
+    def track_execution(step: AtomicConditionalStep) -> None:
+        execute(step)
+        returned.set()
+
+    def previous(**_: object) -> None:
+        calls.append('basic')
+        if outcome in ('true', 'expired'):
+            age = 0 if outcome == 'true' else 1.1
+            service.update_state(StateRecord(PROMPT, time.time() - age))
+        else:
+            service.update_state(StateRecord(PROMPT, is_clear=True))
+
+    monkeypatch.setattr(AtomicConditionalStep, '_ready', observe)
+    monkeypatch.setattr(AtomicConditionalStep, 'execute', track_execution)
+    battle.normal_attack = previous
+    battle.quick_assist = lambda: calls.append('assist')
+    battle.special_attack = lambda **_: calls.append('special')
+    op = AutoBattleOperator(battle, 'auto_battle', name)
+    battle.auto_op = op
+    assert op.get_template_name() == name
+    op.init()
+    assert PROMPT in op.usage_states
+    now = time.time()
+    service.update_state(StateRecord('前台-蕾米埃尔', now))
+    if outcome != 'true':
+        service.update_state(StateRecord(PROMPT, now))
+    match = op.normal_scene.match_execution(now)
+    assert match is not None
+    executor = OperationExecutor(match.op_list, now)
+    future = executor.run_async()
+    try:
+        assert checked.wait(timeout=2)
+        if outcome == 'cancel':
+            assert not executor.stop()
+            service.update_state(StateRecord(PROMPT, time.time()))
+            assert returned.wait(timeout=1)
+            assert not future.result(timeout=1)
+            assert calls == ['basic']
+            return
+        if outcome == 'wait':
+            assert calls == ['basic']
+            service.update_state(StateRecord(PROMPT, time.time()))
+        assert future.result(timeout=2)
+        expected = ['assist'] if outcome in ('true', 'wait') else []
+        assert calls == ['basic', *expected, 'special']
+    finally:
+        executor.stop()
+
+
+@pytest.mark.parametrize('mode', ['skip', 'wait'])
+def test_single_guard_can_skip_without_a_suffix(
+    battle: AutoBattleContext, mode: str
+) -> None:
+    timeout = 0.04 if mode == 'wait' else None
+    step = ComboStep(
+        'switch:velina',
+        condition='special_ready',
+        on_false=mode,
+        timeout_seconds=timeout,
+    )
+    data = compile_steps(step)
+    calls = []
+    battle.switch_by_name = calls.append
+    op = load(battle, data)
+    now = time.time()
+    service = op.state_record_service
+    service.update_state(StateRecord('前台-蕾米埃尔', now))
+    match = op.normal_scene.match_execution(now)
+    assert match is not None
+    assert OperationExecutor(match.op_list, now).run_async().result(timeout=1)
+    assert calls == []
+    service.update_state(StateRecord(CONDITIONS['special_ready'], time.time()))
+    assert OperationExecutor(match.op_list, now).run_async().result(timeout=1)
+    assert calls == ['维琳娜']
+
+
+@pytest.mark.parametrize(
+    'seconds', [None, 0, -1, True, float('nan'), float('inf'), MAX_WAIT_SECONDS + 0.01]
+)
+def test_bounded_wait_requires_valid_timeout(seconds: float | None) -> None:
+    step = ComboStep(
+        'special', condition='special_ready', on_false='wait', timeout_seconds=seconds
+    )
+    with pytest.raises(ValueError, match='step 2.*timeout_seconds'):
+        compile_steps(Step('basic'), step)
+
+
+def test_unsupported_wrapper_fields_have_actionable_diagnostics() -> None:
+    with pytest.raises(ValueError, match='step 1.condition'):
+        compile_steps(ComboStep('basic', on_false='wait', timeout_seconds=1))
+    with pytest.raises(ValueError, match='step 1.timeout_seconds'):
+        compile_steps(ComboStep('basic', condition='special_ready', timeout_seconds=1))
+    with pytest.raises(ValueError, match='step 2.repeat'):
+        compile_steps(
+            Step('basic'), ComboStep('special', condition='special_ready', repeat=2)
+        )
+    draft = compile_steps(Step('basic'), ASSIST)
+    wrapper = draft['scenes'][0]['handlers'][0]['operations'][1]
+    for inner in (
+        {'op_name': '按键-切换角色', 'agent_name': '安比', 'post_delay': 0.1},
+        {'op_name': '按键-普通攻击', 'post_delay': 0.1, 'repeat': 2},
+        {'op_name': 'conditional_step', 'data': []},
+    ):
+        wrapper['data'][3] = json.dumps(inner)
+        with pytest.raises(ValueError, match=r'operations\[2\]'):
+            validate_preset(draft)
+
+
+def test_leading_skip_preserves_later_wait_in_both_branches() -> None:
+    later = ComboStep(
+        'wait',
+        seconds=0.2,
+        condition='ultimate_ready',
+        on_false='wait',
+        timeout_seconds=1.5,
+    )
+    data = compile_steps(ASSIST, later, Step('special'))
+    positive, negative = data['scenes'][0]['handlers'][0]['sub_handlers']
+    assert positive['states'] == f'[{PROMPT}]'
+    assert negative['states'] == ''
+    assert positive['operations'][1:] == negative['operations']
+    spec = parse_conditional_step(negative['operations'][0], data['team_list'][0])
+    assert (spec.mode, spec.timeout, spec.state) == (
+        'wait',
+        1.5,
+        CONDITIONS['ultimate_ready'],
+    )
+    assert spec.operation == {'op_name': '等待秒数', 'seconds': 0.2}
