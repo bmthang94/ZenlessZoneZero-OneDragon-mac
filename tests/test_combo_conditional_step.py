@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Event
 from types import SimpleNamespace
@@ -27,6 +28,7 @@ from zzz_od.auto_battle.auto_battle_operator import AutoBattleOperator
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
+    from one_dragon.base.conditional_operation.state_recorder import StateRecorder
     from zzz_od.context.zzz_context import ZContext
 
 PROMPT = '按键可用-快速支援'
@@ -414,21 +416,24 @@ def test_timeout_cap_and_strict_json() -> None:
 def test_fixed_wait_interrupts_without_suffix(
     runtime: Runtime, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    op = runtime.load(guard({'op_name': '等待秒数', 'seconds': 5}))
+    op = runtime.load(guard({'op_name': '等待秒数', 'seconds': 5}, timeout='0.05'))
     runtime.signal()
     entered, exited = Event(), Event()
-    dispatch = AtomicConditionalStep._dispatch
 
-    def observe(step: AtomicConditionalStep, deadline: float) -> bool:
-        entered.set()
-        result = dispatch(step, deadline)
-        exited.set()
-        return result
+    class ObservedEvent(Event):
+        def wait(self, timeout: float | None = None) -> bool:
+            if timeout != 5:
+                return super().wait(timeout)
+            entered.set()
+            result = super().wait(timeout)
+            exited.set()
+            return result
 
-    monkeypatch.setattr(AtomicConditionalStep, '_dispatch', observe)
+    monkeypatch.setattr(conditional_step, 'Event', ObservedEvent)
     active = executor(op)
     future = active.run_async()
     assert entered.wait(1)
+    assert not exited.wait(0.075)
     assert not active.stop()
     assert exited.wait(1)
     assert not future.result(timeout=1)
@@ -456,10 +461,11 @@ def test_stopping_pending_wait_cannot_revive_old_action(
     assert runtime.calls == ['assist', 'suffix']
 
 
+@pytest.mark.parametrize('action', [ASSIST, {'op_name': '等待秒数', 'seconds': 0.01}])
 def test_transient_signal_can_recover_before_deadline(
-    runtime: Runtime, monkeypatch: pytest.MonkeyPatch
+    runtime: Runtime, monkeypatch: pytest.MonkeyPatch, action: dict[str, Any]
 ) -> None:
-    op = runtime.load(guard(timeout='2'))
+    op = runtime.load(guard(action, timeout='2'))
     runtime.signal()
     lost = Event()
     dispatch = AtomicConditionalStep._dispatch
@@ -480,4 +486,138 @@ def test_transient_signal_can_recover_before_deadline(
     assert not runtime.finished.wait(0.05)
     runtime.signal()
     assert future.result(timeout=1)
-    assert runtime.calls == ['assist', 'suffix']
+    assert runtime.calls == (['assist', 'suffix'] if action == ASSIST else ['suffix'])
+
+
+@pytest.mark.parametrize('slow_lookup', [1, 2])
+def test_fixed_wait_skips_if_lookup_overruns_deadline(
+    runtime: Runtime, monkeypatch: pytest.MonkeyPatch, slow_lookup: int
+) -> None:
+    op = runtime.load(guard({'op_name': '等待秒数', 'seconds': 0.15}, timeout='0.02'))
+    runtime.signal()
+    service = runtime.battle.state_record_service
+    lookup = service.get_state_recorder
+    checks = 0
+    waits: list[float | None] = []
+
+    def delayed_lookup(name: str) -> StateRecorder | None:
+        nonlocal checks
+        if name == PROMPT:
+            checks += 1
+            if checks == slow_lookup:
+                time.sleep(0.04)
+        return lookup(name)
+
+    class ObservedEvent(Event):
+        def wait(self, timeout: float | None = None) -> bool:
+            waits.append(timeout)
+            return super().wait(timeout)
+
+    monkeypatch.setattr(service, 'get_state_recorder', delayed_lookup)
+    monkeypatch.setattr(conditional_step, 'Event', ObservedEvent)
+    assert executor(op).run_async().result(timeout=2)
+    assert checks >= slow_lookup
+    assert 0.15 not in waits
+    assert runtime.calls == ['suffix']
+
+
+def test_fixed_wait_can_finish_after_guard_deadline(runtime: Runtime) -> None:
+    op = runtime.load(guard({'op_name': '等待秒数', 'seconds': 0.12}, timeout='0.05'))
+    runtime.signal()
+    start = time.monotonic()
+    assert executor(op).run_async().result(timeout=2)
+    assert time.monotonic() - start >= 0.115
+    assert runtime.calls == ['suffix']
+
+
+@pytest.mark.parametrize('failing_input', ['press', 'release'])
+def test_failed_press_or_release_is_visible_and_never_retried(
+    runtime: Runtime, failing_input: str
+) -> None:
+    def attack(
+        press: bool = False, press_time: float | None = None, release: bool = False
+    ) -> None:
+        runtime.attack(press, press_time, release)
+        if (press and failing_input == 'press') or (
+            release and failing_input == 'release'
+        ):
+            raise RuntimeError(f'{failing_input} failed')
+
+    runtime.battle.normal_attack = attack
+    op = runtime.load(guard({**BASIC, 'way': '按下', 'press': 0.02}, SPECIAL))
+    runtime.signal(SPECIAL)
+    step = cast(AtomicConditionalStep, executor(op).op_list[0]).for_execution()
+    with pytest.raises(RuntimeError, match=f'{failing_input} failed'):
+        step.execute()
+    assert runtime.calls == ['hold', 'release']
+    runtime.battle.normal_attack = runtime.attack
+    assert executor(op).run_async().result(timeout=1)
+    assert runtime.calls == ['hold', 'release', 'hold', 'release', 'suffix']
+
+
+def test_stop_owns_release_error_even_when_worker_wakes_first(
+    runtime: Runtime, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def attack(
+        press: bool = False, press_time: float | None = None, release: bool = False
+    ) -> None:
+        runtime.attack(press, press_time, release)
+        if release:
+            raise RuntimeError('release failed')
+
+    runtime.battle.normal_attack = attack
+    op = runtime.load(guard({**BASIC, 'way': '按下', 'press': 5}, SPECIAL))
+    runtime.signal(SPECIAL)
+    step = cast(AtomicConditionalStep, executor(op).op_list[0]).for_execution()
+    wake = step._cancelled.set
+    worker_finished = Event()
+
+    def wake_worker_first() -> None:
+        wake()
+        worker_finished.wait(timeout=1)
+
+    def worker() -> None:
+        try:
+            step.execute()
+        finally:
+            worker_finished.set()
+
+    monkeypatch.setattr(step._cancelled, 'set', wake_worker_first)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(worker)
+        assert runtime.held.wait(1)
+        with pytest.raises(RuntimeError, match='release failed'):
+            step.stop()
+        future.result(timeout=1)
+    step.stop()
+    assert runtime.calls == ['hold', 'release']
+    runtime.battle.normal_attack = runtime.attack
+    runtime.battle.state_record_service.update_state(
+        StateRecord(SPECIAL, is_clear=True)
+    )
+    assert executor(op).run_async().result(timeout=1)
+    assert runtime.calls == ['hold', 'release', 'suffix']
+
+
+def test_stop_sees_failure_of_release_already_in_progress(runtime: Runtime) -> None:
+    def attack(
+        press: bool = False, press_time: float | None = None, release: bool = False
+    ) -> None:
+        runtime.attack(press, press_time, release)
+        if release:
+            assert step._cancelled.wait(1)
+            raise RuntimeError('automatic release failed')
+
+    runtime.battle.normal_attack = attack
+    op = runtime.load(guard({**BASIC, 'way': '按下', 'press': 0.01}, SPECIAL))
+    runtime.signal(SPECIAL)
+    step = cast(AtomicConditionalStep, executor(op).op_list[0]).for_execution()
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(step.execute)
+        assert runtime.released.wait(1)
+        with pytest.raises(RuntimeError, match='automatic release failed'):
+            step.stop()
+        with pytest.raises(RuntimeError, match='automatic release failed'):
+            future.result(timeout=1)
+    step.stop()
+    assert runtime.calls == ['hold', 'release']

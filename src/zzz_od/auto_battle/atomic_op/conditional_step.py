@@ -164,6 +164,7 @@ class AtomicConditionalStep(AtomicOp):
         self._cancelled: Event = Event()
         self._lock: RLock = RLock()
         self._held: AtomicOp | None = None
+        self._release_error: Exception | None = None
 
     def for_execution(self) -> AtomicConditionalStep:
         return AtomicConditionalStep(self._context, self.spec, self._started_at)
@@ -193,10 +194,20 @@ class AtomicConditionalStep(AtomicOp):
                 return
             self._cancelled.wait(min(0.01, max(0.0, deadline - time.monotonic())))
 
+    def _can_start(self, deadline: float) -> bool:
+        # Lookup itself can outlast the deadline. Only admission is time-limited.
+        return (
+            self._ready()
+            and not self._cancelled.is_set()
+            and (self.spec.mode == 'skip' or time.monotonic() < deadline)
+        )
+
     def _dispatch(self, deadline: float) -> bool:
         # If the signal disappears during setup, wait mode keeps its original deadline.
         action = self.spec.operation.copy()
         if action['op_name'] == AtomicWait.OP_NAME:
+            if not self._can_start(deadline):
+                return False
             self._cancelled.wait(action['seconds'])
             return True
         # Own both ends of a continuous native press. A blocking timed controller
@@ -206,9 +217,7 @@ class AtomicConditionalStep(AtomicOp):
         inner = self._context.atomic_op_factory.get_atomic_op(OperationDef(action))
         try:
             with self._lock:
-                if not self._ready() or self._cancelled.is_set():
-                    return False
-                if self.spec.mode == 'wait' and time.monotonic() >= deadline:
+                if not self._can_start(deadline):
                     return False
                 if duration is not None:
                     self._held = inner
@@ -216,16 +225,28 @@ class AtomicConditionalStep(AtomicOp):
             if duration is not None:
                 self._cancelled.wait(duration)
         finally:
-            self._release()
+            with self._lock:
+                # Once stop wakes this worker, the cancelling caller owns release.
+                if not self._cancelled.is_set():
+                    try:
+                        self._release()
+                    except Exception as exc:
+                        # Stop may be waiting for a release already in progress.
+                        if self._cancelled.is_set():
+                            self._release_error = exc
+                        raise
         self._cancelled.wait(delay)
         return True
 
     def _release(self) -> None:
-        with self._lock:
-            if self._held is not None:
-                held, self._held = self._held, None
-                held.stop()
+        if self._held is not None:
+            held, self._held = self._held, None
+            held.stop()
 
     def stop(self) -> None:
         self._cancelled.set()
-        self._release()
+        with self._lock:
+            if self._release_error is not None:
+                error, self._release_error = self._release_error, None
+                raise error
+            self._release()
