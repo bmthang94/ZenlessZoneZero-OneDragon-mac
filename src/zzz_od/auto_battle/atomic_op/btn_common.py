@@ -3,6 +3,7 @@ from __future__ import annotations
 import threading
 import time
 from collections.abc import Callable
+from copy import copy
 from enum import IntEnum, StrEnum
 from typing import TYPE_CHECKING
 
@@ -54,8 +55,9 @@ class AtomicBtnCommon(AtomicOp):
         AtomicOp.__init__(self, op_name=op_name,
                           async_op=self.is_press and self.press_time is None)
 
-        self._status = BtnRunStatus.WAIT
-        self._update_lock = threading.Lock()
+        self._status: BtnRunStatus = BtnRunStatus.WAIT
+        self._update_lock: threading.Lock = threading.Lock()
+        self._held: bool = False
         self._method: Callable[[bool, float, bool], None] = None
         if op_name == BattleStateEnum.BTN_DODGE.value:
             self._method = self.ctx.dodge
@@ -90,7 +92,15 @@ class AtomicBtnCommon(AtomicOp):
         else:
             raise ValueError(f'非法按键 {self.btn_name}')
 
-    def execute(self):
+    def for_execution(self) -> AtomicBtnCommon:
+        """Keep the native binding but isolate cancellation from the next match."""
+        action = copy(self)
+        action._update_lock = threading.Lock()
+        action._status = BtnRunStatus.WAIT
+        action._held = False
+        return action
+
+    def execute(self) -> None:
         with self._update_lock:
             if self._status != BtnRunStatus.WAIT:
                 return
@@ -100,22 +110,31 @@ class AtomicBtnCommon(AtomicOp):
             if self._status != BtnRunStatus.RUNNING:
                 break
 
-            if self._status == BtnRunStatus.RUNNING and self.pre_delay > 0:
+            if self.pre_delay > 0:
                 time.sleep(self.pre_delay)
 
-            if self._status == BtnRunStatus.RUNNING:
-                self._method(press=self.is_press, press_time=self.press_time, release=self.is_release)
+            with self._update_lock:
+                if self._status != BtnRunStatus.RUNNING:
+                    return
+                self._held = self.is_press
+
+            # Timed presses block here. Stop must be able to release them.
+            self._method(press=self.is_press, press_time=self.press_time, release=self.is_release)
+            if self.press_time is not None:
+                with self._update_lock:
+                    self._held = False
 
             if self._status == BtnRunStatus.RUNNING and self.post_delay > 0:
                 time.sleep(self.post_delay)
 
         with self._update_lock:
-            self._status = BtnRunStatus.WAIT
+            if self._status == BtnRunStatus.RUNNING:
+                self._status = BtnRunStatus.WAIT
 
     def stop(self) -> None:
         with self._update_lock:
-            if self._status == BtnRunStatus.RUNNING:
-                self._status = BtnRunStatus.STOP
+            self._status = BtnRunStatus.STOP
+            release, self._held = self._held, False
 
-        if self.is_press:
+        if release:
             self._method(release=True)

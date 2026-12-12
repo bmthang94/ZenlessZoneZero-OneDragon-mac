@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import threading
 import time
+from copy import copy
 from typing import TYPE_CHECKING, ClassVar
 
 from one_dragon.base.conditional_operation.atomic_op import AtomicOp
@@ -24,10 +25,17 @@ class AtomicBtnQuickAssist(AtomicOp):
 
         AtomicOp.__init__(self, op_name=AtomicBtnQuickAssist.OP_NAME)
 
-        self._status = BtnRunStatus.WAIT
-        self._update_lock = threading.Lock()
+        self._status: BtnRunStatus = BtnRunStatus.WAIT
+        self._update_lock: threading.Lock = threading.Lock()
 
-    def execute(self):
+    def for_execution(self) -> AtomicBtnQuickAssist:
+        """A stopped worker must never suppress a later assist."""
+        action = copy(self)
+        action._update_lock = threading.Lock()
+        action._status = BtnRunStatus.WAIT
+        return action
+
+    def execute(self) -> None:
         with self._update_lock:
             if self._status != BtnRunStatus.WAIT:
                 return
@@ -43,7 +51,8 @@ class AtomicBtnQuickAssist(AtomicOp):
             time.sleep(self.post_delay)
 
         with self._update_lock:
-            self._status = BtnRunStatus.WAIT
+            if self._status == BtnRunStatus.RUNNING:
+                self._status = BtnRunStatus.WAIT
 
     def stop(self) -> None:
         with self._update_lock:
