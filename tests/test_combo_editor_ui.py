@@ -1,0 +1,597 @@
+"""Verify the native editor against isolated presets, without running battle inputs."""
+
+from __future__ import annotations
+
+import os
+import shutil
+from copy import deepcopy
+from pathlib import Path
+from types import SimpleNamespace
+from typing import TYPE_CHECKING, cast
+
+import pytest
+import yaml
+from PySide6.QtCore import QCoreApplication, QEvent, QEventLoop, Qt, QTimer
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QApplication
+from qfluentwidgets import PushButton, Theme, qconfig, setTheme
+
+from one_dragon.utils import os_utils
+from one_dragon.utils.i18_utils import get_default_lang, update_default_lang
+from zzz_od.application.battle_assistant.combo_editor.model import (
+    Rule,
+    Step,
+    compile_preset,
+)
+from zzz_od.application.battle_assistant.combo_editor.storage import load_draft
+from zzz_od.auto_battle.auto_battle_context import AutoBattleContext
+from zzz_od.gui.view.battle_assistant.battle_assistant_interface import (
+    BattleAssistantInterface,
+)
+from zzz_od.gui.view.battle_assistant.combo_editor.dialogs import (
+    NameDialog,
+    RuleDialog,
+    StepDialog,
+)
+from zzz_od.gui.view.battle_assistant.combo_editor.page import (
+    ComboEditorPage,
+    SourceDialog,
+)
+from zzz_od.gui.view.battle_assistant.combo_editor.presentation import (
+    choice_index,
+    node_at,
+)
+from zzz_od.gui.view.battle_assistant.combo_editor.rule_dialogs import (
+    ActionsDialog,
+    ConditionDialog,
+    OperationDialog,
+    TermDialog,
+)
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Iterator
+
+    from PySide6.QtWidgets import QWidget
+
+    from zzz_od.context.zzz_context import ZContext
+
+PRESET = 'Remielle M2 - Phoenix - Velina'
+
+
+@pytest.fixture(scope='session')
+def qt_app() -> Iterator[QApplication]:
+    app = QApplication.instance() or QApplication([])
+    previous_language = get_default_lang()
+    previous_theme = qconfig.theme
+    update_default_lang('en')
+    setTheme(Theme.LIGHT, save=False)
+    yield app
+    update_default_lang(previous_language)
+    setTheme(previous_theme, save=False)
+
+
+@pytest.fixture
+def editor(
+    qt_app: QApplication, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> Iterator[ComboEditorPage]:
+    monkeypatch.setattr(os_utils, 'get_work_dir', lambda: str(tmp_path))
+    root = Path(__file__).resolve().parents[1]
+    directory = tmp_path / 'config' / 'auto_battle'
+    directory.mkdir(parents=True)
+    for suffix in ('.sample.yml', '.merged.yml'):
+        name = PRESET + suffix
+        shutil.copyfile(root / 'config' / 'auto_battle' / name, directory / name)
+    page = ComboEditorPage()
+    page.resize(1240, 930)
+    page.show()
+    qt_app.processEvents()
+    yield page
+    dispose_widget(page)
+
+
+def dispose_widget(widget: QWidget) -> None:
+    widget.close()
+    widget.deleteLater()
+    QCoreApplication.sendPostedEvents(widget, QEvent.Type.DeferredDelete)
+
+
+def key(widget: QWidget, stroke: Qt.Key = Qt.Key.Key_Space) -> None:
+    widget.setFocus()
+    QTest.keyClick(widget, stroke)
+
+
+def press(page: QWidget, label: str) -> None:
+    control = next(
+        item
+        for item in page.findChildren(PushButton)
+        if item.isVisible() and item.text() == label
+    )
+    assert control.isEnabled()
+    key(control)
+
+
+def modal(action: Callable[[], None], manipulate: Callable[[QWidget], None]) -> None:
+    errors = []
+
+    def handle() -> None:
+        dialog = QApplication.activeModalWidget()
+        try:
+            assert dialog is not None
+            manipulate(dialog)
+        except BaseException as exc:
+            errors.append(exc)
+            if dialog is not None:
+                dialog.reject()
+
+    QTimer.singleShot(0, handle)
+    action()
+    if errors:
+        raise errors[0]
+
+
+def named(dialog: NameDialog) -> None:
+    QTest.keyClicks(dialog.name, 'Assist combo')
+    key(dialog.apply)
+
+
+def create_shared_routine(page: ComboEditorPage) -> None:
+    key(page.simple.slots[0], Qt.Key.Key_R)
+    key(page.simple.slots[1], Qt.Key.Key_P)
+    # Type-ahead cycles agents with the same first letter.
+    while page.simple.slots[1].currentData() != 'phoenix':
+        key(page.simple.slots[1], Qt.Key.Key_P)
+    while page.simple.slots[0].currentData() != 'remielle':
+        key(page.simple.slots[0], Qt.Key.Key_R)
+    modal(lambda: press(page.simple, 'New combo'), named)
+
+    def add_assist(dialog: StepDialog) -> None:
+        for _ in range(3):
+            key(dialog.action, Qt.Key.Key_Down)
+        assert dialog.action.currentData() == 'quick_assist'
+        assert not dialog.condition.isEnabled()
+        assert 'skip' in dialog.guard_note.text()
+        key(dialog.apply)
+
+    def add_basic(dialog: StepDialog) -> None:
+        assert dialog.condition.isEnabled()
+        key(dialog.apply)
+
+    modal(lambda: press(page.simple, 'Add step'), add_assist)
+    modal(lambda: press(page.simple, 'Add step'), add_basic)
+
+    def add_rule(dialog: RuleDialog) -> None:
+        key(dialog.apply)
+
+    modal(lambda: press(page.simple, 'Add rule'), add_rule)
+    modal(lambda: press(page.simple, 'Add rule'), add_rule)
+    assert page.draft is not None
+
+
+def test_create_and_edit_shared_routine_with_keyboard(
+    editor: ComboEditorPage, tmp_path: Path
+) -> None:
+    editor.name.setFocus()
+    QTest.keyClicks(editor.name, 'Keyboard draft')
+    assert not editor.save_button.isEnabled()
+    create_shared_routine(editor)
+    assert editor.save_button.isEnabled()
+
+    def hold(dialog: StepDialog) -> None:
+        key(dialog.hold)
+        assert dialog.duration.isEnabled()
+        dialog.duration.setFocus()
+        QTest.keyClick(
+            dialog.duration, Qt.Key.Key_A, Qt.KeyboardModifier.ControlModifier
+        )
+        QTest.keyClicks(
+            dialog.duration, f'1{dialog.duration.locale().decimalPoint()}25'
+        )
+        key(dialog.apply)
+
+    editor.simple.steps_view.setCurrentRow(1)
+    modal(lambda: press(editor.simple, 'Edit'), hold)
+    assert editor.draft is not None
+    for rule in editor.draft['scenes'][0]['handlers']:
+        for branch in rule['sub_handlers']:
+            assert branch['operations'][-1]['press'] == 1.25
+    assert editor.simple.steps_view.currentRow() == 1
+
+    key(editor.save_button)
+    assert editor.saving
+    wait_save(editor)
+    assert (tmp_path / 'config' / 'auto_battle' / 'Keyboard draft.yml').exists(), (
+        editor.status.text()
+    )
+    assert editor.open_preset('Keyboard draft')
+    assert editor.simple.combos['Assist combo'][1].seconds == 1.25
+    assert not editor.use_button.isEnabled()
+
+
+def wait_save(page: ComboEditorPage) -> None:
+    if page.saving:
+        loop = QEventLoop()
+        timer = QTimer()
+        timer.setSingleShot(True)
+        timer.timeout.connect(loop.quit)
+        page._save_result.done.connect(loop.quit)
+        timer.start(20_000)
+        loop.exec()
+        page._save_result.done.disconnect(loop.quit)
+    assert not page.saving, page.status.text()
+
+
+def open_remielle(page: ComboEditorPage) -> None:
+    index = choice_index(page.preset_choice, PRESET)
+    assert index >= 0
+    key(page.preset_choice, Qt.Key.Key_Home)
+    for _ in range(index):
+        key(page.preset_choice, Qt.Key.Key_Down)
+    key(page.open_button)
+    assert page.source == PRESET
+    assert page.graph.group == (2, 0)
+    assert page.graph.preview is not None
+    assert not page.read_only
+
+
+def edit_first_wait(page: ComboEditorPage, duration: float) -> None:
+    def update(dialog: ActionsDialog) -> None:
+        key(dialog.actions, Qt.Key.Key_Down)
+
+        def set_wait(action: OperationDialog) -> None:
+            assert action.action.currentData() == '等待秒数'
+            action.duration.setFocus()
+            QTest.keyClick(
+                action.duration, Qt.Key.Key_A, Qt.KeyboardModifier.ControlModifier
+            )
+            QTest.keyClicks(
+                action.duration,
+                str(duration).replace('.', action.duration.locale().decimalPoint()),
+            )
+            key(action.apply)
+
+        modal(lambda: press(dialog, 'Edit'), set_wait)
+        key(dialog.apply)
+
+    modal(lambda: key(page.graph.edit_actions), update)
+
+
+def test_real_preset_edit_trace_save_and_reopen(editor: ComboEditorPage) -> None:
+    open_remielle(editor)
+    original = deepcopy(editor.draft)
+    key(editor.graph.step)
+    assert editor.graph.result.path == (2, 0, 0)
+    assert 'attempted inputs' in editor.graph.trace_detail.text()
+    key(editor.graph.canvas, Qt.Key.Key_Down)
+    assert editor.graph.selected == (2, 0, 1)
+    key(editor.graph.canvas, Qt.Key.Key_Up)
+    edit_first_wait(editor, 0.7)
+    assert editor.graph.selected == (2, 0, 0)
+    assert editor.draft is not None
+    edited = node_at(editor.draft, (2, 0, 0))
+    assert edited['operations'][1]['seconds'] == 0.7
+    assert (
+        editor.graph.canvas._buttons[0, True]
+        .toolTip()
+        .startswith('Hold Basic Attack · 2.2 s')
+    )
+    assert load_draft(PRESET) == original
+
+    editor.name.setText('Remielle offline copy')
+    key(editor.save_button)
+    wait_save(editor)
+    assert 'Validated and saved' in editor.status.text()
+    assert not editor.use_button.isEnabled()
+    assert editor.open_preset('Remielle offline copy')
+    assert node_at(editor.draft, (2, 0, 0))['operations'][1]['seconds'] == 0.7
+    assert not editor.use_button.isEnabled()
+
+
+def test_source_change_keeps_unsaved_draft(
+    editor: ComboEditorPage, tmp_path: Path
+) -> None:
+    open_remielle(editor)
+    edit_first_wait(editor, 0.8)
+    changed = deepcopy(editor.draft)
+    source = tmp_path / 'config' / 'auto_battle' / f'{PRESET}.sample.yml'
+    with source.open('a', encoding='utf-8') as file:
+        file.write('\n# Changed since the editor opened\n')
+
+    editor.name.setText('Blocked copy')
+    key(editor.save_button)
+    wait_save(editor)
+    assert 'source changed' in editor.status.text().lower()
+    assert editor.dirty
+    assert editor.draft == changed
+    assert not (source.parent / 'Blocked copy.yml').exists()
+    assert not editor.use_button.isEnabled()
+
+
+def test_section_navigation_and_new_event_batch(editor: ComboEditorPage) -> None:
+    open_remielle(editor)
+    key(editor.graph.section, Qt.Key.Key_Home)
+    assert editor.graph.group == (0,)
+    key(editor.graph.canvas, Qt.Key.Key_Right)
+    key(editor.graph.canvas, Qt.Key.Key_Return)
+    assert editor.graph.group == (0, 0)
+    key(editor.graph.up)
+    assert editor.graph.group == (0,)
+    key(editor.graph.prompt, Qt.Key.Key_Down)
+    key(editor.graph.prompt_event)
+    key(editor.graph.scan, Qt.Key.Key_Down)
+    key(editor.graph.step)
+    assert editor.graph.result.path == (1, 0)
+    assert 'New events: Quick Assist prompt' in editor.graph.trace_detail.text()
+    assert not editor.graph.prompt_event.isChecked()
+    assert editor.graph.scan.currentData() is False
+
+    snapshot = deepcopy(editor.draft)
+    modal(
+        lambda: key(editor.graph.edit_condition),
+        lambda dialog: key(dialog, Qt.Key.Key_Escape),
+    )
+    assert editor.draft == snapshot
+    assert not editor.dirty
+
+
+def test_native_condition_apply_and_branch_reorder(editor: ComboEditorPage) -> None:
+    open_remielle(editor)
+    original = deepcopy(editor.draft)
+    branch = (2, 0, 0)
+
+    def edit_condition(dialog: ConditionDialog) -> None:
+        key(dialog.tree, Qt.Key.Key_Down)
+
+        def choose_agent(term: TermDialog) -> None:
+            index = choice_index(term.signal, '前台-菲欧妮')
+            assert index >= 0
+            term.signal.setCurrentIndex(index)
+            key(term.apply)
+
+        modal(lambda: press(dialog, 'Edit check'), choose_agent)
+        key(dialog.apply)
+
+    modal(lambda: key(editor.graph.edit_condition), edit_condition)
+    assert '前台-菲欧妮' in node_at(editor.draft, branch)['states']
+    assert (
+        node_at(editor.draft, branch)['operations']
+        == node_at(original, branch)['operations']
+    )
+    assert 'Phoenix on field' in editor.graph.condition.text()
+    press(editor.graph.branch_controls, 'Move branch down')
+    moved = (2, 0, 1)
+    assert editor.graph.selected == moved
+    assert '前台-菲欧妮' in node_at(editor.draft, moved)['states']
+    press(editor.graph.branch_controls, 'Move branch up')
+    assert editor.graph.selected == branch
+    assert '前台-菲欧妮' in node_at(editor.draft, branch)['states']
+
+
+def test_narrow_window_graph_and_trace(editor: ComboEditorPage) -> None:
+    open_remielle(editor)
+    editor.resize(520, 660)
+    QApplication.processEvents()
+    assert editor.size().width() == 520
+    assert editor.graph.split.orientation() == Qt.Orientation.Vertical
+    assert editor.graph_scroll.horizontalScrollBar().maximum() == 0
+    assert editor.graph_scroll.verticalScrollBar().maximum() > 0
+    key(editor.graph.step)
+    assert editor.graph.trace.count() == 1
+    key(editor.graph.reset)
+    assert editor.graph.trace.count() == 0
+
+
+def test_guard_deadline_timeout_and_skip(editor: ComboEditorPage) -> None:
+    create_shared_routine(editor)
+
+    def configure(dialog: StepDialog) -> None:
+        key(dialog.action, Qt.Key.Key_Down)
+        assert dialog.action.currentData() == 'special'
+        key(dialog.condition, Qt.Key.Key_End)
+        key(dialog.on_false, Qt.Key.Key_Down)
+        assert dialog.timeout.isEnabled()
+        key(dialog.apply)
+        assert 'above zero' in dialog.issue.text()
+        assert dialog.focusWidget() in (dialog.timeout, dialog.timeout.lineEdit())
+        dialog.timeout.setValue(6)
+        key(dialog.apply)
+        assert dialog.isVisible()
+        dialog.timeout.setValue(0.6)
+        key(dialog.apply)
+
+    modal(lambda: press(editor.simple, 'Add step'), configure)
+    assert editor.simple.steps[2].timeout_seconds == 0.6
+    key(editor.graph_button)
+    key(editor.graph.front, Qt.Key.Key_Down)
+    key(editor.graph.step)
+    assert 'Timed out after 0.6 s' in editor.graph.trace_detail.text()
+    assert 'Skipped Special Attack' in editor.graph.trace_detail.text()
+
+    editor.name.setText('Condition deadline')
+    key(editor.save_button)
+    wait_save(editor)
+    assert 'Validated and saved' in editor.status.text()
+    assert editor.open_preset('Condition deadline')
+    assert editor.simple.steps[2].on_false == 'wait'
+    assert not editor.use_button.isEnabled()
+    assert 'runtime verification is pending' in editor.use_button.toolTip()
+
+    def skip(dialog: StepDialog) -> None:
+        key(dialog.on_false, Qt.Key.Key_Up)
+        assert not dialog.timeout.isEnabled()
+        key(dialog.apply)
+
+    editor.simple.steps_view.setCurrentRow(2)
+    modal(lambda: press(editor.simple, 'Edit'), skip)
+    assert editor.simple.steps[2].timeout_seconds is None
+    key(editor.graph_button)
+    key(editor.graph.step)
+    assert 'Skipped Special Attack. No recent' in editor.graph.trace_detail.text()
+    assert not editor.use_button.isEnabled()
+
+
+def test_unresolved_team_member_stays_read_only(
+    editor: ComboEditorPage, tmp_path: Path
+) -> None:
+    data = compile_preset(
+        ['remielle'], {'Basic': [Step('basic')]}, [Rule('remielle', 'Basic')]
+    )
+    data['team_list'][0].append('挽昼')
+    source = tmp_path / 'config' / 'auto_battle' / 'Unresolved team.yml'
+    source.write_text(yaml.safe_dump(data, allow_unicode=True), encoding='utf-8')
+    assert editor.open_preset('Unresolved team')
+    assert editor.read_only
+    assert 'team_list[1][2]' in editor.status.text()
+    assert '挽昼' in editor.document_label.text()
+    assert editor.draft['team_list'][0] == ['蕾米埃尔', '挽昼']
+    editor.name.setText('Blocked unresolved copy')
+    assert not editor.save_button.isEnabled()
+    assert not editor.use_button.isEnabled()
+
+
+def test_divergent_variant_requires_selection(
+    editor: ComboEditorPage, tmp_path: Path
+) -> None:
+    directory = tmp_path / 'config' / 'auto_battle'
+    for action, suffix in [('basic', '.sample.yml'), ('special', '.merged.yml')]:
+        data = compile_preset(
+            ['remielle'], {'Combo': [Step(action)]}, [Rule('remielle', 'Combo')]
+        )
+        (directory / f'Divergent{suffix}').write_text(
+            yaml.safe_dump(data, allow_unicode=True), encoding='utf-8'
+        )
+
+    def choose_source(dialog: SourceDialog) -> None:
+        assert dialog.file.count() == 2
+        assert dialog.file.currentData() == 'source'
+        key(dialog.apply)
+
+    modal(lambda: editor.open_preset('Divergent'), choose_source)
+    assert editor.source == 'Divergent'
+    assert 'Editing Divergent.sample.yml' in editor.document_label.text()
+    assert 'Active file: Divergent.merged.yml' in editor.document_label.text()
+    assert (
+        editor.draft['scenes'][0]['handlers'][0]['operations'][0]['op_name']
+        == '按键-普通攻击'
+    )
+    assert not editor.use_button.isEnabled()
+
+
+def test_battle_assistant_selects_only_verified_touch_safe_copy(
+    editor: ComboEditorPage,
+    qt_app: QApplication,
+    tmp_path: Path,
+) -> None:
+    ctx = cast(
+        'ZContext',
+        SimpleNamespace(
+            run_context=SimpleNamespace(run_status_text='Idle'),
+            key_start_running='f9',
+            key_stop_running='f10',
+            is_playcover_touch_ui=True,
+            battle_assistant_config=SimpleNamespace(
+                auto_battle_config=PRESET, use_merged_file=True
+            ),
+        ),
+    )
+    ctx.auto_battle_context = AutoBattleContext(ctx)
+    interface = BattleAssistantInterface(ctx)
+    interface._init_layout()
+    interface.resize(1160, 860)
+    interface.show()
+    qt_app.processEvents()
+    try:
+        press(interface, 'Combo Editor')
+        page = interface.combo_editor
+        assert page is not None
+        assert interface.battle_pages.currentWidget() is page
+        page.preset_choice.setCurrentIndex(choice_index(page.preset_choice, PRESET))
+        key(page.open_button)
+        assert page._touch_issues
+        assert len(page._touch_issues.splitlines()) >= 16
+
+        def open_issue(dialog: QWidget) -> None:
+            assert 'Chain action' in dialog.details.toPlainText()
+            assert len(dialog.details.toPlainText().splitlines()) == len(
+                page._touch_issues.splitlines()
+            )
+            key(dialog.apply)
+
+        modal(lambda: key(page.route_issue), open_issue)
+        assert page.graph.group == (0, 0)
+        assert page.graph.editable
+        assert not page.use_button.isEnabled()
+        assert ctx.battle_assistant_config.auto_battle_config == PRESET
+
+        key(page.back_button)
+        press(interface, 'Combo Editor')
+        assert interface.combo_editor is page
+        press(page, 'New routine')
+        create_shared_routine(page)
+        page.simple.steps_view.setCurrentRow(0)
+        press(page.simple, 'Remove')
+        assert not page._touch_issues
+        assert not page._guarded_activation
+        page.name.setText('Touch-safe page selection')
+        key(page.save_button)
+        wait_save(page)
+        assert page.use_button.isEnabled()
+        key(page.use_button)
+        assert (
+            ctx.battle_assistant_config.auto_battle_config
+            == 'Touch-safe page selection'
+        )
+        assert interface.config_opt.getValue() == 'Touch-safe page selection'
+        assert interface.battle_pages.currentWidget() is interface.battle_page
+        assert ctx.auto_battle_context.auto_op is None
+
+        press(interface, 'Combo Editor')
+        page.name.setText('Changed after save')
+        key(page.save_button)
+        wait_save(page)
+        modified = tmp_path / 'config' / 'auto_battle' / 'Changed after save.yml'
+        updated = yaml.safe_load(modified.read_text(encoding='utf-8'))
+        updated['scenes'][0]['handlers'][0]['operations'][0]['op_name'] = (
+            '按键-特殊攻击'
+        )
+        modified.write_text(
+            yaml.safe_dump(updated, allow_unicode=True), encoding='utf-8'
+        )
+        key(page.use_button)
+        assert 'saved preset changed' in page.status.text().lower()
+        assert (
+            ctx.battle_assistant_config.auto_battle_config
+            == 'Touch-safe page selection'
+        )
+        assert interface.battle_pages.currentWidget() is page
+    finally:
+        dispose_widget(interface)
+
+
+def test_review_screenshots(editor: ComboEditorPage) -> None:
+    output = os.environ.get('COMBO_EDITOR_SCREENSHOTS')
+    if not output:
+        return
+    target = Path(output)
+    create_shared_routine(editor)
+    QApplication.processEvents()
+    editor.name.setText('Assist combo preview')
+    assert editor.grab().save(str(target / 'team-and-combos.png'))
+    assert editor.open_preset(PRESET)
+    key(editor.graph.step)
+    QApplication.processEvents()
+    assert editor.grab().save(str(target / 'remielle-opener.png'))
+    editor.graph.details.setCurrentIndex(1)
+    QApplication.processEvents()
+    assert editor.grab().save(str(target / 'remielle-trace.png'))
+    touch = ComboEditorPage(touch_mode=lambda: True)
+    touch.resize(1240, 930)
+    touch.show()
+    assert touch.open_preset(PRESET)
+
+    def capture(dialog: QWidget) -> None:
+        QApplication.processEvents()
+        assert dialog.grab().save(str(target / 'remielle-playcover-diagnostics.png'))
+        key(dialog, Qt.Key.Key_Escape)
+
+    modal(lambda: key(touch.route_issue), capture)
+    dispose_widget(touch)
