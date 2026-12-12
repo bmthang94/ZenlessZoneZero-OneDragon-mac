@@ -33,6 +33,7 @@ from zzz_od.gui.view.battle_assistant.combo_editor.controls import (
     message,
     number,
     scroll_content,
+    show_details,
 )
 from zzz_od.gui.view.battle_assistant.combo_editor.dialogs import EditDialog
 from zzz_od.gui.view.battle_assistant.combo_editor.graph import BranchGraph
@@ -40,12 +41,14 @@ from zzz_od.gui.view.battle_assistant.combo_editor.presentation import (
     ASSIST,
     Path,
     Preset,
-    action_label,
+    action_timing,
     agent_label,
     children,
     choice_index,
     node_at,
+    numbered_actions,
     rule_label,
+    rule_number,
     section_label,
     sections,
     signal_label,
@@ -142,6 +145,10 @@ class GraphPage(QWidget):
         sim = CardWidget()
         sim_box = QVBoxLayout(sim)
         sim_box.setContentsMargins(12, 8, 12, 8)
+        self._sim_narrow: bool = False
+        self.sim_options = QWidget()
+        options = QVBoxLayout(self.sim_options)
+        options.setContentsMargins(0, 0, 0, 0)
         self.sim_fields = QHBoxLayout()
         self.front = choice([])
         self.prompt = choice(
@@ -159,12 +166,18 @@ class GraphPage(QWidget):
             form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapAllRows)
             field(form, label, control)
             self.sim_fields.addLayout(form, 1)
-        sim_box.addLayout(self.sim_fields)
+        options.addLayout(self.sim_fields)
         self.prompt_event = CheckBox(gt('Queue a new Quick Assist event'))
         self.prompt_event.setEnabled(False)
-        sim_box.addWidget(self.prompt_event)
+        options.addWidget(self.prompt_event)
+        self.prompt_event.hide()
         self.prompt.currentIndexChanged.connect(self._prompt_changed)
+        sim_box.addWidget(self.sim_options)
         sim_tools = QHBoxLayout()
+        self.sim_toggle = button('Observations', self._toggle_observations)
+        self.sim_toggle.setCheckable(True)
+        self.sim_toggle.hide()
+        sim_tools.addWidget(self.sim_toggle)
         self.observe = button('More observations', self._observe)
         sim_tools.addWidget(self.observe)
         self.reset = button('Reset simulation', self._reset)
@@ -180,8 +193,8 @@ class GraphPage(QWidget):
 
         self.split = QSplitter(Qt.Orientation.Horizontal)
         layout.addWidget(self.split, 1)
-        graph_card = CardWidget()
-        graph = QVBoxLayout(graph_card)
+        self.graph_card = CardWidget()
+        graph = QVBoxLayout(self.graph_card)
         graph.setContentsMargins(10, 8, 10, 10)
         graph.setSpacing(7)
         self.section = choice([])
@@ -190,17 +203,11 @@ class GraphPage(QWidget):
         self.section.currentIndexChanged.connect(self._select_section)
         graph.addWidget(self.section)
         self.section.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
-        trail_row = QHBoxLayout()
-        self.up = button('Parent rules', self._parent)
-        trail_row.addWidget(self.up)
         self.trail = message()
-        trail_row.addWidget(self.trail, 1)
-        graph.addLayout(trail_row)
-        self.heading = SubtitleLabel()
-        self.heading.setWordWrap(True)
-        graph.addWidget(self.heading)
-
+        graph.addWidget(self.trail)
+        self.up = button('Parent rules', self._parent)
         zoom = QHBoxLayout()
+        zoom.addWidget(self.up)
         zoom.addWidget(button('Zoom out', lambda: self.canvas.zoom(0.83)))
         zoom.addWidget(button('Zoom in', lambda: self.canvas.zoom(1.2)))
         zoom.addWidget(button('Fit', lambda: self.canvas.fit()))
@@ -211,11 +218,11 @@ class GraphPage(QWidget):
         self.canvas.selected.connect(self._select)
         self.canvas.opened.connect(self._open_children)
         graph.addWidget(self.canvas, 1)
-        legend = message(
+        self.legend = message(
             'First matching leaf wins. Use arrows to select and Enter to open child rules.'
         )
-        graph.addWidget(legend)
-        self.split.addWidget(graph_card)
+        graph.addWidget(self.legend)
+        self.split.addWidget(self.graph_card)
 
         self.details = QTabWidget()
         self.details.setAccessibleName(gt('Inspector and simulation trace'))
@@ -245,6 +252,8 @@ class GraphPage(QWidget):
         self.edit_actions = button('Edit actions', self._edit_actions)
         side.addWidget(self.edit_actions)
         side.addWidget(self.operations)
+        self.rule_technical = button('Timing and condition details', self._rule_details)
+        side.addWidget(self.rule_technical)
         self.branch_controls = QWidget()
         branch = QVBoxLayout(self.branch_controls)
         branch.setContentsMargins(0, 8, 0, 0)
@@ -276,14 +285,18 @@ class GraphPage(QWidget):
         self.trace.setObjectName('simulation-trace')
         self.trace.setAccessibleName(gt('Simulation trace'))
         self.trace.currentItemChanged.connect(self._trace_selected)
-        trace_layout.addWidget(self.trace, 1)
+        self.trace.setFixedHeight(42)
+        trace_layout.addWidget(self.trace)
         trace_detail, details = scroll_content()
         self.trace_detail = message(
             'Step the simulation to see ordered checks and attempted inputs.'
         )
         details.addWidget(self.trace_detail)
         details.addStretch()
-        trace_layout.addWidget(trace_detail, 2)
+        trace_layout.addWidget(trace_detail, 1)
+        self.trace_technical = button('Detailed simulation trace', self._trace_details)
+        self.trace_technical.setEnabled(False)
+        trace_layout.addWidget(self.trace_technical)
         trace_layout.addWidget(
             message(
                 'Simulation uses an idle snapshot. It applies explicit waits and flag writes. Game input and switch confirmation require live observations.'
@@ -300,15 +313,31 @@ class GraphPage(QWidget):
         super().resizeEvent(event)
         self.sim_fields.setDirection(
             QHBoxLayout.Direction.TopToBottom
-            if self.width() < 650
+            if self.width() < 460
             else QHBoxLayout.Direction.LeftToRight
         )
+        narrow = self.width() < 680
+        if narrow != self._sim_narrow:
+            self._sim_narrow = narrow
+            self.sim_toggle.setVisible(narrow)
+            self.sim_toggle.setChecked(False)
+            self.sim_options.setVisible(not narrow)
+            self.observe.setVisible(not narrow)
         direction = (
             Qt.Orientation.Vertical if self.width() < 790 else Qt.Orientation.Horizontal
         )
         if self.split.orientation() != direction:
             self.split.setOrientation(direction)
-            self.split.setSizes([540, 260])
+            vertical = direction == Qt.Orientation.Vertical
+            self.canvas.setMaximumHeight(245 if vertical else self.maximumHeight())
+            self.graph_card.setMaximumHeight(378 if vertical else self.maximumHeight())
+            self.legend.setVisible(not vertical)
+            self.split.setSizes([378, 380] if vertical else [710, 295])
+
+    def _toggle_observations(self) -> None:
+        expanded = self.sim_toggle.isChecked()
+        self.sim_options.setVisible(expanded)
+        self.observe.setVisible(expanded)
 
     def load(
         self,
@@ -329,6 +358,8 @@ class GraphPage(QWidget):
         self.reason = reason
         self.result = Result()
         self.trace.clear()
+        self.trace.setFixedHeight(42)
+        self.trace_technical.setEnabled(False)
         self.trace_detail.setText(
             gt('Step the simulation to see ordered checks and attempted inputs.')
         )
@@ -409,8 +440,7 @@ class GraphPage(QWidget):
     def _show_group(self, *, reset_view: bool = False) -> None:
         self.up.setEnabled(len(self.group) > 1)
         if not self.group:
-            self.heading.setText(gt('Build a valid routine to see its graph.'))
-            self.trail.clear()
+            self.trail.setText(gt('Build a valid routine to see its graph.'))
             self.canvas.render_rules([], (), {}, ())
             self._show_inspector()
             return
@@ -427,7 +457,6 @@ class GraphPage(QWidget):
                 for i in range(1, len(self.group) + 1)
             )
         )
-        self.heading.setText(section_label(group))
         scene = node_at(self.data, self.group[:1])
         interval = scene.get('interval', 0.5)
         cadence = (
@@ -437,7 +466,7 @@ class GraphPage(QWidget):
         )
         if scene.get('priority') is not None:
             cadence += f' · {gt("Priority {number}").format(number=scene["priority"])}'
-        self.heading.setToolTip(cadence)
+        self.trail.setToolTip(cadence)
         nodes = children(group)
         self.canvas.render_rules(
             nodes, self.group, self.result.checks, self.result.path, self.team
@@ -463,17 +492,15 @@ class GraphPage(QWidget):
         has_children = bool(children(node))
         has_actions = bool(node.get('operations'))
         self.inspector.setText(
-            gt('Child rule group')
-            if has_children
-            else gt('Selected rule')
+            gt('Rule {number}').format(number=rule_number(self.selected))
             if node
             else gt('Choose a rule')
         )
         status = self.result.checks.get(self.selected)
         self.condition.setText(
-            f'{status}\n{rule_label(node)}'
+            f'{status}\n{rule_label(node, lines=True)}'
             if status
-            else rule_label(node)
+            else rule_label(node, lines=True)
             if node
             else ''
         )
@@ -489,11 +516,9 @@ class GraphPage(QWidget):
         self.child_button.setVisible(has_children)
         self.operations.setVisible(has_actions)
         self.operations.setText(
-            '\n'.join(
-                f'{i}. {action_label(op, self.team)}'
-                for i, op in enumerate(node.get('operations', []), 1)
-            )
+            '\n'.join(numbered_actions(node.get('operations', []), self.team))
         )
+        self.rule_technical.setVisible(bool(node))
         self.edit_condition.setVisible(bool(node) and self.editable)
         self.edit_interrupt.setVisible(bool(node) and self.editable)
         self.edit_actions.setVisible(has_actions and self.editable)
@@ -508,6 +533,22 @@ class GraphPage(QWidget):
             ):
                 control.setEnabled(enabled)
         self.availability.setText(self.reason)
+
+    def _rule_details(self) -> None:
+        detail = self._rule_detail_text(self._selected_node())
+        show_details('Timing and condition details', detail, self)
+
+    def _rule_detail_text(self, node: Preset) -> str:
+        blocks = []
+        if condition := node.get('states'):
+            blocks.append(f'{gt("Condition")}\n{condition}')
+        if interrupt := node.get('interrupt_states'):
+            blocks.append(f'{gt("Interrupt condition")}\n{interrupt}')
+        if actions := node.get('operations'):
+            blocks.append(
+                f'{gt("Individual action timing")}\n{action_timing(actions, self.team)}'
+            )
+        return '\n\n'.join(blocks) or gt('Otherwise')
 
     def _edit_predicate(self, key: str) -> None:
         node = self._selected_node()
@@ -529,8 +570,10 @@ class GraphPage(QWidget):
             self.replace_node.emit(self.selected, {**node, 'operations': dialog.value})
 
     def _prompt_changed(self) -> None:
-        self.prompt_event.setEnabled(self.prompt.currentData() == 0)
-        if not self.prompt_event.isEnabled():
+        fresh = self.prompt.currentData() == 0
+        self.prompt_event.setEnabled(fresh)
+        self.prompt_event.setVisible(fresh)
+        if not fresh:
             self.prompt_event.setChecked(False)
 
     def _observe(self) -> None:
@@ -624,26 +667,68 @@ class GraphPage(QWidget):
                 for size in range(2, len(result.path) + 1)
             )
             rows.append(gt('Matched path: {path}').format(path=matched))
+        if result.operations:
+            rows.extend(
+                (
+                    '',
+                    gt('Planned operations and attempted inputs'),
+                    *numbered_actions(result.operations, self.team, result.attempts),
+                )
+            )
         if result.checks:
             rows.extend(
-                f'{status} · {rule_label(node_at(self.data, path))}'
-                for path, status in result.checks.items()
-            )
-        if result.operations:
-            rows.append(gt('Planned operations and attempted inputs'))
-            rows.extend(
-                f'{index}. {text}' for index, text in enumerate(result.attempts, 1)
+                (
+                    '',
+                    gt('Checks in order'),
+                    *(
+                        f'{status} · {rule_label(node_at(self.data, path))}'
+                        for path, status in result.checks.items()
+                    ),
+                )
             )
         item = QListWidgetItem(caption)
-        item.setData(Qt.ItemDataRole.UserRole, '\n'.join(rows))
+        exact_checks = [
+            f'{status} · {node_at(self.data, path).get("states") or gt("Otherwise")}'
+            for path, status in result.checks.items()
+        ]
+        inputs = [
+            f'{index}. {attempt}' for index, attempt in enumerate(result.attempts, 1)
+        ]
+        detail = '\n'.join(
+            (
+                caption,
+                '',
+                gt('Checks in order'),
+                *exact_checks,
+                '',
+                gt('Individual action timing'),
+                action_timing(result.operations, self.team),
+                '',
+                gt('Attempted inputs'),
+                *inputs,
+            )
+        )
+        item.setData(Qt.ItemDataRole.UserRole, ('\n'.join(rows), detail))
         self.trace.insertItem(0, item)
         if self.trace.count() > 30:
             self.trace.takeItem(self.trace.count() - 1)
         self.trace.setCurrentItem(item)
+        self.trace.setFixedHeight(
+            min(104, max(42, self.trace.sizeHintForRow(0) * self.trace.count() + 6))
+        )
 
     def _trace_selected(self, current: QListWidgetItem | None) -> None:
+        self.trace_technical.setEnabled(current is not None)
         if current is not None:
-            self.trace_detail.setText(current.data(Qt.ItemDataRole.UserRole))
+            self.trace_detail.setText(current.data(Qt.ItemDataRole.UserRole)[0])
+
+    def _trace_details(self) -> None:
+        if item := self.trace.currentItem():
+            show_details(
+                'Detailed simulation trace',
+                item.data(Qt.ItemDataRole.UserRole)[1],
+                self,
+            )
 
     def _reset(self) -> None:
         if self.preview is not None:

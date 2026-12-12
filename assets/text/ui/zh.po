@@ -3893,3 +3893,141 @@ msgstr "重新打开之前，保存的文件已发生变更。"
 
 msgid "Saved {name}, but reopening failed. {reason}"
 msgstr "已保存 {name}，但重新打开失败。{reason}"
+
+msgid "{flag} · set"
+msgstr "{flag} · 已设置"
+
+msgid "{flag} · not set"
+msgstr "{flag} · 未设置"
+
+msgid "+ {count} more steps"
+msgstr "另有 {count} 个步骤"
+
+msgid "Press {action}"
+msgstr "按下{action}"
+
+msgid "before: {seconds:g} s"
+msgstr "执行前：{seconds:g} 秒"
+
+msgid "after: {seconds:g} s"
+msgstr "执行后：{seconds:g} 秒"
+
+msgid "time adjustment: {seconds:g} s"
+msgstr "时间调整：{seconds:g} 秒"
+
+msgid "flag offset: {seconds:g} s"
+msgstr "标记时间偏移：{seconds:g} 秒"
+
+msgid "Close details"
+msgstr "关闭详情"
+
+msgid "Timing and condition details"
+msgstr "时序与条件详情"
+
+msgid "Individual action timing"
+msgstr "逐条动作时序"
+
+msgid "Detailed simulation trace"
+msgstr "模拟详细记录"
+
+msgid "Checks in order"
+msgstr "检查顺序"
+
+msgid "Attempted inputs"
+msgstr "尝试的输入"
+
+msgid "Choose a saved preset to open…"
+msgstr "选择要打开的已保存配置…"
+
+msgid "New routine draft"
+msgstr "新建方案草稿"
+
+msgid "Step {number}"
+msgstr "步骤 {number}"
+
+msgid "Chain Attack controls"
+msgstr "连携技操作"
+
+msgid "Chain Attack left"
+msgstr "左侧连携技"
+
+msgid "Chain Attack right"
+msgstr "右侧连携技"
+
+msgid "Cancel Chain Attack"
+msgstr "取消连携技"
+
+msgid "Chain Attack prompt"
+msgstr "连携技提示"
+
+msgid "Quick Assist target"
+msgstr "快速支援目标"
+
+msgid "Switching agents"
+msgstr "切换代理人"
+
+msgid "Overlapping touches"
+msgstr "触控输入重叠"
+
+msgid "Other input issues"
+msgstr "其他输入问题"
+
+msgid "Preset compatibility check"
+msgstr "配置兼容性检查"
+
+msgid "Release the held button before this step. PlayCover accepts one touch at a time."
+msgstr "请在此步骤前松开长按的按键。PlayCover 每次只接受一个触控输入。"
+
+msgid "Remove this Chain Attack action or use a supported keyboard setup."
+msgstr "移除此连携技动作，或使用受支持的键盘设置。"
+
+msgid "PlayCover cannot always reach the assist target. Remove Quick Assist or use a supported keyboard setup."
+msgstr "PlayCover 无法始终切换到支援目标。请移除快速支援，或使用受支持的键盘设置。"
+
+msgid "Choose Switch to next if it reaches the intended agent, or use a supported keyboard setup."
+msgstr "如果目标是下一位代理人，请选择切换至下一位，或使用受支持的键盘设置。"
+
+msgid "Remove this action or use a supported input setup."
+msgstr "移除此动作，或使用受支持的输入设置。"
+
+msgid "Open technical details for the validation message."
+msgstr "查看技术详情中的验证信息。"
+
+msgid "{issues} input issues across {rules} rules"
+msgstr "{rules} 条规则存在 {issues} 个输入问题"
+
+msgid "All issues ({count})"
+msgstr "全部问题（{count}）"
+
+msgid "Input issue group"
+msgstr "输入问题分类"
+
+msgid "Affected rules and steps"
+msgstr "受影响的规则与步骤"
+
+msgid "Technical details"
+msgstr "技术详情"
+
+msgid "PlayCover validation details"
+msgstr "PlayCover 验证详情"
+
+msgid "Velina opener stage"
+msgstr "维琳娜开场阶段"
+
+msgid "Velina opener Special done"
+msgstr "维琳娜开场特殊技已完成"
+
+msgid "Opener done"
+msgstr "开场完成"
+
+msgid "Stun timer"
+msgstr "失衡计时"
+
+msgid "Dodge"
+msgstr "闪避"
+
+msgid "+ 1 more step"
+msgstr "另有 1 个步骤"
+
+msgid "Observations"
+msgstr "观测"

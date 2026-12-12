@@ -13,7 +13,7 @@ import pytest
 import yaml
 from PySide6.QtCore import QCoreApplication, QEvent, QEventLoop, Qt, QTimer
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QLabel, QPlainTextEdit
 from qfluentwidgets import PushButton, Theme, qconfig, setTheme
 
 from one_dragon.utils import os_utils
@@ -38,6 +38,7 @@ from zzz_od.gui.view.battle_assistant.combo_editor.page import (
     SourceDialog,
 )
 from zzz_od.gui.view.battle_assistant.combo_editor.presentation import (
+    action_spans,
     choice_index,
     node_at,
 )
@@ -46,6 +47,10 @@ from zzz_od.gui.view.battle_assistant.combo_editor.rule_dialogs import (
     ConditionDialog,
     OperationDialog,
     TermDialog,
+)
+from zzz_od.gui.view.battle_assistant.combo_editor.touch_dialog import (
+    TouchIssuesDialog,
+    describe_touch_issues,
 )
 
 if TYPE_CHECKING:
@@ -60,7 +65,8 @@ PRESET = 'Remielle M2 - Phoenix - Velina'
 
 @pytest.fixture(scope='session')
 def qt_app() -> Iterator[QApplication]:
-    app = QApplication.instance() or QApplication([])
+    existing = QApplication.instance()
+    app = existing or QApplication([])
     previous_language = get_default_lang()
     previous_theme = qconfig.theme
     update_default_lang('en')
@@ -68,6 +74,12 @@ def qt_app() -> Iterator[QApplication]:
     yield app
     update_default_lang(previous_language)
     setTheme(previous_theme, save=False)
+    if existing is None:
+        for widget in app.topLevelWidgets():
+            if widget.parentWidget() is None:
+                widget.deleteLater()
+        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        app.shutdown()
 
 
 @pytest.fixture
@@ -261,6 +273,20 @@ def test_real_preset_edit_trace_save_and_reopen(editor: ComboEditorPage) -> None
     key(editor.graph.step)
     assert editor.graph.result.path == (2, 0, 0)
     assert 'attempted inputs' in editor.graph.trace_detail.text()
+    assert 'Hold Basic Attack · 2 s' in editor.graph.operations.text()
+    assert 'Hold Special Attack · 1 s' in editor.graph.operations.text()
+    assert 'Hold Basic Attack · 2 s' in editor.graph.trace_detail.text()
+    assert '999999' not in editor.graph.trace_detail.text()
+    assert '999999' not in editor.graph.condition.text()
+
+    def inspect_timing(dialog: QWidget) -> None:
+        text = dialog.findChild(QPlainTextEdit, 'technical-details-text').toPlainText()
+        assert '999999' in text
+        assert 'Press Basic Attack' in text
+        assert 'Wait · 0.5 s' in text
+        key(dialog, Qt.Key.Key_Escape)
+
+    modal(lambda: key(editor.graph.rule_technical), inspect_timing)
     key(editor.graph.canvas, Qt.Key.Key_Down)
     assert editor.graph.selected == (2, 0, 1)
     key(editor.graph.canvas, Qt.Key.Key_Up)
@@ -274,6 +300,9 @@ def test_real_preset_edit_trace_save_and_reopen(editor: ComboEditorPage) -> None
         .toolTip()
         .startswith('Hold Basic Attack · 2.2 s')
     )
+    assert 'Hold Basic Attack · 2.2 s' in editor.graph.operations.text()
+    key(editor.graph.step)
+    assert 'Hold Basic Attack · 2.2 s' in editor.graph.trace_detail.text()
     assert load_draft(PRESET) == original
 
     editor.name.setText('Remielle offline copy')
@@ -366,6 +395,42 @@ def test_native_condition_apply_and_branch_reorder(editor: ComboEditorPage) -> N
     assert '前台-菲欧妮' in node_at(editor.draft, branch)['states']
 
 
+def test_velina_rule_cards_show_distinct_checks_and_actions(
+    editor: ComboEditorPage,
+) -> None:
+    open_remielle(editor)
+    buttons = editor.graph.canvas._buttons
+
+    def body(index: int, output: bool) -> str:
+        label = buttons[index, output].findChildren(QLabel)[1]
+        assert label.wordWrap()
+        assert label.height() >= label.heightForWidth(label.width())
+        return label.text()
+
+    assert 'Velina opener Special done · not set' in body(1, False)
+    assert 'Quick Assist prompt' in body(2, False)
+    assert 'Quick Assist prompt' not in body(3, False)
+    assert 'Hold Special Attack · 1.5 s' in body(1, True)
+    assert 'Quick Assist' in body(1, True)
+    assert 'Wait · 0.2 s' in body(3, True)
+
+
+def test_hold_summary_preserves_interrupted_or_nonstandard_timing() -> None:
+    down = {'op_name': '按键-普通攻击-按下'}
+    wait = {'op_name': '等待秒数', 'seconds': 0.5}
+    release = {'op_name': '按键-普通攻击-松开'}
+    standalone = {'op_name': '按键-切换角色-下一个'}
+    operations = [standalone, down, wait, down, wait, release]
+    assert [span.label for span in action_spans(operations)] == [
+        'Switch to next',
+        'Hold Basic Attack · 1 s',
+    ]
+    changed = [standalone, down, wait, standalone, wait, release]
+    assert len(action_spans(changed)) == len(changed)
+    changed[3] = {**down, 'post_delay': 0.1}
+    assert len(action_spans(changed)) == len(changed)
+
+
 def test_narrow_window_graph_and_trace(editor: ComboEditorPage) -> None:
     open_remielle(editor)
     editor.resize(520, 660)
@@ -373,9 +438,25 @@ def test_narrow_window_graph_and_trace(editor: ComboEditorPage) -> None:
     assert editor.size().width() == 520
     assert editor.graph.split.orientation() == Qt.Orientation.Vertical
     assert editor.graph_scroll.horizontalScrollBar().maximum() == 0
+    assert editor.graph.canvas.horizontalScrollBar().maximum() == 0
     assert editor.graph_scroll.verticalScrollBar().maximum() > 0
+    assert editor.graph.sim_toggle.isVisible()
+    assert not editor.graph.legend.isVisible()
+    assert not editor.graph.front.isVisible()
+    key(editor.graph.sim_toggle)
+    assert editor.graph.front.isVisible()
+    key(editor.graph.sim_toggle)
     key(editor.graph.step)
     assert editor.graph.trace.count() == 1
+    key(editor.graph.canvas, Qt.Key.Key_Down)
+    key(editor.graph.canvas, Qt.Key.Key_Down)
+    key(editor.graph.canvas, Qt.Key.Key_Left)
+    item = editor.graph.canvas._buttons[2, False].graphicsProxyWidget()
+    corner = editor.graph.canvas.mapFromScene(item.sceneBoundingRect().bottomRight())
+    visible = editor.graph.canvas.viewport().mapTo(
+        editor.graph_scroll.viewport(), corner
+    )
+    assert visible.y() <= editor.graph_scroll.viewport().height()
     key(editor.graph.reset)
     assert editor.graph.trace.count() == 0
 
@@ -509,15 +590,40 @@ def test_battle_assistant_selects_only_verified_touch_safe_copy(
         assert page._touch_issues
         assert len(page._touch_issues.splitlines()) >= 16
 
-        def open_issue(dialog: QWidget) -> None:
-            assert 'Chain action' in dialog.details.toPlainText()
-            assert len(dialog.details.toPlainText().splitlines()) == len(
-                page._touch_issues.splitlines()
-            )
+        issues = describe_touch_issues(page._touch_issues, page.draft)
+        paths = {issue.path: index for index, issue in enumerate(issues)}
+        assert len(paths) == 16
+
+        def open_issue(dialog: TouchIssuesDialog, index: int) -> None:
+            assert dialog.rules.count() == len(page._touch_issues.splitlines())
+            assert 'Chain Attack left' in dialog.rules.item(0).text()
+            assert 'scenes[' not in dialog.rules.item(0).text()
+            assert '按键' not in dialog.rules.item(0).text()
+            if index == next(iter(paths.values())):
+                key(dialog.group, Qt.Key.Key_Down)
+                assert 0 < dialog.rules.count() < len(issues)
+                key(dialog.group, Qt.Key.Key_Home)
+
+                def technical(raw_dialog: QWidget) -> None:
+                    text = raw_dialog.findChild(
+                        QPlainTextEdit, 'technical-details-text'
+                    )
+                    assert text.toPlainText() == page._touch_issues
+                    key(raw_dialog, Qt.Key.Key_Escape)
+
+                modal(lambda: key(dialog.technical), technical)
+            key(dialog.rules, Qt.Key.Key_Home)
+            for _ in range(index):
+                key(dialog.rules, Qt.Key.Key_Down)
             key(dialog.apply)
 
-        modal(lambda: key(page.route_issue), open_issue)
-        assert page.graph.group == (0, 0)
+        for path, index in paths.items():
+            modal(
+                lambda: key(page.route_issue),
+                lambda dialog, row=index: open_issue(dialog, row),
+            )
+            assert page.graph.group == path[:-1]
+            assert page.graph.selected == path
         assert page.graph.editable
         assert not page.use_button.isEnabled()
         assert ctx.battle_assistant_config.auto_battle_config == PRESET
@@ -526,6 +632,9 @@ def test_battle_assistant_selects_only_verified_touch_safe_copy(
         press(interface, 'Combo Editor')
         assert interface.combo_editor is page
         press(page, 'New routine')
+        assert page.preset_choice.currentData() is None
+        assert not page.open_button.isEnabled()
+        assert 'New routine draft' in page.document_label.text()
         create_shared_routine(page)
         page.simple.steps_view.setCurrentRow(0)
         press(page.simple, 'Remove')
@@ -583,6 +692,16 @@ def test_review_screenshots(editor: ComboEditorPage) -> None:
     editor.graph.details.setCurrentIndex(1)
     QApplication.processEvents()
     assert editor.grab().save(str(target / 'remielle-trace.png'))
+    editor.graph.details.setCurrentIndex(0)
+    editor.resize(520, 660)
+    QApplication.processEvents()
+    key(editor.graph.canvas, Qt.Key.Key_Down)
+    key(editor.graph.canvas, Qt.Key.Key_Down)
+    QApplication.processEvents()
+    assert editor.graph.selected == (2, 0, 2)
+    key(editor.graph.canvas, Qt.Key.Key_Left)
+    QApplication.processEvents()
+    assert editor.grab().save(str(target / 'remielle-narrow.png'))
     touch = ComboEditorPage(touch_mode=lambda: True)
     touch.resize(1240, 930)
     touch.show()

@@ -2,14 +2,12 @@
 
 from __future__ import annotations
 
-import re
 from copy import deepcopy
 from typing import TYPE_CHECKING, cast
 
-from PySide6.QtCore import QObject, QRunnable, QThreadPool, Signal
+from PySide6.QtCore import QObject, QPoint, QRunnable, QThreadPool, Signal
 from PySide6.QtWidgets import (
     QHBoxLayout,
-    QPlainTextEdit,
     QSizePolicy,
     QStackedWidget,
     QVBoxLayout,
@@ -64,6 +62,7 @@ from zzz_od.gui.view.battle_assistant.combo_editor.rule_dialogs import (
 )
 from zzz_od.gui.view.battle_assistant.combo_editor.simple import RoutineEditor
 from zzz_od.gui.view.battle_assistant.combo_editor.simulation import Preview
+from zzz_od.gui.view.battle_assistant.combo_editor.touch_dialog import TouchIssuesDialog
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -133,27 +132,6 @@ class SourceDialog(EditDialog[str]):
         return self.file.currentData()
 
 
-class TouchIssuesDialog(EditDialog[Path]):
-    def __init__(self, issues: str, parent: QWidget) -> None:
-        super().__init__(gt('PlayCover input compatibility'), parent)
-        self.resize(650, 400)
-        self.details = QPlainTextEdit(issues)
-        self.details.setReadOnly(True)
-        self.details.setAccessibleName(gt('PlayCover input diagnostics'))
-        self.form.addRow(self.details)
-        paths = list(
-            dict.fromkeys(line.partition(':')[0] for line in issues.splitlines())
-        )
-        self.target = choice([(path, path) for path in paths])
-        field(self.form, 'Rule with an incompatible action', self.target)
-        self.apply.setText(gt('Go to rule'))
-
-    def read(self) -> Path:
-        location = self.target.currentData() or ''
-        path = location.split('.operations')[0]
-        return tuple(int(index) - 1 for index in re.findall(r'\[(\d+)\]', path))
-
-
 class ComboEditorPage(QWidget):
     back = Signal()
     preset_saved = Signal(str)
@@ -201,11 +179,14 @@ class ComboEditorPage(QWidget):
         self.preset_choice.setSizePolicy(
             QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed
         )
+        self.new_button = button('New routine', self._new_routine)
+        source.addWidget(self.new_button)
+        source.addSpacing(8)
         source.addWidget(self.preset_choice, 1)
         self.open_button = button('Open preset', self._open_from_choice)
         self.open_button.setObjectName('open-preset')
         source.addWidget(self.open_button)
-        source.addWidget(button('New routine', self._new_routine))
+        self.preset_choice.currentIndexChanged.connect(self._update_open_button)
         layout.addLayout(source)
 
         self.document_label = message()
@@ -233,6 +214,7 @@ class ComboEditorPage(QWidget):
         self.graph_scroll.setWidget(graph_scroll_core)
         self.graph.replace_node.connect(self._replace_node)
         self.graph.change_branch.connect(self._change_branch)
+        self.graph.canvas.selected.connect(self._reveal_graph_selection)
         self.pages.addWidget(self.simple)
         self.pages.addWidget(self.graph_scroll)
         layout.addWidget(self.pages, 1)
@@ -267,7 +249,7 @@ class ComboEditorPage(QWidget):
 
     def resizeEvent(self, event: QResizeEvent) -> None:
         super().resizeEvent(event)
-        narrow = self.width() < 550
+        narrow = self.width() < 460
         self.footer.setDirection(
             QHBoxLayout.Direction.TopToBottom
             if narrow
@@ -275,19 +257,32 @@ class ComboEditorPage(QWidget):
         )
         self.graph.setMinimumHeight(855 if self.width() < 790 else 490)
 
+    def _reveal_graph_selection(self, _row: int, _output: bool) -> None:
+        if self.width() < 790:
+            canvas = self.graph.canvas
+            viewport = self.graph_scroll.viewport()
+            bottom = canvas.mapTo(viewport, QPoint(0, canvas.height())).y()
+            if (overflow := bottom - viewport.height() + 8) > 0:
+                bar = self.graph_scroll.verticalScrollBar()
+                bar.setValue(bar.value() + overflow)
+
     def refresh_presets(self, select: str = '') -> None:
         selected = select or self.preset_choice.currentData()
         self.preset_choice.clear()
+        self.preset_choice.addItem(gt('Choose a saved preset to open…'), userData=None)
         try:
             entries = get_auto_battle_op_config_list('auto_battle')
         except OSError as exc:
             self._set_status(str(exc))
             entries = []
-        for index, item in enumerate(entries):
+        for index, item in enumerate(entries, 1):
             self.preset_choice.addItem(item.label, userData=item.value)
             if item.value == selected:
                 self.preset_choice.setCurrentIndex(index)
-        self.open_button.setEnabled(bool(entries))
+        self._update_open_button()
+
+    def _update_open_button(self) -> None:
+        self.open_button.setEnabled(bool(self.preset_choice.currentData()))
 
     def _confirm_discard(self) -> bool:
         if not self.dirty:
@@ -390,6 +385,7 @@ class ComboEditorPage(QWidget):
             return
         self.source = ''
         self._source_files = ''
+        self.preset_choice.setCurrentIndex(0)
         self.original = None
         self.draft = None
         self.saved_name = ''
@@ -546,7 +542,7 @@ class ComboEditorPage(QWidget):
         self._update_buttons()
 
     def _update_document(self) -> None:
-        label = self.source or gt('Untitled routine')
+        label = self.source or gt('New routine draft')
         if self.dirty:
             label += f' · {gt("Unsaved edits")}'
         if self.read_only:
@@ -601,12 +597,13 @@ class ComboEditorPage(QWidget):
         )
 
     def _show_touch_issues(self) -> None:
-        dialog = TouchIssuesDialog(self._touch_issues, self)
+        if self.draft is None:
+            return
+        dialog = TouchIssuesDialog(self._touch_issues, self.draft, self)
         if dialog.exec() and dialog.value:
             self._show_graph()
-            path = dialog.value
-            if self.graph._path_exists(path):
-                self.graph.navigate_to(path)
+            self.graph.navigate_to(dialog.value)
+        dialog.deleteLater()
 
     def _update_buttons(self) -> None:
         available = not self.saving and not self.read_only

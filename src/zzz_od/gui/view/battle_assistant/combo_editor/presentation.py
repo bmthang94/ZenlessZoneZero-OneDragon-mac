@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+from math import isfinite
 from typing import Any
 
 from one_dragon.base.conditional_operation.state_cal_tree import (
@@ -41,6 +43,7 @@ SIGNALS = {
     '自定义-失衡时间': 'Stun timer',
 }
 ACTIONS = {
+    '按键-闪避': 'Dodge',
     '按键-普通攻击': 'Basic Attack',
     '按键-特殊攻击': 'Special Attack',
     '按键-快速支援': 'Quick Assist',
@@ -100,17 +103,23 @@ def expression_tree(expression: str) -> StateCalNode:
     return construct_state_cal_tree(expression, StateRecorder)
 
 
-def condition_label(tree: StateCalNode) -> str:
+def condition_label(tree: StateCalNode, *, compact: bool = False) -> str:
     if tree.node_type == StateCalNodeType.TRUE:
         return gt('Otherwise')
     if tree.op_type == StateCalOpType.NOT:
+        if compact and _long_lived_flag(tree.left_child):
+            return gt('{flag} · not set').format(
+                flag=signal_label(tree.left_child.state_recorder.state_name)
+            )
         return gt('Not ({condition})').format(
-            condition=condition_label(tree.left_child)
+            condition=condition_label(tree.left_child, compact=compact)
         )
     if tree.node_type == StateCalNodeType.OP:
         op = gt('and') if tree.op_type == StateCalOpType.AND else gt('or')
-        return f'({condition_label(tree.left_child)} {op} {condition_label(tree.right_child)})'
+        return f'({condition_label(tree.left_child, compact=compact)} {op} {condition_label(tree.right_child, compact=compact)})'
     label = signal_label(tree.state_recorder.state_name)
+    if compact and _long_lived_flag(tree):
+        return gt('{flag} · set').format(flag=label)
     if tree.state_value_range_min is not None:
         label += f' · {tree.state_value_range_min}–{tree.state_value_range_max}'
     if (tree.state_time_range_min, tree.state_time_range_max) != (0, 1):
@@ -118,11 +127,34 @@ def condition_label(tree: StateCalNode) -> str:
     return label
 
 
-def rule_label(node: Preset) -> str:
+def _long_lived_flag(tree: StateCalNode) -> bool:
+    return (
+        tree.node_type == StateCalNodeType.STATE
+        and tree.state_recorder.state_name.startswith('自定义-')
+        and tree.state_value_range_min is None
+        and (tree.state_time_range_min, tree.state_time_range_max) == (0, 999999)
+    )
+
+
+def _checks(tree: StateCalNode) -> list[str]:
+    if tree.op_type == StateCalOpType.AND:
+        return [*_checks(tree.left_child), *_checks(tree.right_child)]
+    return [condition_label(tree, compact=True)]
+
+
+def rule_label(node: Preset, *, lines: bool = False) -> str:
     try:
-        return condition_label(expression_tree(node.get('states', '')))
+        checks = _checks(expression_tree(node.get('states', '')))
     except (ValueError, IndexError, TypeError, AttributeError):
         return gt('Unsupported condition')
+    joiner = f' {gt("and")} '
+    return ('\n' if lines else ' ').join(
+        [checks[0], *(f'{joiner.strip()} {check}' for check in checks[1:])]
+    )
+
+
+def rule_number(path: Path) -> str:
+    return '.'.join(str(index + 1) for index in path[1:])
 
 
 def action_label(op: Preset, team: list[str] | None = None) -> str:
@@ -160,40 +192,122 @@ def action_label(op: Preset, team: list[str] | None = None) -> str:
     return label
 
 
-def action_summary(operations: list[Preset], team: list[str] | None = None) -> str:
-    labels = []
+@dataclass(frozen=True)
+class ActionSpan:
+    first: int
+    end: int
+    label: str
+    primary: bool
+
+
+def action_spans(
+    operations: list[Preset],
+    team: list[str] | None = None,
+    attempts: list[str] | None = None,
+) -> list[ActionSpan]:
+    """Summarize only contiguous native Basic or Special press/wait/release sequences."""
+    spans = []
     index = 0
     while index < len(operations):
-        start = operations[index].get('op_name')
-        if isinstance(start, str) and start.endswith('-按下'):
-            end = index
-            seconds = 0.0
-            while (
-                end + 1 < len(operations)
-                and operations[end].get('op_name') == start
-                and operations[end + 1].get('op_name') == '等待秒数'
-                and set(operations[end]) == {'op_name'}
-                and set(operations[end + 1]) == {'op_name', 'seconds'}
-                and isinstance(operations[end + 1]['seconds'], (int, float))
-            ):
-                seconds += operations[end + 1]['seconds']
-                end += 2
-            if (
-                end > index
-                and end < len(operations)
-                and operations[end]
-                == {
-                    'op_name': start.removesuffix('-按下') + '-松开',
-                }
-            ):
-                labels.append(action_label({'op_name': start, 'press': seconds}))
-                index = end + 1
-                continue
-        labels.append(action_label(operations[index], team))
-        index += 1
-    if len(labels) > 3:
-        return ' · '.join(labels[:3]) + ' …'
-    return ' · '.join(labels)
+        op = operations[index]
+        name = op.get('op_name')
+        end, seconds = _hold_sequence(operations, index)
+        if end > index:
+            text = action_label({'op_name': name, 'press': seconds})
+        else:
+            text = attempts[index] if attempts is not None else action_label(op, team)
+        spans.append(
+            ActionSpan(
+                index, end, text, name not in ('等待秒数', '设置状态', '清除状态')
+            )
+        )
+        index = end + 1
+    return spans
+
+
+def _hold_sequence(operations: list[Preset], index: int) -> tuple[int, float]:
+    down = operations[index]
+    base = down.get('op_name')
+    if base not in ('按键-普通攻击-按下', '按键-特殊攻击-按下'):
+        return index, 0
+    end = index
+    seconds = 0.0
+    while end + 1 < len(operations) and operations[end] == {'op_name': base}:
+        wait = operations[end + 1]
+        span = wait.get('seconds')
+        if wait.get('op_name') != '等待秒数' or set(wait) != {'op_name', 'seconds'}:
+            break
+        if type(span) not in (int, float) or not isfinite(span) or span <= 0:
+            break
+        seconds += span
+        end += 2
+    if (
+        end > index
+        and end < len(operations)
+        and operations[end]
+        == {
+            'op_name': base.removesuffix('-按下') + '-松开',
+        }
+    ):
+        return end, seconds
+    return index, 0
+
+
+def action_summary(operations: list[Preset], team: list[str] | None = None) -> str:
+    return ' · '.join(span.label for span in action_spans(operations, team))
+
+
+def action_preview(operations: list[Preset], team: list[str] | None = None) -> str:
+    spans = action_spans(operations, team)
+    primary = [span.label for span in spans if span.primary] or [
+        span.label for span in spans
+    ]
+    remainder = len(spans) - min(len(primary), 4)
+    preview = ' · '.join(primary[:4])
+    if remainder > 0:
+        more = (
+            gt('+ 1 more step')
+            if remainder == 1
+            else gt('+ {count} more steps').format(count=remainder)
+        )
+        preview += f'\n{more}'
+    return preview
+
+
+def numbered_actions(
+    operations: list[Preset],
+    team: list[str] | None = None,
+    attempts: list[str] | None = None,
+) -> list[str]:
+    return [
+        f'{index}. {span.label}'
+        for index, span in enumerate(action_spans(operations, team, attempts), 1)
+    ]
+
+
+def action_timing(operations: list[Preset], team: list[str] | None = None) -> str:
+    rows = []
+    for index, op in enumerate(operations, 1):
+        name = op.get('op_name', '')
+        if isinstance(name, str) and name.endswith('-按下') and 'press' not in op:
+            action = gt('Press {action}').format(
+                action=action_label({'op_name': name.removesuffix('-按下')})
+            )
+        else:
+            action = action_label(op, team)
+        extra = [
+            gt(label).format(seconds=op[key])
+            for key, label in (
+                ('pre_delay', 'before: {seconds:g} s'),
+                ('post_delay', 'after: {seconds:g} s'),
+                ('seconds_add', 'time adjustment: {seconds:g} s'),
+            )
+            if type(op.get(key)) in (int, float)
+        ]
+        if name == '设置状态' and type(op.get('seconds')) in (int, float):
+            extra.append(gt('flag offset: {seconds:g} s').format(seconds=op['seconds']))
+        rows.append(' · '.join([f'{index}. {action}', *extra]))
+    return '\n'.join(rows)
 
 
 def children(node: Preset) -> list[Preset]:

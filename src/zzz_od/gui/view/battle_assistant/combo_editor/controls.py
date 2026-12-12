@@ -5,7 +5,14 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from PySide6.QtCore import QLocale, Qt
-from PySide6.QtWidgets import QFormLayout, QLabel, QVBoxLayout, QWidget
+from PySide6.QtWidgets import (
+    QDialog,
+    QFormLayout,
+    QLabel,
+    QPlainTextEdit,
+    QVBoxLayout,
+    QWidget,
+)
 from qfluentwidgets import (
     BodyLabel,
     ComboBox,
@@ -122,3 +129,21 @@ def scroll_content() -> tuple[ScrollArea, QVBoxLayout]:
     area.setWidget(body)
     area.enableTransparentBackground()
     return area, layout
+
+
+def show_details(title: str, text: str, parent: QWidget) -> None:
+    dialog = QDialog(parent)
+    dialog.setWindowTitle(gt(title))
+    dialog.resize(min(660, max(340, parent.window().width() - 36)), 400)
+    layout = QVBoxLayout(dialog)
+    detail = QPlainTextEdit(text)
+    detail.setObjectName('technical-details-text')
+    detail.setAccessibleName(gt(title))
+    detail.setReadOnly(True)
+    layout.addWidget(detail, 1)
+    layout.addWidget(
+        button('Close details', dialog.accept), alignment=Qt.AlignmentFlag.AlignRight
+    )
+    detail.setFocus()
+    dialog.exec()
+    dialog.deleteLater()
