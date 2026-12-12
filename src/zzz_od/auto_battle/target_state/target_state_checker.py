@@ -1,6 +1,6 @@
 import re
 import time
-from typing import Any, List, Tuple
+from typing import Any
 
 import cv2
 from cv2.typing import MatLike
@@ -28,6 +28,7 @@ class TargetStateChecker:
             TargetCheckWay.CONTOUR_COUNT_IN_RANGE: self._check_contour_count,
             TargetCheckWay.OCR_RESULT_AS_NUMBER: self._check_ocr_as_number,
             TargetCheckWay.OCR_TEXT_CONTAINS: self._check_ocr_text_contains,
+            TargetCheckWay.OCR_EXACT_LABEL: self._check_ocr_exact_label,
             TargetCheckWay.OCR_TEXT_SIMILARITY: self._check_ocr_text_similarity,
             TargetCheckWay.MAP_CONTOUR_LENGTH_TO_PERCENT: self._check_map_contour_length_to_percent,
             TargetCheckWay.TEMPLATE_MATCH_CONFIDENCE: self._check_template_match_confidence,
@@ -35,7 +36,9 @@ class TargetStateChecker:
         # 任务 -> 上次命中的状态名 用于下一次优先匹配
         self._preferred_state: dict[str, str] = {}
 
-    def run_task(self, screen: MatLike, task: DetectionTask, debug_mode: bool = False) -> Tuple[CvPipelineContext | None, List[Tuple[str, Any]]]:
+    def run_task(
+        self, screen: MatLike, task: DetectionTask, debug_mode: bool = False
+    ) -> tuple[CvPipelineContext | None, list[tuple[str, Any]]]:
         """
         运行一个检测任务组，并返回所有解读出的状态
         :param screen: 屏幕截图
@@ -297,6 +300,27 @@ class TargetStateChecker:
         if confidence >= threshold:
             return True
         return None if state_def.clear_on_miss else False
+
+    def _check_ocr_exact_label(
+        self, cv_result: CvPipelineContext, state_def: TargetStateDef, _start_time: float
+    ) -> bool | None:
+        """Match a complete label within one OCR result."""
+        miss = None if state_def.clear_on_miss else False
+        if cv_result.check_timeout():
+            return miss
+
+        # A split or noisy label may be missed. Joining boxes can manufacture
+        # a two-character anomaly from unrelated fragments elsewhere in the crop.
+        result = cv_result.ocr_result
+        if result is None:
+            return miss
+        try:
+            labels = result.keys() if isinstance(result, dict) else (result.get_text(),)
+        except (AttributeError, TypeError, ValueError):
+            return miss
+        if any(label in labels for label in state_def.check_params['expected_texts']):
+            return True
+        return miss
 
     def _check_ocr_text_similarity(self, cv_result: CvPipelineContext, state_def: TargetStateDef, _start_time: float) -> bool | None:
         """
