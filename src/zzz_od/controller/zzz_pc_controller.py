@@ -104,6 +104,9 @@ class ZPcController(PcControllerBase):
         PcControllerBase.enable_keyboard(self)
         self.action_keys = self.game_config.get_action_keys()
 
+    def _before_hid_input(self) -> None:
+        check_dispatch()
+
     def btn_tap(self, key: str) -> None:
         """点按键:触屏模式下移动/交互键改走摇杆与屏幕按钮。"""
         if self._route_touch_key(key, 'tap', None):
@@ -285,9 +288,9 @@ class ZPcController(PcControllerBase):
         return self._touch_btn_or_action_btn(
             'dodge', self.action_keys['dodge'], press, press_time, release)
 
-    def switch_next(self, press: bool = False, press_time: float | None = None, release: bool = False) -> None:
-        """切换角色-下一个"""
-        self._touch_btn_or_action_btn(
+    def switch_next(self, press: bool = False, press_time: float | None = None, release: bool = False) -> bool | None:
+        """Return the touch click result, or None for keyboard input or release."""
+        return self._touch_btn_or_action_btn(
             'switch_next', self.action_keys['switch_next'], press, press_time, release)
 
     def switch_prev(self, press: bool = False, press_time: float | None = None, release: bool = False) -> None:

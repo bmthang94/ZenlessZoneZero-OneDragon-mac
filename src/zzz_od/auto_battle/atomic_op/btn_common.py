@@ -139,10 +139,15 @@ class AtomicBtnCommon(AtomicOp):
             if self._status == BtnRunStatus.RUNNING:
                 self._status = BtnRunStatus.WAIT
 
-    def stop(self) -> None:
+    def signal_stop(self) -> None:
+        """Cancel a queued or preparing input without waiting for controller cleanup."""
         with self._update_lock:
             self._dispatch.cancelled.set()
             self._status = BtnRunStatus.STOP
+
+    def stop(self) -> None:
+        self.signal_stop()
+        with self._update_lock:
             release, self._held = self._held, False
 
         if release:

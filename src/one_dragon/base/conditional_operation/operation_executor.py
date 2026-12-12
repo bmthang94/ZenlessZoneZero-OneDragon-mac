@@ -90,6 +90,15 @@ class OperationExecutor:
         if current is not None and not current.async_op:
             pending.insert(0, current)
         errors: list[Exception] = []
+        # A previous press may block in stop() on a resource held by the current
+        # worker. Signal that worker first, without reordering the releases.
+        if current is not None and current.async_op and len(pending) > 1:
+            signal_stop = getattr(type(current), 'signal_stop', None)
+            if signal_stop is not None:
+                try:
+                    signal_stop(current)
+                except Exception as exc:
+                    errors.append(exc)
         for operation in pending:
             try:
                 operation.stop()

@@ -120,12 +120,16 @@ class PcControllerBase(ControllerBase):
     def enable_keyboard(self):
         self.btn_controller = self.keyboard_controller
 
+    def _before_hid_input(self) -> None:
+        """Allow a controller to cancel a pending input after device preparation."""
+
     def btn_tap(self, key: str) -> None:
         """点按键盘按键。"""
         if sys.platform == 'darwin' and pc_button_utils.is_mouse_button(key):
-            self._get_mac_virtual_hid_mouse().click(
-                button=pc_button_utils.get_mouse_button(key).name
-            )
+            mouse = self._get_mac_virtual_hid_mouse()
+            button = pc_button_utils.get_mouse_button(key).name
+            self._before_hid_input()
+            mouse.click(button=button)
             return
         if sys.platform == 'darwin':
             self._mac_keyboard(key, 'tap', None)
@@ -137,6 +141,7 @@ class PcControllerBase(ControllerBase):
         if sys.platform == 'darwin' and pc_button_utils.is_mouse_button(key):
             mouse_button = pc_button_utils.get_mouse_button(key).name
             mouse = self._get_mac_virtual_hid_mouse()
+            self._before_hid_input()
             mouse.press(mouse_button)
             if press_time is not None:
                 try:
@@ -172,6 +177,8 @@ class PcControllerBase(ControllerBase):
             log.error(gt('macOS 键盘输入失败: %(v)s', model='log'), {'v': error})
             raise
         hid = self._get_mac_virtual_hid_mouse()
+        if action != 'release':
+            self._before_hid_input()
         if kind == 'mod':
             if action == 'release':
                 hid.modifier_up(code)
@@ -292,6 +299,7 @@ class PcControllerBase(ControllerBase):
                     {'v': pos, 'v_2': click_pos.x, 'v_3': click_pos.y, 'v_4': actual_pos.x, 'v_5': actual_pos.y},
                 )
                 time.sleep(self.MAC_MOUSE_MOVE_SETTLE)
+                self._before_hid_input()
                 mouse.click(press_time=press_time)
                 if pc_alt:
                     # Alt 多保持一小段，等游戏处理完 click 事件再松开
@@ -399,6 +407,7 @@ class PcControllerBase(ControllerBase):
                 pyautogui.moveTo(win_pos.x, win_pos.y)
                 mouse.nudge_cursor()
                 time.sleep(self.MAC_MOUSE_MOVE_SETTLE)
+                self._before_hid_input()
                 mouse.press('left')
             else:
                 pyautogui.moveTo(win_pos.x, win_pos.y)
