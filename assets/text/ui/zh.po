@@ -4031,3 +4031,12 @@ msgstr "另有 1 个步骤"
 
 msgid "Observations"
 msgstr "观测"
+
+msgid "Flag “{name}”"
+msgstr "自定义标记「{name}」"
+
+msgid "{agent} in reserve slot {slot}"
+msgstr "{agent}在后台 {slot} 号位"
+
+msgid "Velina Windbloom"
+msgstr "维琳娜风华"

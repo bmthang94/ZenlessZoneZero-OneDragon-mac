@@ -16,7 +16,7 @@ from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QLabel, QPlainTextEdit
 from qfluentwidgets import PushButton, Theme, qconfig, setTheme
 
-from one_dragon.utils import os_utils
+from one_dragon.utils import i18_utils, os_utils
 from one_dragon.utils.i18_utils import get_default_lang, update_default_lang
 from zzz_od.application.battle_assistant.combo_editor.model import (
     Rule,
@@ -33,14 +33,21 @@ from zzz_od.gui.view.battle_assistant.combo_editor.dialogs import (
     RuleDialog,
     StepDialog,
 )
+from zzz_od.gui.view.battle_assistant.combo_editor.graph_page import ObservationDialog
 from zzz_od.gui.view.battle_assistant.combo_editor.page import (
     ComboEditorPage,
     SourceDialog,
 )
 from zzz_od.gui.view.battle_assistant.combo_editor.presentation import (
+    action_label,
     action_spans,
+    action_timing,
+    agent_label,
     choice_index,
     node_at,
+    rule_label,
+    section_label,
+    signal_label,
 )
 from zzz_od.gui.view.battle_assistant.combo_editor.rule_dialogs import (
     ActionsDialog,
@@ -60,6 +67,7 @@ if TYPE_CHECKING:
 
     from zzz_od.context.zzz_context import ZContext
 
+ROOT = Path(__file__).resolve().parents[1]
 PRESET = 'Remielle M2 - Phoenix - Velina'
 
 
@@ -87,12 +95,14 @@ def editor(
     qt_app: QApplication, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> Iterator[ComboEditorPage]:
     monkeypatch.setattr(os_utils, 'get_work_dir', lambda: str(tmp_path))
-    root = Path(__file__).resolve().parents[1]
+    monkeypatch.setattr(i18_utils, '_gt', {})
+    catalogs = 'assets/text/output'
+    shutil.copytree(ROOT / catalogs, tmp_path / catalogs)
     directory = tmp_path / 'config' / 'auto_battle'
     directory.mkdir(parents=True)
     for suffix in ('.sample.yml', '.merged.yml'):
         name = PRESET + suffix
-        shutil.copyfile(root / 'config' / 'auto_battle' / name, directory / name)
+        shutil.copyfile(ROOT / 'config' / 'auto_battle' / name, directory / name)
     page = ComboEditorPage()
     page.resize(1240, 930)
     page.show()
@@ -407,7 +417,7 @@ def test_velina_rule_cards_show_distinct_checks_and_actions(
         assert label.height() >= label.heightForWidth(label.width())
         return label.text()
 
-    assert 'Velina opener Special done · not set' in body(1, False)
+    assert 'Flag “开场-维琳娜EX完成” · not set' in body(1, False)
     assert 'Quick Assist prompt' in body(2, False)
     assert 'Quick Assist prompt' not in body(3, False)
     assert 'Hold Special Attack · 1.5 s' in body(1, True)
@@ -674,6 +684,188 @@ def test_battle_assistant_selects_only_verified_touch_safe_copy(
         assert interface.battle_pages.currentWidget() is page
     finally:
         dispose_widget(interface)
+
+
+@pytest.fixture
+def compiled_ui_catalogs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    polib = pytest.importorskip('polib')
+    for lang in ('en', 'zh'):
+        destination = (
+            tmp_path / 'assets' / 'text' / 'output' / lang / 'LC_MESSAGES' / 'ui.mo'
+        )
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        polib.pofile(
+            str(ROOT / 'assets' / 'text' / 'ui' / f'{lang}.po')
+        ).save_as_mofile(str(destination))
+    monkeypatch.setattr(i18_utils, '_gt', {})
+
+
+@pytest.mark.parametrize('locale', ['en', 'zh'])
+def test_localized_signal_labels(
+    editor: ComboEditorPage,
+    compiled_ui_catalogs: None,
+    monkeypatch: pytest.MonkeyPatch,
+    locale: str,
+) -> None:
+    monkeypatch.setattr(i18_utils, '_default_lang', locale)
+    flag = '自定义-Shift attempted {原样}'
+    reserve_1 = '后台-1-菲欧妮'
+    reserve_2 = '后台-2-朱鸢'
+    wind = '维琳娜-风华'
+    signals = {
+        flag: 'Flag “Shift attempted {原样}”'
+        if locale == 'en'
+        else '自定义标记「Shift attempted {原样}」',
+        reserve_1: 'Phoenix in reserve slot 1'
+        if locale == 'en'
+        else '菲欧妮在后台 1 号位',
+        reserve_2: 'Zhu Yuan in reserve slot 2'
+        if locale == 'en'
+        else '朱鸢在后台 2 号位',
+        wind: 'Velina Windbloom' if locale == 'en' else '维琳娜风华',
+    }
+    assert agent_label('安比') == ('Anby' if locale == 'en' else '安比')
+    for unknown in (
+        '后台-3-菲欧妮',
+        '后台-1-未注册代理人',
+        '后台-2-能量',
+        'Unknown-{raw}',
+    ):
+        assert signal_label(unknown) == unknown
+    condition = {
+        'states': ' & '.join(f'[{name}]' for name in (flag, reserve_1, reserve_2))
+        + f' & [{wind}]{{90,135}}'
+    }
+    assert 'Windbite' not in rule_label(condition)
+    assert '90–135' in rule_label(condition)
+    for name, expected in signals.items():
+        assert signal_label(name) == expected
+        assert expected in rule_label(condition)
+    authored_title = '前台-菲欧妮'
+    assert section_label({'debug_name': authored_title}) == authored_title
+    operation = {'op_name': '清除状态', 'state_list': [flag, '自定义-清空我']}
+    assert signals[flag] in action_label(operation)
+    assert flag in action_timing([operation])
+    assert '自定义-清空我' in action_timing([operation])
+
+    selectors = (
+        TermDialog(set(signals), None, editor),
+        ObservationDialog(set(signals), set(), {}, editor),
+    )
+    for dialog in selectors:
+        for name, expected in signals.items():
+            index = choice_index(dialog.signal, name)
+            assert index >= 0
+            assert dialog.signal.itemText(index) == expected
+            assert dialog.signal.itemData(index) == name
+        dispose_widget(dialog)
+
+
+def test_guide_candidate_labels(
+    editor: ComboEditorPage,
+    tmp_path: Path,
+    compiled_ui_catalogs: None,
+) -> None:
+    candidate = os.environ.get('COMBO_EDITOR_GUIDE_CANDIDATE')
+    if not candidate:
+        pytest.skip('The guide review artifact is supplied separately')
+    source = Path(candidate)
+    destination = tmp_path / 'config' / 'auto_battle' / source.name
+    original = source.read_bytes()
+    destination.write_bytes(original)
+    editor.refresh_presets(source.stem)
+    editor.resize(1500, 1080)
+    key(editor.open_button)
+    assert editor.source == source.stem
+    assert editor.source in editor.document_label.text()
+    assert editor.graph.trail.text() == 'Routine / Remielle'
+    assert not editor.read_only
+    assert not editor.use_button.isEnabled()
+    output = os.environ.get('COMBO_EDITOR_GUIDE_SCREENSHOTS')
+
+    def capture(filename: str) -> None:
+        if output:
+            QApplication.processEvents()
+            assert editor.grab().save(str(Path(output) / filename))
+
+    editor.graph.observations = {'蕾米埃尔-虚曜': (0, 3), '蕾米埃尔-浮晖': (0, 100)}
+    key(editor.graph.step)
+    assert editor.graph.result.path == (0, 0, 2)
+    assert 'Flag “Shift attempted”' in editor.graph.condition.text()
+    assert 'Flag “Spend attempted”' in editor.graph.operations.text()
+    assert (
+        'Phoenix in reserve slot 1' in editor.graph.canvas._buttons[4, False].toolTip()
+    )
+    capture('guide-graph.png')
+    editor.graph.observations = {'蕾米埃尔-虚曜': (0, 0), '蕾米埃尔-浮晖': (0, 97)}
+    key(editor.graph.step)
+    assert editor.graph.result.path == (0, 0, 3)
+    assert 'Set flag · Flag “Shift attempted”' in editor.graph.trace_detail.text()
+    assert '自定义-' not in editor.graph.trace_detail.text()
+    assert (
+        '自定义-Shift attempted'
+        in editor.graph.trace.currentItem().data(Qt.ItemDataRole.UserRole)[1]
+    )
+    editor.graph.details.setCurrentIndex(1)
+    capture('guide-trace.png')
+
+    editor.graph.front.setCurrentIndex(choice_index(editor.graph.front, '维琳娜'))
+    editor.graph.observations.clear()
+
+    def observe_windbloom(dialog: ObservationDialog) -> None:
+        index = choice_index(dialog.signal, '维琳娜-风华')
+        assert dialog.signal.itemText(index) == 'Velina Windbloom'
+        dialog.signal.setCurrentIndex(index)
+        dialog.amount.setValue(135)
+        key(dialog.apply)
+
+    modal(lambda: key(editor.graph.observe), observe_windbloom)
+    key(editor.graph.step)
+    assert editor.graph.result.path == (0, 2, 3)
+    assert 'Velina Windbloom · 90–135' in editor.graph.condition.text()
+    assert 'Velina Windbloom · 135' in editor.graph.observed.text()
+    assert 'Windbite' not in editor.graph.condition.text()
+    editor.graph.details.setCurrentIndex(0)
+    capture('guide-velina-windbloom.png')
+    editor.resize(520, 660)
+    QApplication.processEvents()
+    # The splitter's orientation change posts another layout request.
+    for _ in range(4):
+        if editor.graph_scroll.horizontalScrollBar().maximum() == 0:
+            break
+        QApplication.processEvents()
+    assert editor.graph_scroll.horizontalScrollBar().maximum() == 0
+    assert 'Velina Windbloom' in editor.graph.canvas._buttons[3, False].accessibleName()
+    key(editor.graph.canvas, Qt.Key.Key_Left)
+    capture('guide-narrow.png')
+
+    editor.resize(1500, 1080)
+    QApplication.processEvents()
+    leaf = (0, 2, 3)
+    condition = node_at(editor.draft, leaf)['states']
+
+    def edit_hold(dialog: ActionsDialog) -> None:
+        dialog.actions.setCurrentRow(2)
+
+        def change_duration(action: OperationDialog) -> None:
+            assert action.duration.value() == 2.5
+            action.duration.setValue(2.75)
+            key(action.apply)
+
+        modal(lambda: press(dialog, 'Edit'), change_duration)
+        key(dialog.apply)
+
+    modal(lambda: key(editor.graph.edit_actions), edit_hold)
+    assert editor.graph.selected == leaf
+    assert 'Hold Basic Attack · 2.75 s' in editor.graph.operations.text()
+    key(editor.graph.branch_buttons[2])
+    assert editor.graph.selected == (0, 2, 2)
+    moved = node_at(editor.draft, (0, 2, 2))
+    assert moved['debug_name'] == 'Eye of the Storm'
+    assert moved['states'] == condition
+    assert moved['operations'][2]['press'] == 2.75
+    assert not editor.use_button.isEnabled()
+    assert destination.read_bytes() == original == source.read_bytes()
 
 
 def test_review_screenshots(editor: ComboEditorPage) -> None:

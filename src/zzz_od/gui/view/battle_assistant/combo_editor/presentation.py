@@ -13,7 +13,7 @@ from one_dragon.base.conditional_operation.state_cal_tree import (
     construct_state_cal_tree,
 )
 from one_dragon.base.conditional_operation.state_recorder import StateRecorder
-from one_dragon.utils.i18_utils import get_default_lang, gt
+from one_dragon.utils.i18_utils import gt
 from zzz_od.auto_battle.atomic_op.conditional_step import parse_conditional_step
 from zzz_od.game_data.agent import AgentEnum
 
@@ -21,6 +21,8 @@ Preset = dict[str, Any]
 Path = tuple[int, ...]
 
 AGENTS = {entry.value.agent_id: entry.value for entry in AgentEnum}
+_AGENT_NAMES = frozenset(agent.agent_name for agent in AGENTS.values())
+_FLAG_PREFIX = '自定义-'
 ASSIST = '按键可用-快速支援'
 CHAIN = '按键可用-连携技'
 SIGNALS = {
@@ -33,14 +35,10 @@ SIGNALS = {
     '蕾米埃尔-浮晖': 'Remielle Floating Radiance',
     '菲欧妮-燔焰': 'Phoenix Pyre',
     '菲欧妮-升变': 'Phoenix Ascension',
-    '维琳娜-风华': 'Velina Windbite',
+    '维琳娜-风华': 'Velina Windbloom',
     '目标-异常-灼烧': 'Target Burn',
     '目标-异常-风蚀': 'Target Wind Erosion',
     '目标-异常-风化': 'Target Weathering',
-    '自定义-开场-维琳娜': 'Velina opener stage',
-    '自定义-开场-维琳娜EX完成': 'Velina opener Special done',
-    '自定义-开场连招完成': 'Opener done',
-    '自定义-失衡时间': 'Stun timer',
 }
 ACTIONS = {
     '按键-闪避': 'Dodge',
@@ -63,39 +61,36 @@ ACTIONS = {
 def agent_label(name: str) -> str:
     if not isinstance(name, str):
         return str(name)
-    for agent_id, agent in AGENTS.items():
-        if agent.agent_name == name:
-            return (
-                gt(name, 'game')
-                if get_default_lang() != 'en'
-                else (
-                    {
-                        'remielle': 'Remielle',
-                        'phoenix': 'Phoenix',
-                        'velina': 'Velina',
-                    }.get(agent_id, gt(name, 'game'))
-                )
-            )
-    return gt(name, 'game')
+    return gt(name) if name in _AGENT_NAMES else name
 
 
 def signal_label(name: str) -> str:
     if name in SIGNALS:
         return gt(SIGNALS[name])
+    if name.startswith(_FLAG_PREFIX):
+        return gt('Flag “{name}”').format(name=name.removeprefix(_FLAG_PREFIX))
+    if name.startswith('后台-'):
+        slot, _, agent = name.removeprefix('后台-').partition('-')
+        if slot in ('1', '2') and agent in _AGENT_NAMES:
+            return gt('{agent} in reserve slot {slot}').format(
+                agent=agent_label(agent), slot=slot
+            )
     for prefix, label in (
         ('前台-', '{agent} on field'),
         ('后台-', '{agent} in reserve'),
         ('连携技-1-', '{agent} in left Chain slot'),
         ('连携技-2-', '{agent} in right Chain slot'),
     ):
-        if name.startswith(prefix):
-            return gt(label).format(agent=agent_label(name.removeprefix(prefix)))
+        agent = name.removeprefix(prefix)
+        if name.startswith(prefix) and agent in _AGENT_NAMES:
+            return gt(label).format(agent=agent_label(agent))
     for suffix, label in (
         ('-特殊技可用', '{agent} Special ready'),
         ('-终结技可用', '{agent} Ultimate ready'),
     ):
-        if name.endswith(suffix):
-            return gt(label).format(agent=agent_label(name.removesuffix(suffix)))
+        agent = name.removesuffix(suffix)
+        if name.endswith(suffix) and agent in _AGENT_NAMES:
+            return gt(label).format(agent=agent_label(agent))
     return gt(name, 'game')
 
 
@@ -130,7 +125,7 @@ def condition_label(tree: StateCalNode, *, compact: bool = False) -> str:
 def _long_lived_flag(tree: StateCalNode) -> bool:
     return (
         tree.node_type == StateCalNodeType.STATE
-        and tree.state_recorder.state_name.startswith('自定义-')
+        and tree.state_recorder.state_name.startswith(_FLAG_PREFIX)
         and tree.state_value_range_min is None
         and (tree.state_time_range_min, tree.state_time_range_max) == (0, 999999)
     )
@@ -157,7 +152,12 @@ def rule_number(path: Path) -> str:
     return '.'.join(str(index + 1) for index in path[1:])
 
 
-def action_label(op: Preset, team: list[str] | None = None) -> str:
+def action_label(
+    op: Preset,
+    team: list[str] | None = None,
+    *,
+    native_states: bool = False,
+) -> str:
     if op.get('op_name') == 'conditional_step':
         try:
             guard = parse_conditional_step(op, team or [])
@@ -168,7 +168,9 @@ def action_label(op: Preset, team: list[str] | None = None) -> str:
             if guard.mode == 'wait'
             else gt('Skip if missing')
         )
-        return f'{action_label(guard.operation)} · {signal_label(guard.state)} · {behavior}'
+        action = action_label(guard.operation, team, native_states=native_states)
+        state = guard.state if native_states else signal_label(guard.state)
+        return f'{action} · {state} · {behavior}'
     if 'operation_template' in op:
         return gt('Template {name}').format(name=op['operation_template'])
     name = op.get('op_name', '')
@@ -185,8 +187,15 @@ def action_label(op: Preset, team: list[str] | None = None) -> str:
     seconds = op.get('seconds') if base == '等待秒数' else op.get('press')
     if isinstance(seconds, (int, float)):
         label += f' · {seconds:g} s'
-    if isinstance(op.get('state'), str):
-        label += f' · {signal_label(op["state"])}'
+    states = op.get('state_list', [op.get('state')])
+    if isinstance(states, list):
+        names = [
+            state if native_states else signal_label(state)
+            for state in states
+            if isinstance(state, str)
+        ]
+        if names:
+            label += f' · {", ".join(names)}'
     if op.get('repeat', 1) != 1:
         label += f' ×{op["repeat"]}'
     return label
@@ -294,7 +303,7 @@ def action_timing(operations: list[Preset], team: list[str] | None = None) -> st
                 action=action_label({'op_name': name.removesuffix('-按下')})
             )
         else:
-            action = action_label(op, team)
+            action = action_label(op, team, native_states=True)
         extra = [
             gt(label).format(seconds=op[key])
             for key, label in (
