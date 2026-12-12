@@ -281,18 +281,14 @@ def _team(data: dict[str, Any]) -> list[str]:
 
 def validate_preset(data: dict[str, Any]) -> None:
     """Reject unsupported native fields before storage performs an isolated real load."""
+    # Storage also calls this validator in its isolated publication process.
+    from zzz_od.application.battle_assistant.combo_editor.storage import _check_document
+
+    if not isinstance(data, dict):
+        raise ValueError('Preset: supply a native mapping.')
+    _check_document(data)
     preset = expand_preset(data)
     names = _team(preset)
-    if 'combo_editor' in preset:
-        metadata = preset['combo_editor']
-        if (
-            not isinstance(metadata, dict)
-            or type(metadata.get('version')) is not int
-            or metadata['version'] != 1
-        ):
-            raise ValueError(
-                'combo_editor.version: keep unsupported editor data read-only.'
-            )
     for key in ('auto_lock_interval', 'auto_turn_interval', 'target_lock_interval'):
         if key in preset and preset[key] != -1:
             duration(preset[key], key, allow_zero=True)

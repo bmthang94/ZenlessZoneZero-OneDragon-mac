@@ -19,6 +19,7 @@ from one_dragon.utils import os_utils
 from zzz_od.application.battle_assistant.combo_editor.capabilities import (
     CONDITIONS,
     ComboStep,
+    detectable_states,
 )
 from zzz_od.application.battle_assistant.combo_editor.model import (
     Rule,
@@ -30,6 +31,7 @@ from zzz_od.application.battle_assistant.combo_editor.rules import (
     expand_preset,
     validate_preset,
 )
+from zzz_od.auto_battle.auto_battle_agent_context import TeamInfo
 from zzz_od.auto_battle.auto_battle_context import AutoBattleContext
 from zzz_od.auto_battle.auto_battle_operator import AutoBattleOperator
 
@@ -77,6 +79,81 @@ def load(battle: AutoBattleContext, data: dict[str, Any]) -> AutoBattleOperator:
     op.init()
     battle.auto_op = op
     return op
+
+
+@pytest.mark.parametrize('size', [1, 2, 3])
+def test_reserve_choices_match_native_team_records(
+    battle: AutoBattleContext, size: int
+) -> None:
+    team = TEAM[:size]
+    data = compile_rules(team, {'Tap': [Step('basic')]}, [Rule('remielle', 'Tap')])
+    names = data['team_list'][0]
+    emitted = set()
+    for start in range(size):
+        battle.agent_context.team_info = TeamInfo(names[start:] + names[:start])
+        emitted.update(
+            record.state_name
+            for record in battle.agent_context._get_agent_state_records(time.time())
+        )
+    scene = data['scenes'][0]
+    handler = scene['handlers'][0]
+    for prefix in ('后台', '后台-1', '后台-2'):
+        signal = f'{prefix}-{names[-1]}'
+        assert (signal in detectable_states(team)) == (signal in emitted)
+        handler['states'] = f'[{signal}]'
+        scene['triggers'] = [signal]
+        if signal in emitted:
+            validate_preset(data)
+        else:
+            with pytest.raises(ValueError, match='states'):
+                validate_preset(data)
+            handler['states'] = ''
+            with pytest.raises(ValueError, match='triggers'):
+                validate_preset(data)
+
+
+@pytest.mark.parametrize('offset', [1, -1])
+def test_adjustment_needs_a_timestamp_writer(
+    battle: AutoBattleContext, offset: int
+) -> None:
+    flag = '自定义-Timer'
+    data = compile_steps(Step('basic'))
+    first, second = data['scenes'][0]['handlers']
+    adjustment = {'op_name': '设置状态', 'state': flag, 'seconds_add': offset}
+    first['operations'] = [adjustment]
+    second['states'] = f'[{flag}, 0, 60]'
+    with pytest.raises(ValueError, match='Timer'):
+        validate_preset(data)
+    first['operations'].extend(
+        [
+            {'op_name': '设置状态', 'state_list': [flag], 'seconds_add': 0},
+            adjustment,
+        ]
+    )
+    op = load(battle, data)
+    recorder = op.state_record_service.get_state_recorder(flag)
+    adjust, initialize, readjust = op.normal_scene.handlers[0].op_list
+    adjust.execute()
+    assert recorder.last_record_time == -1
+    initialize.execute()
+    timestamp = recorder.last_record_time
+    assert timestamp > 0
+    readjust.execute()
+    assert recorder.last_record_time == timestamp - offset
+
+
+def test_check_root_fields_before_template_expansion() -> None:
+    data = compile_steps(Step('basic'))
+    data['t-shared'] = data['scenes'][0]['handlers'][0]['operations']
+    data['combo_editor'] = {'version': 1}
+    validate_preset(data)
+    data['scenes'] = []
+    for field in ('unrecognized', 123):
+        with pytest.raises(ValueError, match='Unsupported preset field'):
+            validate_preset({**data, field: True})
+    for version in (True, 2):
+        with pytest.raises(ValueError, match='Unsupported combo editor version'):
+            validate_preset({**data, 'combo_editor': {'version': version}})
 
 
 def test_existing_model_compatibility_and_shared_edits() -> None:
@@ -345,7 +422,7 @@ def test_readiness_expires_after_one_second(
 
 def test_unknown_editor_metadata_and_invalid_scene_fields_are_read_only() -> None:
     data = compile_steps(Step('basic'))
-    with pytest.raises(ValueError, match='combo_editor.version'):
+    with pytest.raises(ValueError, match='Unsupported combo editor version'):
         validate_preset({**data, 'combo_editor': {'version': 2}})
     with pytest.raises(ValueError, match='auto_lock_interval'):
         validate_preset({**data, 'auto_lock_interval': 'invalid'})

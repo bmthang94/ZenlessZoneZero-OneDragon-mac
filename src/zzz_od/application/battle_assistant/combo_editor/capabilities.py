@@ -107,16 +107,11 @@ def detectable_states(team: Sequence[str], abnormal: bool = False) -> set[str]:
         name = agent.agent_name
         states.update(
             f'{prefix}-{name}'
-            for prefix in (
-                '前台',
-                '后台',
-                '后台-1',
-                '后台-2',
-                '快速支援',
-                '连携技-1',
-                '连携技-2',
-            )
+            for prefix in ('前台', '快速支援', '连携技-1', '连携技-2')
         )
+        if len(team) > 1:
+            states.add(f'后台-{name}')
+            states.update(f'后台-{slot}-{name}' for slot in range(1, len(team)))
         states.update(
             f'{name}-{suffix}' for suffix in ('能量', '特殊技可用', '终结技可用')
         )
@@ -174,7 +169,10 @@ def _flag_operation(operation: dict[str, Any], path: str) -> set[str]:
                 or not -TIMEOUT_MAX <= value <= TIMEOUT_MAX
             ):
                 raise ValueError(f'{path}.{key}: enter a finite offset.')
-    return set(names) if operation['op_name'] == '设置状态' else set()
+    # A nonzero offset only moves an existing timestamp, even when a value is set.
+    if operation['op_name'] == '设置状态' and operation.get('seconds_add', 0) == 0:
+        return set(names)
+    return set()
 
 
 def check_operations(
