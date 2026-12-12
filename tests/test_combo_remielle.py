@@ -12,12 +12,15 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 
 import pytest
-import yaml
 
 from one_dragon.base.conditional_operation import operator, state_record_service
 from one_dragon.base.conditional_operation.loader import ConditionalOperatorLoader
 from one_dragon.base.conditional_operation.state_recorder import StateRecord
 from one_dragon.utils import os_utils
+from zzz_od.application.battle_assistant.combo_editor.storage import (
+    load_draft,
+    save_new,
+)
 from zzz_od.auto_battle import auto_battle_custom_context
 from zzz_od.auto_battle.atomic_op import btn_common, wait
 from zzz_od.auto_battle.auto_battle_context import AutoBattleContext
@@ -81,6 +84,7 @@ class Replay:
         self.trace: list[Action] = []
         self.finished: Queue[Future[bool]] = Queue()
         self.pause_on: float | None = None
+        self.pause_after_write: str | None = None
         self.paused: Queue[Event] = Queue()
 
         monkeypatch.setattr(
@@ -110,17 +114,22 @@ class Replay:
         self.battle.chain_left = self.button('chain-left')
         self.battle.chain_right = self.button('chain-right')
         self.battle.quick_assist = self.assist
-        self.op: AutoBattleOperator | None = None
+        self.op: AutoBattleOperator
 
         service = self.battle.state_record_service
         update_recorder = service._update_state_recorder
 
         def record_change(state: StateRecord) -> None:
+            update_recorder(state)
             if state.state_name in FLAGS:
                 self.trace.append(
                     ('clear' if state.is_clear else 'set', state.state_name)
                 )
-            update_recorder(state)
+            if state.state_name == self.pause_after_write:
+                self.pause_after_write = None
+                gate = Event()
+                self.paused.put(gate)
+                assert gate.wait(timeout=5), 'State write was never released'
 
         monkeypatch.setattr(service, '_update_state_recorder', record_change)
 
@@ -209,7 +218,6 @@ class Replay:
         )
 
     def start_normal(self) -> None:
-        assert self.op is not None
         self.trace.clear()
         with pytest.raises(TickFinished):
             self.op._normal_scene_loop()
@@ -266,70 +274,86 @@ def editable_bursts(handlers: list[dict[str, Any]]) -> Iterator[list[dict[str, A
 
 
 def edit_burst_waits(
-    data: dict[str, Any], basic_wait: float, special_wait: float
+    data: dict[str, Any],
+    basic_wait: float,
+    special_wait: float,
+    *,
+    current: tuple[float, float] = (0.5, 0.5),
 ) -> None:
     bursts = list(editable_bursts(data['scenes'][2]['handlers']))
     assert len(bursts) == 4
     for operations in bursts:
-        for button_name, repeat, seconds in (
-            ('按键-普通攻击-按下', 4, basic_wait),
-            ('按键-特殊攻击-按下', 2, special_wait),
+        for button_name, repeat, old_seconds, new_seconds in (
+            ('按键-普通攻击-按下', 4, current[0], basic_wait),
+            ('按键-特殊攻击-按下', 2, current[1], special_wait),
         ):
             waits = [
                 operations[index + 1]
                 for index, operation in enumerate(operations)
                 if operation['op_name'] == button_name
             ]
-            assert waits == [{'op_name': '等待秒数', 'seconds': 0.5}] * repeat
+            assert waits == [{'op_name': '等待秒数', 'seconds': old_seconds}] * repeat
             for operation in waits:
-                operation['seconds'] = seconds
+                operation['seconds'] = new_seconds
 
 
-@pytest.fixture(params=['sample', 'merged'])
+@pytest.fixture(scope='module', params=['sample', 'merged'])
 def variant(request: pytest.FixtureRequest) -> str:
     return request.param
 
 
-@pytest.fixture(params=['source', 'round-trip', 'basic-edit', 'special-edit'])
-def replay(
+@pytest.fixture(
+    scope='module', params=['source', 'round-trip', 'basic-edit', 'special-edit']
+)
+def document(
     request: pytest.FixtureRequest,
     variant: str,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> Iterator[Replay]:
-    monkeypatch.setattr(os_utils, 'get_work_dir', lambda: str(tmp_path))
-    presets = tmp_path / 'config' / 'auto_battle'
+    tmp_path_factory: pytest.TempPathFactory,
+) -> tuple[Path, str, float, float]:
+    root = tmp_path_factory.mktemp('remielle')
+    presets = root / 'config' / 'auto_battle'
     presets.mkdir(parents=True)
     filename = f'{PRESET}.{variant}.yml'
     shutil.copyfile(SOURCE / filename, presets / filename)
-    baseline = ConditionalOperatorLoader.load_yaml_config(
-        ['auto_battle'], PRESET, read_from_merged=variant == 'merged'
-    )
-
     mode = request.param
     basic_wait = 0.375 if mode == 'basic-edit' else 0.5
     special_wait = 0.625 if mode == 'special-edit' else 0.5
-    name = PRESET
-    if mode != 'source':
-        name = f'{PRESET} {mode}'
+    if mode == 'source':
+        return root, PRESET, basic_wait, special_wait
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(os_utils, 'get_work_dir', lambda: str(root))
+        baseline = load_draft(PRESET)
+        assert baseline == ConditionalOperatorLoader.load_yaml_config(
+            ['auto_battle'], PRESET, read_from_merged=variant == 'merged'
+        )
         draft = deepcopy(baseline)
         edit_burst_waits(draft, basic_wait, special_wait)
-        (presets / f'{name}.yml').write_text(
-            yaml.safe_dump(draft, allow_unicode=True, sort_keys=False), encoding='utf-8'
-        )
-        assert (
-            ConditionalOperatorLoader.load_yaml_config(['auto_battle'], name) == draft
-        )
+        name = f'{PRESET} {mode}'
+        assert save_new(name, draft) == name
+        for merged in (False, True):
+            assert (
+                ConditionalOperatorLoader.load_yaml_config(
+                    ['auto_battle'], name, read_from_merged=merged
+                )
+                == draft
+            )
         restored = deepcopy(draft)
-        draft_bursts = editable_bursts(restored['scenes'][2]['handlers'])
-        source_bursts = editable_bursts(baseline['scenes'][2]['handlers'])
-        for edited, original in zip(draft_bursts, source_bursts, strict=True):
-            for operation, source_operation in zip(edited, original, strict=True):
-                if operation['op_name'] == '等待秒数':
-                    operation['seconds'] = source_operation['seconds']
+        edit_burst_waits(restored, 0.5, 0.5, current=(basic_wait, special_wait))
         assert restored == baseline
         assert (presets / filename).read_bytes() == (SOURCE / filename).read_bytes()
+        assert load_draft(PRESET) == baseline
+    return root, name, basic_wait, special_wait
 
+
+@pytest.fixture
+def replay(
+    document: tuple[Path, str, float, float],
+    variant: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> Iterator[Replay]:
+    root, name, basic_wait, special_wait = document
+    monkeypatch.setattr(os_utils, 'get_work_dir', lambda: str(root))
     runner = Replay(monkeypatch, basic_wait, special_wait)
     op = runner.open(name, merged=variant == 'merged')
     try:
@@ -377,6 +401,11 @@ def test_opener_waits_for_supplied_velina(replay: Replay) -> None:
     assert replay.timestamp(EX_DONE) > 0
     assert replay.timestamp(DONE) == replay.timestamp(PHOENIX) == -1
 
+    replay.observe(PHOENIX)
+    replay.normal([('clear', STAGE), ('clear', EX_DONE), ('set', DONE)])
+    assert replay.timestamp(STAGE) == replay.timestamp(EX_DONE) == 0
+    assert replay.timestamp(DONE) > 0
+
 
 def test_velina_assist_retry_and_event_preemption(replay: Replay) -> None:
     replay.observe(VELINA)
@@ -384,10 +413,12 @@ def test_velina_assist_retry_and_event_preemption(replay: Replay) -> None:
     for _ in range(2):
         replay.normal([('wait', 0.2)])
 
-    replay.observe(ASSIST_EVENT, age=1.01)
-    replay.normal([('wait', 0.2)])
-    replay.observe(ASSIST_EVENT, age=0.1)
-    replay.normal(ASSIST)
+    for _ in range(2):
+        replay.observe(ASSIST_EVENT, age=1.01)
+        replay.normal([('wait', 0.2)])
+    for age in (1.0, 0.1):
+        replay.observe(ASSIST_EVENT, age=age)
+        replay.normal(ASSIST)
 
     replay.remove(ASSIST_EVENT)
     ex_time = replay.timestamp(EX_DONE)
@@ -403,6 +434,33 @@ def test_velina_assist_retry_and_event_preemption(replay: Replay) -> None:
     assert replay.timestamp(DONE) == -1
     replay.now += 0.125
     replay.remove(ASSIST_EVENT)
+    replay.normal([('wait', 0.2)])
+
+
+def test_interruption_keeps_velina_write_but_drops_assist(replay: Replay) -> None:
+    replay.observe(VELINA)
+    replay.observe(STAGE)
+    replay.observe('连携技-1-菲欧妮')
+    replay.pause_after_write = EX_DONE
+    replay.start_normal()
+    writing = replay.paused.get(timeout=5)
+    try:
+        assert replay.timestamp(EX_DONE) == replay.now
+        replay.event(CHAIN_EVENT)
+    finally:
+        writing.set()
+
+    assert sorted([replay.result(), replay.result()]) == [False, True]
+    assert replay.trace == (
+        [('special', 'tap'), ('wait', 0.5)]
+        + hold('special', 3)
+        + [('set', EX_DONE)]
+        + [('special', 'up')] * 3
+        + [('chain-left', 'tap'), ('wait', 0.5)]
+    )
+    assert replay.timestamp(EX_DONE) == replay.now
+    assert replay.timestamp(DONE) == replay.timestamp(STUN) == -1
+    replay.now += 0.125
     replay.normal([('wait', 0.2)])
 
 
@@ -460,6 +518,17 @@ def test_chain_batch_priority_and_interrupted_suffix(
         replay.now += 0.125
         replay.observe(VELINA)
         replay.normal([('wait', 0.1)])
+
+        replay.pause_on = 0.1
+        replay.start_normal()
+        waiting = replay.paused.get(timeout=5)
+        current = replay.op.running_executor
+        # Chain is still cooling down. The simultaneous Assist must not run.
+        replay.event(CHAIN_EVENT, ASSIST_EVENT)
+        assert replay.op.running_executor is current
+        assert not waiting.is_set()
+        waiting.set()
+        replay.check([('wait', 0.1)])
 
     assert replay.timestamp(STUN) == replay.timestamp(DONE) == -1
 
@@ -536,7 +605,7 @@ def test_remielle_stun_radiance_and_unknown_front(replay: Replay) -> None:
     replay.normal(replay.burst + NEXT)
     assert replay.timestamp(DONE) == done_time
 
-    replay.remove(REMIELLE)
+    replay.observe('前台-安比')
     previous = replay.op.running_executor
     replay.start_normal()
     assert replay.op.running_executor is previous
