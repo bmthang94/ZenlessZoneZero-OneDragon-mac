@@ -1,0 +1,306 @@
+"""Exercise the real scene scheduler with temporary presets and intercepted inputs."""
+
+from __future__ import annotations
+
+import time
+from concurrent.futures import Future, ThreadPoolExecutor
+from queue import Queue
+from threading import Event
+from typing import TYPE_CHECKING
+
+import pytest
+from test_combo_conditional_step import BASIC, INTERRUPT, SPECIAL, START, Runtime, guard
+
+from one_dragon.base.conditional_operation import (
+    operation_executor,
+    operator,
+    state_record_service,
+)
+from one_dragon.base.conditional_operation.operation_executor import OperationExecutor
+from one_dragon.base.conditional_operation.state_recorder import StateRecord
+from one_dragon.utils import os_utils
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Iterator
+    from pathlib import Path
+
+    from zzz_od.auto_battle.auto_battle_operator import AutoBattleOperator
+
+
+@pytest.fixture
+def runtime(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Runtime]:
+    monkeypatch.setattr(os_utils, 'get_work_dir', lambda: str(tmp_path))
+    runtime = Runtime(tmp_path)
+    yield runtime
+    if runtime.battle.auto_op is not None:
+        runtime.battle.auto_op.dispose()
+
+
+def use_normal_scene(op: AutoBattleOperator) -> None:
+    op.normal_scene = op.trigger_2_scene.pop(START)
+    op.normal_scene.triggers = []
+    op.normal_scene.interval_seconds = 0.5
+
+
+@pytest.mark.parametrize('stage', ['state', 'trigger', 'normal'])
+def test_restart_discards_queued_work(
+    runtime: Runtime, monkeypatch: pytest.MonkeyPatch, stage: str
+) -> None:
+    op = runtime.load(BASIC)
+    if stage == 'normal':
+        use_normal_scene(op)
+    gate, next_run = Event(), Event()
+    with ThreadPoolExecutor(max_workers=1) as queue:
+        queue.submit(gate.wait, 2)
+        monkeypatch.setattr(operator, '_od_conditional_op_executor', queue)
+        if stage == 'state':
+            monkeypatch.setattr(
+                state_record_service, '_state_record_service_executor', queue
+            )
+        try:
+            assert op.start_running_async()
+            if stage == 'state':
+                runtime.signal(START)
+            elif stage == 'trigger':
+                op.batch_update_states([StateRecord(START, time.time())])
+            drained = queue.submit(lambda: None)
+            if stage == 'normal':
+                queue.submit(next_run.wait, 2)
+            op.stop_running()
+            assert op.start_running_async()
+            gate.set()
+            drained.result(timeout=1)
+            if stage == 'state':
+                queue.submit(lambda: None).result(timeout=1)
+            assert op.running_executor is None
+            assert not runtime.calls
+        finally:
+            gate.set()
+            op.stop_running()
+            next_run.set()
+
+
+@pytest.mark.parametrize('normal', [True, False])
+def test_completed_future_can_call_back_inline(
+    runtime: Runtime, monkeypatch: pytest.MonkeyPatch, normal: bool
+) -> None:
+    op = runtime.load(guard())
+    if normal:
+        use_normal_scene(op)
+    run = OperationExecutor.run_async
+    callback = op._on_task_done
+    completed = Event()
+
+    def finish_first(executor: OperationExecutor) -> Future[bool]:
+        future = run(executor)
+        assert future.result(timeout=1)
+        return future
+
+    def bounded_callback(future: Future[bool]) -> None:
+        # Detect self-deadlock without leaving a test worker blocked on regression.
+        if op._task_lock.acquire(timeout=0.2):
+            op._task_lock.release()
+            callback(future)
+            completed.set()
+
+    monkeypatch.setattr(OperationExecutor, 'run_async', finish_first)
+    monkeypatch.setattr(op, '_on_task_done', bounded_callback)
+    assert op.start_running_async()
+    if not normal:
+        op._trigger_scene(START)
+    assert completed.wait(1)
+    assert op.running_executor_cnt.get() == 0
+    assert runtime.calls == ['suffix']
+    op.stop_running()
+
+
+def test_old_completion_cannot_retire_a_new_hold(
+    runtime: Runtime, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    op = runtime.load(guard({**BASIC, 'way': '按下', 'press': 3}, SPECIAL))
+    callbacks: Queue[Future[bool]] = Queue()
+    complete = op._on_task_done
+    monkeypatch.setattr(op, '_on_task_done', callbacks.put)
+    assert op.start_running_async()
+    op._trigger_scene(INTERRUPT)
+    old = callbacks.get(timeout=1)
+    op.stop_running()
+    assert op.start_running_async()
+    runtime.signal(SPECIAL)
+    op._trigger_scene(START)
+    assert runtime.held.wait(1)
+    complete(old)
+    assert op.running_executor_cnt.get() == 1
+    op.stop_running()
+    complete(callbacks.get(timeout=1))
+    assert op.running_executor_cnt.get() == 0
+    assert runtime.calls == ['assist', 'hold', 'release']
+
+
+def test_release_failure_aborts_preemption_and_allows_restart(runtime: Runtime) -> None:
+    def attack(
+        press: bool = False, press_time: float | None = None, release: bool = False
+    ) -> None:
+        runtime.attack(press, press_time, release)
+        if release:
+            raise RuntimeError('release failed')
+
+    runtime.battle.normal_attack = attack
+    op = runtime.load(guard({**BASIC, 'way': '按下', 'press': 3}, SPECIAL))
+    assert op.start_running_async()
+    runtime.signal(SPECIAL)
+    op._trigger_scene(START)
+    assert runtime.held.wait(1)
+    with pytest.raises(RuntimeError, match='release failed'):
+        op._trigger_scene(INTERRUPT)
+    assert op.running_executor_cnt.get() == 0
+    assert op.running_executor is None
+    assert not op.is_running
+    assert runtime.calls == ['hold', 'release']
+    op.stop_running()
+    assert op.start_running_async()
+    op._trigger_scene(START)
+    assert runtime.finished.wait(1)
+    assert runtime.calls == ['hold', 'release', 'suffix']
+
+
+@pytest.mark.parametrize('normal', [False, True])
+def test_submit_failure_does_not_leave_a_task(
+    runtime: Runtime, monkeypatch: pytest.MonkeyPatch, normal: bool
+) -> None:
+    op = runtime.load(BASIC)
+    if normal:
+        use_normal_scene(op)
+    stopped = ThreadPoolExecutor(max_workers=1)
+    stopped.shutdown()
+    with monkeypatch.context() as patch:
+        if normal:
+            patch.setattr(operator, '_od_conditional_op_executor', stopped)
+            with pytest.raises(RuntimeError):
+                op.start_running_async()
+        else:
+            patch.setattr(operation_executor, '_od_op_task_executor', stopped)
+            assert op.start_running_async()
+            with pytest.raises(RuntimeError):
+                op._trigger_scene(START)
+    assert not op.is_running
+    assert op.running_executor is None
+    assert op.running_executor_cnt.get() == 0
+    assert not runtime.calls
+    assert op.start_running_async()
+    if not normal:
+        op._trigger_scene(START)
+    assert runtime.finished.wait(1)
+    assert runtime.calls == ['tap', 'suffix']
+
+
+def test_failed_worker_submission_releases_earlier_press(
+    runtime: Runtime, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    op = runtime.load({'op_name': '按键-普通攻击-按下'}, BASIC)
+    pool = operation_executor._od_op_task_executor
+    submit = pool.submit
+    submissions = 0
+
+    def reject_third(fn: Callable[[], object]) -> Future[object]:
+        nonlocal submissions
+        submissions += 1
+        if submissions == 3:
+            raise RuntimeError('worker unavailable')
+        return submit(fn)
+
+    callbacks: Queue[Future[bool]] = Queue()
+    complete = op._on_task_done
+
+    def observe(future: Future[bool]) -> None:
+        complete(future)
+        callbacks.put(future)
+
+    monkeypatch.setattr(pool, 'submit', reject_third)
+    monkeypatch.setattr(op, '_on_task_done', observe)
+    assert op.start_running_async()
+    op._trigger_scene(START)
+    with pytest.raises(RuntimeError, match='worker unavailable'):
+        callbacks.get(timeout=1).result()
+    assert not op.is_running
+    assert op.running_executor_cnt.get() == 0
+    assert runtime.calls == ['hold', 'release']
+
+
+def test_automatic_release_error_prevents_suffix(runtime: Runtime) -> None:
+    def attack(
+        press: bool = False, press_time: float | None = None, release: bool = False
+    ) -> None:
+        runtime.attack(press, press_time, release)
+        if release:
+            raise RuntimeError('release failed')
+
+    runtime.battle.normal_attack = attack
+    op = runtime.load(guard({**BASIC, 'way': '按下', 'press': 0.02}, SPECIAL))
+    runtime.signal(SPECIAL)
+    match = op.trigger_2_scene[START].match_execution(time.time())
+    assert match is not None
+    executor = OperationExecutor(match.op_list, time.time())
+    with pytest.raises(RuntimeError, match='release failed'):
+        executor.run_async().result(timeout=1)
+    assert not executor.running
+    assert runtime.calls == ['hold', 'release']
+
+
+def test_failed_release_does_not_skip_other_cleanup(
+    runtime: Runtime, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def release_special(
+        press: bool = False, press_time: float | None = None, release: bool = False
+    ) -> None:
+        runtime.calls.append('special up' if release else 'special down')
+        if release:
+            raise RuntimeError('special release failed')
+
+    runtime.battle.special_attack = release_special
+    op = runtime.load(
+        {'op_name': '按键-特殊攻击-按下'},
+        {'op_name': '按键-普通攻击-按下'},
+        {'op_name': '等待秒数', 'seconds': 3},
+    )
+    waiting = Event()
+    wait = op.trigger_2_scene[START].handlers[0].op_list[2]
+    execute = wait.execute
+
+    def observe_wait() -> None:
+        waiting.set()
+        execute()
+
+    monkeypatch.setattr(wait, 'execute', observe_wait)
+    assert op.start_running_async()
+    op._trigger_scene(START)
+    assert waiting.wait(1)
+    with pytest.raises(RuntimeError, match='special release failed'):
+        op.stop_running()
+    assert runtime.calls == ['special down', 'hold', 'special up', 'release']
+    assert op.running_executor_cnt.get() == 0
+    assert op.running_executor is None
+
+
+def test_rejected_preemption_cannot_leave_a_phantom_owner(
+    runtime: Runtime, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    op = runtime.load(guard({**BASIC, 'way': '按下', 'press': 3}, SPECIAL))
+    assert op.start_running_async()
+    runtime.signal(SPECIAL)
+    op._trigger_scene(START)
+    assert runtime.held.wait(1)
+    stopped = ThreadPoolExecutor(max_workers=1)
+    stopped.shutdown()
+    with monkeypatch.context() as patch:
+        patch.setattr(operation_executor, '_od_op_task_executor', stopped)
+        with pytest.raises(RuntimeError):
+            op._trigger_scene(INTERRUPT)
+    assert not op.is_running
+    assert op.running_executor is None
+    assert op.running_executor_cnt.get() == 0
+    assert runtime.calls == ['hold', 'release']
+    assert op.start_running_async()
+    runtime.signal(START)
+    assert runtime.finished.wait(1)
+    assert runtime.calls == ['hold', 'release', 'suffix']
