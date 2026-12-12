@@ -458,6 +458,10 @@ class PcControllerBase(ControllerBase):
                 pyautogui.mouseUp()
         except (OSError, RuntimeError, TimeoutError) as e:
             log.warning(gt('触点抬起失败: %(v)s', model='log'), {'v': e})
+            self._on_touch_release_error(e)
+
+    def _on_touch_release_error(self, error: Exception) -> None:
+        """Allow input owners to fail their operation when release is unconfirmed."""
 
     def touch_drag_hold(
         self, start: Point, end: Point,

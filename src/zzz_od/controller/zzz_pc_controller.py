@@ -336,12 +336,20 @@ class ZPcController(PcControllerBase):
         """抬起触点并清除对应动作状态。"""
         with self._touch_lock:
             self._touch_owner = None
-            self._touch_dispatch = None
             self._touch_move_actions.clear()
             self._touch_move_tokens.clear()
             self._touch_vec = Point(0, 0)
             self._touch_generation += 1
-            PcControllerBase.touch_up(self)
+            try:
+                PcControllerBase.touch_up(self)
+            finally:
+                self._touch_dispatch = None
+
+    def _on_touch_release_error(self, error: Exception) -> None:
+        if self._touch_dispatch is not None:
+            # Retire the local hold without retrying an unknown device state.
+            self._touch_dispatch.release_error = error
+            raise error
 
     def normal_attack(self, press: bool = False, press_time: float | None = None, release: bool = False) -> None:
         """普通攻击"""

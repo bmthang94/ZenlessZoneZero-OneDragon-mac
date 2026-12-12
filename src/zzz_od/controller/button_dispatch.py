@@ -18,6 +18,7 @@ class _Cancelled(Exception):
 class ButtonDispatch:
     def __init__(self, cancelled: Event | None = None) -> None:
         self.cancelled: Event = cancelled if cancelled is not None else Event()
+        self.release_error: Exception | None = None
 
     @contextmanager
     def bind(self, *, cleanup: bool = False) -> Iterator[None]:
@@ -49,4 +50,8 @@ def check_release(held_by: ButtonDispatch | None) -> None:
     """Only the press that acquired this touch can clean it up on cancellation."""
     stack, cleanup = _current.get()
     if cleanup and stack[-1] is not held_by:
+        # A timed or split release can fail before its worker publishes the
+        # exception. Preemption must see that failure under the same touch lock.
+        if stack[-1].release_error is not None:
+            raise stack[-1].release_error
         raise _Cancelled
