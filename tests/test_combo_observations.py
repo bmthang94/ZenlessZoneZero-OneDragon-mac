@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any, cast
 import pytest
 import yaml
 
+from one_dragon.base.conditional_operation import operator, state_record_service
 from one_dragon.base.conditional_operation.state_recorder import StateRecord
 from one_dragon.utils import os_utils
 from zzz_od.application.battle_assistant.combo_editor.capabilities import (
@@ -390,6 +391,8 @@ def test_stop_releases_each_input_once_even_on_failure(
         ],
         trigger=True,
     )
+    # Exercise immediate recovery independently of the native 0.5 s cooldown.
+    op.trigger_2_scene[CHAIN].interval_seconds = 0
     battle.resume_auto_battle()
     assert session.observe('remielle', 'remielle')
     session.trigger()
@@ -408,6 +411,19 @@ def test_stop_releases_each_input_once_even_on_failure(
     assert events[:3] == ['hold', 'normal_attack', 'audio']
     assert events[-1] == 'chain_right'
     assert len(events) == len(set(events)) == 17
+
+    # A prior failure must not leave the context marked as stopping.
+    if release_fails or secondary:
+        release_fails, secondary = False, None
+        events.clear()
+        held.clear()
+        battle.start_auto_battle()
+        assert session.observe('remielle', 'remielle')
+        session.trigger()
+        assert held.wait(2)
+        battle.stop_auto_battle()
+        assert events[:3] == ['hold', 'normal_attack', 'audio']
+        assert len(events) == len(set(events)) == 17
 
 
 @pytest.mark.parametrize('resume', [False, True])
@@ -504,8 +520,6 @@ def test_delayed_periodic_submission_cannot_replace_or_stop_a_new_run(
 def test_normal_scheduler_rejection_releases_periodic_worker(
     session: Session, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from one_dragon.base.conditional_operation import operator
-
     op = session.load([Step('basic')])
     periodic_calls: list[int] = []
     op.operate_periodically = periodic_calls.append
@@ -553,3 +567,149 @@ def test_resume_and_duplicate_stop_during_context_cleanup(session: Session) -> N
         stopped.result(timeout=1)
     battle.resume_auto_battle()
     assert op.is_running
+
+
+@pytest.mark.parametrize('resume', [False, True])
+@pytest.mark.parametrize('trigger', [False, True])
+@pytest.mark.parametrize('real_cleanup', [False, True])
+def test_stop_invalidates_launch_during_reset(
+    session: Session,
+    monkeypatch: pytest.MonkeyPatch,
+    resume: bool,
+    trigger: bool,
+    real_cleanup: bool,
+) -> None:
+    battle = session.battle
+    del battle.normal_attack, battle.special_attack, battle._release_keys
+    reset, proceed, audio_stopped = Event(), Event(), Event()
+    audio: list[str] = []
+    releases: list[str] = []
+
+    class Inputs:
+        def __getattr__(self, name: str) -> Any:
+            def attempt(press: bool, press_time: float | None, release: bool) -> None:
+                if release:
+                    releases.append(name)
+                else:
+                    session.calls.append(name)
+                    session.done.set()
+
+            return attempt
+
+    battle.ctx.controller = Inputs()
+    op = session.load([Step('basic', condition='special_ready')], trigger=trigger)
+    clear = battle.clear_all_states
+
+    def pause_after_reset() -> None:
+        clear()
+        reset.set()
+        assert proceed.wait(3)
+
+    def stop_audio() -> None:
+        audio.append('stop')
+        audio_stopped.set()
+
+    battle.clear_all_states = pause_after_reset
+    battle.start_context_async = lambda: audio.append('start')
+    battle.dodge_context.stop_context = stop_audio
+    if not real_cleanup:
+        # Let the entire stop finish before the paused launcher can proceed.
+        battle.stop_context = stop_audio
+    launch = battle.resume_auto_battle if resume else battle.start_auto_battle
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        old = pool.submit(launch)
+        try:
+            assert reset.wait(1)
+            stopped = pool.submit(battle.stop_auto_battle)
+            assert audio_stopped.wait(1)
+            if not real_cleanup:
+                stopped.result(timeout=1)
+        finally:
+            proceed.set()
+        old.result(timeout=2)
+        stopped.result(timeout=2)
+
+    assert not op.is_running and op._run_stop.is_set()
+    assert audio == ['stop']
+    if real_cleanup:
+        assert len(releases) == len(set(releases)) == 15
+    with ThreadPoolExecutor(max_workers=1) as callbacks, monkeypatch.context() as patch:
+        patch.setattr(state_record_service, '_state_record_service_executor', callbacks)
+        patch.setattr(operator, '_od_conditional_op_executor', callbacks)
+        assert session.observe('remielle', 'remielle')
+        if trigger:
+            session.trigger()
+        # Drain the recorder callbacks followed by any triggers they queued.
+        for _ in range(2):
+            callbacks.submit(lambda: None).result(timeout=1)
+    assert not session.calls and op.running_executor is None
+
+    launch()
+    launch()
+    assert audio == ['stop', 'start']
+    assert op.is_running
+    assert session.observe('remielle', 'remielle')
+    if trigger:
+        session.trigger()
+    assert session.done.wait(2)
+    assert session.calls == ['normal_attack']
+
+
+@pytest.mark.parametrize('before_reset', [True, False])
+def test_stop_cancels_a_queued_launch_and_its_audio(
+    session: Session, monkeypatch: pytest.MonkeyPatch, before_reset: bool
+) -> None:
+    battle = session.battle
+    op = session.load([Step('basic')], trigger=True)
+    service = battle.state_record_service
+    original = service.session_lock
+    paused, proceed = Event(), Event()
+    audio: list[str] = []
+
+    def pause() -> None:
+        paused.set()
+        assert proceed.wait(3)
+
+    class PauseAtSessionBoundary:
+        def __enter__(self) -> None:
+            service.session_lock = original
+            if before_reset:
+                pause()
+            assert original.acquire(timeout=1)
+
+        def __exit__(self, *_: object) -> None:
+            original.release()
+            if not before_reset:
+                pause()
+
+    service.session_lock = PauseAtSessionBoundary()
+    battle.start_context_async = lambda: audio.append('start')
+    battle.stop_context = lambda: audio.append('stop')
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        old = pool.submit(battle.resume_auto_battle)
+        try:
+            assert paused.wait(1)
+            assert op.is_running is not before_reset
+            stale_callback = op.batch_update_states
+            pool.submit(battle.stop_auto_battle).result(timeout=1)
+            assert not op.is_running
+            if not before_reset:
+                # The old launcher must not start audio for this newer run.
+                pool.submit(battle.start_auto_battle).result(timeout=1)
+                assert op.is_running
+        finally:
+            proceed.set()
+        old.result(timeout=1)
+    if before_reset:
+        assert not op.is_running and audio == ['stop']
+        battle.start_auto_battle()
+    assert audio == ['stop', 'start']
+    assert session.observe('remielle', None)
+    with ThreadPoolExecutor(max_workers=1) as callbacks, monkeypatch.context() as patch:
+        patch.setattr(operator, '_od_conditional_op_executor', callbacks)
+        stale_callback([StateRecord(CHAIN, time.time())])
+        callbacks.submit(lambda: None).result(timeout=1)
+    assert op.running_executor is None
+    session.trigger()
+    assert session.done.wait(2)
+    assert session.calls == ['basic']

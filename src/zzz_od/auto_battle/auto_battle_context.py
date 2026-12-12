@@ -100,7 +100,9 @@ class AutoBattleContext:
         self.atomic_op_factory: AtomicOpFactory = AtomicOpFactory(self)
         self.state_record_service: _BattleRecords = _BattleRecords()
 
-        self._cleanup_lock = threading.Lock()
+        self._lifecycle_lock = threading.Lock()
+        self._stop_generation: int = 0
+        self._stopping: bool = False
         self._released_inputs: set[Callable[..., None]] = set()
         self.auto_op: AutoBattleOperator | None = None
         self._op_cache: dict[str, AutoBattleOperator] = {}  # 缓存自动战斗配置
@@ -232,20 +234,35 @@ class AutoBattleContext:
         self._launch_auto_battle(resume=True)
 
     def _launch_auto_battle(self, *, resume: bool) -> None:
+        # Take the generation before waiting behind another reset. A stop
+        # also cancels launch requests that have not acquired the session lock.
+        with self._lifecycle_lock:
+            op = self.auto_op
+            if op is None or op.is_running or self._stopping:
+                return
+            generation = self._stop_generation
+
         service = self.state_record_service
         with service.session_lock:
-            op = self.auto_op
-            if op is None or op.is_running or self._cleanup_lock.locked():
+            if generation != self._stop_generation or op is not self.auto_op or op.is_running:
                 return
             if not resume:
                 self.auto_ultimate_enabled = True
                 self.init_battle_context()
             service.started_at = time.time()
             self.clear_all_states()
-            self._released_inputs.clear()
-            started = op.start_running_async(started_at=service.started_at)
+            with self._lifecycle_lock:
+                if generation != self._stop_generation or op is not self.auto_op:
+                    return
+                self._released_inputs.clear()
+                started = op.start_running_async(started_at=service.started_at)
+
+        # Audio starts outside the record lock. A complete stop and a later
+        # restart can both occur here, so is_running alone is insufficient.
         if started:
-            self.start_context_async()
+            with self._lifecycle_lock:
+                if generation == self._stop_generation and op is self.auto_op and op.is_running:
+                    self.start_context_async()
 
     def clear_all_states(self) -> None:
         """
@@ -273,16 +290,22 @@ class AutoBattleContext:
         Returns:
             None
         """
-        # The scheduler can finish before audio and remaining keys are released.
-        if not self._cleanup_lock.acquire(blocking=False):
-            return
+        # Invalidate pending launches before releasing inputs. Release can
+        # publish records and must not hold the lifecycle or session lock.
+        with self._lifecycle_lock:
+            if self._stopping:
+                return
+            self._stopping = True
+            self._stop_generation += 1
+            op = self.auto_op
         try:
-            if self.auto_op is None:
+            if op is None:
                 self.stop_context()
             else:
-                _cleanup(self.auto_op.stop_running, self.stop_context)
+                _cleanup(op.stop_running, self.stop_context)
         finally:
-            self._cleanup_lock.release()
+            with self._lifecycle_lock:
+                self._stopping = False
 
     def init_battle_context(
             self,
