@@ -127,6 +127,7 @@ class ConditionalOperator(ConditionalOperatorLoader):
             if self.is_running:
                 return False
 
+            self.state_record_service.invalidate_pending_updates()
             self._run_stop = Event()
             self.is_running = True
             if self.normal_scene is not None:
@@ -255,7 +256,9 @@ class ConditionalOperator(ConditionalOperatorLoader):
         return future
 
     def _end_run(self) -> None:
-        self.is_running = False
+        if self.is_running:
+            self.is_running = False
+            self.state_record_service.invalidate_pending_updates()
         self._run_stop.set()
 
     def stop_running(self) -> None:

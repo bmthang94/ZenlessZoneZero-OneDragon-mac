@@ -389,3 +389,64 @@ def test_stop_during_automatic_release(runtime: Runtime, fail: bool) -> None:
     step.stop()
     assert op.running_executor_cnt.get() == 0
     assert runtime.calls == ['hold', 'release']
+
+
+@pytest.mark.parametrize(
+    'publication', ['single', 'custom', 'batch', 'delayed', 'stopped']
+)
+def test_restart_during_state_publication(
+    runtime: Runtime, monkeypatch: pytest.MonkeyPatch, publication: str
+) -> None:
+    battle = runtime.battle
+    battle.ctx.auto_battle_context = battle
+    battle.start_context_async = battle.stop_context = lambda: None
+    service = battle.state_record_service
+    update = service._update_state_recorder
+    paused, resume = Event(), Event()
+
+    def intercept(record: StateRecord) -> None:
+        if publication in ('delayed', 'stopped'):
+            paused.set()
+            assert resume.wait(2)
+        update(record)
+        if publication not in ('delayed', 'stopped'):
+            paused.set()
+            assert resume.wait(2)
+
+    op = runtime.load(BASIC)
+    battle.resume_auto_battle()
+    if publication == 'stopped':
+        battle.stop_auto_battle()
+    with (
+        ThreadPoolExecutor(max_workers=1) as writer,
+        ThreadPoolExecutor(max_workers=1) as callbacks,
+    ):
+        monkeypatch.setattr(
+            state_record_service, '_state_record_service_executor', callbacks
+        )
+        monkeypatch.setattr(operator, '_od_conditional_op_executor', callbacks)
+        monkeypatch.setattr(service, '_update_state_recorder', intercept)
+        if publication == 'single':
+            old = writer.submit(runtime.signal, START)
+        else:
+            names = [START, INTERRUPT] if publication == 'batch' else [START]
+            old = writer.submit(battle.custom_context.set_state, names, 0, 0, 1, 0)
+        try:
+            assert paused.wait(1)
+            if publication != 'stopped':
+                battle.stop_auto_battle()
+            battle.resume_auto_battle()
+            assert service.get_state_recorder(START).last_record_time == -1
+        finally:
+            resume.set()
+        old.result(timeout=1)
+        # Drain the state callbacks, then any scene tasks they submitted.
+        for _ in range(2):
+            callbacks.submit(lambda: None).result(timeout=1)
+        assert service.get_state_recorder(START).last_record_time == -1
+        assert service.get_state_recorder(INTERRUPT).last_record_time == -1
+        assert op.running_executor is None
+        assert not runtime.calls
+        runtime.signal(START)
+        assert runtime.finished.wait(1)
+        assert runtime.calls == ['tap', 'suffix']

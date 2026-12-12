@@ -1,10 +1,15 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from concurrent.futures import ThreadPoolExecutor, Future
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import ContextVar
+from threading import Lock
 from typing import TYPE_CHECKING
 
-from one_dragon.base.conditional_operation.state_recorder import StateRecorder, StateRecord
+from one_dragon.base.conditional_operation.state_recorder import (
+    StateRecord,
+    StateRecorder,
+)
 from one_dragon.utils import thread_utils
 
 if TYPE_CHECKING:
@@ -16,8 +21,17 @@ _state_record_service_executor = ThreadPoolExecutor(thread_name_prefix='od_state
 
 class StateRecordService(ABC):
 
-    def __init__(self):
+    def __init__(self) -> None:
         self.op_list: set[ConditionalOperator] = set()
+        self._write_lock = Lock()
+        self._generation: int = 0
+        self._batch_generation: ContextVar[int] = ContextVar('batch_generation')
+
+    def invalidate_pending_updates(self) -> None:
+        """Discard pending writes at a run boundary unless another operator still needs them."""
+        with self._write_lock:
+            if not any(op.is_running for op in self.op_list.copy()):
+                self._generation += 1
 
     def register_operator(self, op: ConditionalOperator):
         """
@@ -63,12 +77,21 @@ class StateRecordService(ABC):
         批量更新多个状态
         更新后触发 操作器相应的动作
         """
-        for state_record in state_records:
-            self._update_state_recorder(state_record)
+        # Bind the callbacks before writing. A stop can separate any two writes.
+        generation = self._generation
+        callbacks = [op.batch_update_states for op in self.op_list.copy()]
+        token = self._batch_generation.set(generation)
+        try:
+            for state_record in state_records:
+                self._update_state_recorder(state_record)
+        finally:
+            self._batch_generation.reset(token)
 
-        for op in self.op_list:
-            f: Future = _state_record_service_executor.submit(op.batch_update_states, state_records)
-            f.add_done_callback(thread_utils.handle_future_result)
+        if generation != self._generation:
+            return
+        for callback in callbacks:
+            future = _state_record_service_executor.submit(callback, state_records)
+            future.add_done_callback(thread_utils.handle_future_result)
 
     def _update_state_recorder(self, new_record: StateRecord) -> StateRecorder | None:
         """
@@ -84,16 +107,21 @@ class StateRecordService(ABC):
         if recorder is None:
             return None
 
-        if new_record.is_clear:
-            recorder.clear_state_record()
-        else:
-            recorder.update_state_record(new_record)
-            if recorder.mutex_list is not None:
-                for mutex_state in recorder.mutex_list:
-                    mutex_recorder = self.get_state_recorder(mutex_state)
-                    if mutex_recorder is None:
-                        continue
-                    mutex_recorder.clear_state_record()
+        # Only serialize the mutation with a change of generation. A delayed
+        # batch must not restore a flag or clear a newer record after a restart.
+        with self._write_lock:
+            if self._batch_generation.get(self._generation) != self._generation:
+                return None
+            if new_record.is_clear:
+                recorder.clear_state_record()
+            else:
+                recorder.update_state_record(new_record)
+                if recorder.mutex_list is not None:
+                    for mutex_state in recorder.mutex_list:
+                        mutex_recorder = self.get_state_recorder(mutex_state)
+                        if mutex_recorder is None:
+                            continue
+                        mutex_recorder.clear_state_record()
 
         return recorder
 
