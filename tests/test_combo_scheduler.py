@@ -6,6 +6,7 @@ import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from queue import Queue
 from threading import Event
+from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
 import pytest
@@ -450,3 +451,68 @@ def test_restart_during_state_publication(
         runtime.signal(START)
         assert runtime.finished.wait(1)
         assert runtime.calls == ['tap', 'suffix']
+
+
+@pytest.mark.parametrize('callback_pending', [False, True])
+def test_only_active_tasks_veto_an_eligible_trigger(
+    runtime: Runtime, monkeypatch: pytest.MonkeyPatch, callback_pending: bool
+) -> None:
+    second_started, finish = Event(), Event()
+    completed: Queue[Future[bool]] = Queue()
+    now = 100.0
+
+    def tap(press: bool, press_time: float | None, release: bool) -> None:
+        if runtime.calls:
+            second_started.set()
+            assert finish.wait(2)
+        runtime.attack(press, press_time, release)
+
+    runtime.battle.normal_attack = tap
+    op = runtime.load(BASIC)
+    scene = op.trigger_2_scene[START]
+    scene.interval_seconds = 0.5
+    op.trigger_2_scene[INTERRUPT].priority = 0
+    complete = op._on_task_done
+
+    def observe(future: Future[bool]) -> None:
+        if not callback_pending:
+            complete(future)
+        completed.put(future)
+
+    monkeypatch.setattr(op, '_on_task_done', observe)
+    monkeypatch.setattr(operator, 'time', SimpleNamespace(time=lambda: now))
+    assert op.start_running_async()
+    op._trigger_scene(START)
+    first = completed.get(timeout=1)
+    assert first.result()
+    displayed = op.running_executor
+    assert not displayed.running
+    assert op.current_execution_info.trigger == START
+
+    now = 100.49
+    op._trigger_scene(START)
+    assert op.running_executor is displayed
+    assert runtime.calls == ['tap', 'suffix']
+
+    now = 100.5
+    try:
+        op._trigger_scene(START)
+        assert second_started.wait(1)
+        active = op.running_executor
+        assert active is not displayed
+        if callback_pending:
+            complete(first)
+        assert op.running_executor_cnt.get() == 1
+        now = 101.0
+        op._trigger_scene(START)
+        op._trigger_scene(INTERRUPT)
+        assert op.running_executor is active
+        assert op.last_trigger_time[id(scene)] == 100.5
+    finally:
+        finish.set()
+    second = completed.get(timeout=1)
+    if callback_pending:
+        complete(second)
+    assert second.result()
+    assert runtime.calls == ['tap', 'suffix'] * 2
+    assert op.running_executor_cnt.get() == 0

@@ -209,17 +209,13 @@ class ConditionalOperator(ConditionalOperatorLoader):
                 return
             new_execution_info.priority = scene.priority
 
-            can_interrupt: bool = False
-            if self.running_executor is not None:
+            # Keep the last executor for display, but only a live task has priority.
+            if self.running_executor is not None and self.running_executor.running:
                 old_priority = self.current_execution_info.priority
-                new_priority = new_execution_info.priority
-                if old_priority is None or new_priority is not None and new_priority > old_priority:  # 当前运行场景可随意打断
-                    can_interrupt = True
-            else:
-                can_interrupt = True
-
-            if not can_interrupt:  # 当前运行场景无法被打断
-                return
+                if old_priority is not None and (
+                    scene.priority is None or scene.priority <= old_priority
+                ):
+                    return
 
             self._stop_running_task()
 
