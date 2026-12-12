@@ -259,8 +259,12 @@ class ConditionalOperator(ConditionalOperatorLoader):
 
     def stop_running(self) -> None:
         with self._task_lock:
-            self._end_run()
-            self._stop_running_task()
+            # Release can publish state. Keep the run occupied until it finishes
+            # so a concurrent resume cannot hold the session lock waiting for us.
+            try:
+                self._stop_running_task()
+            finally:
+                self._end_run()
 
     def _stop_running_task(self) -> None:
         """Release the previous task before permitting another scene to dispatch."""

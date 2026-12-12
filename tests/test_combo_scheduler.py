@@ -516,3 +516,57 @@ def test_only_active_tasks_veto_an_eligible_trigger(
     assert second.result()
     assert runtime.calls == ['tap', 'suffix'] * 2
     assert op.running_executor_cnt.get() == 0
+
+
+def test_resume_during_release_cannot_block_publication(runtime: Runtime) -> None:
+    battle = runtime.battle
+    battle.ctx.auto_battle_context = battle
+    battle.start_context_async = battle.stop_context = lambda: None
+    service = battle.state_record_service
+    releasing, publish = Event(), Event()
+
+    def attack(
+        press: bool = False, press_time: float | None = None, release: bool = False
+    ) -> None:
+        runtime.attack(press, press_time, release)
+        if release:
+            releasing.set()
+            assert publish.wait(2)
+            # Bound the same lock the service acquires, even on a regression.
+            assert service.session_lock.acquire(timeout=0.25)
+            try:
+                service.update_state(StateRecord('按键-普通攻击-松开', time.time()))
+            finally:
+                service.session_lock.release()
+
+    battle.normal_attack = attack
+    op = runtime.load(guard({**BASIC, 'way': '按下', 'press': 3}, SPECIAL))
+    battle.resume_auto_battle()
+    runtime.signal(SPECIAL)
+    runtime.signal(START)
+    assert runtime.held.wait(1)
+    clear = battle.clear_all_states
+
+    def observe_reset() -> None:
+        publish.set()
+        clear()
+
+    # Publish while resume holds the session lock if it starts resetting too soon.
+    battle.clear_all_states = observe_reset
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        stopped = pool.submit(battle.stop_auto_battle)
+        try:
+            assert releasing.wait(1)
+            resumed = pool.submit(battle.resume_auto_battle)
+            resumed.add_done_callback(lambda _: publish.set())
+            stopped.result(timeout=1)
+            resumed.result(timeout=1)
+        finally:
+            publish.set()
+    assert not op.is_running
+    assert op.running_executor_cnt.get() == 0
+    assert runtime.calls == ['hold', 'release']
+    battle.resume_auto_battle()
+    runtime.signal(START)
+    assert runtime.finished.wait(1)
+    assert runtime.calls == ['hold', 'release', 'suffix']
