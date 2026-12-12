@@ -109,6 +109,7 @@ class AtomicBtnCommon(AtomicOp):
                 return
             self._status = BtnRunStatus.RUNNING
 
+        dispatched = False
         for _i in range(self.repeat_times):
             if self._status != BtnRunStatus.RUNNING:
                 break
@@ -128,7 +129,10 @@ class AtomicBtnCommon(AtomicOp):
                     press_time=self.press_time,
                     release=self.is_release,
                 )
-            if self.press_time is not None:
+                dispatched = True
+            # Cancellation at the HID check exits bind before dispatch. An
+            # earlier continuous press in this sequence still needs its release.
+            if self.press_time is not None or not dispatched:
                 with self._update_lock:
                     self._held = False
 

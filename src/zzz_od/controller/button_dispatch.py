@@ -16,12 +16,14 @@ class _Cancelled(Exception):
 
 
 class ButtonDispatch:
-    def __init__(self) -> None:
-        self.cancelled: Event = Event()
+    def __init__(self, cancelled: Event | None = None) -> None:
+        self.cancelled: Event = cancelled if cancelled is not None else Event()
 
     @contextmanager
     def bind(self, *, cleanup: bool = False) -> Iterator[None]:
-        token = _current.set((self, cleanup))
+        # The child owns the touch, but its enclosing guard can also cancel it.
+        parents, _ = _current.get()
+        token = _current.set(((*parents, self), cleanup))
         try:
             yield
         except _Cancelled:
@@ -30,21 +32,21 @@ class ButtonDispatch:
             _current.reset(token)
 
 
-_current: ContextVar[tuple[ButtonDispatch | None, bool]] = ContextVar(
-    'button_dispatch', default=(None, False)
+_current: ContextVar[tuple[tuple[ButtonDispatch, ...], bool]] = ContextVar(
+    'button_dispatch', default=((), False)
 )
 
 
 def check_dispatch() -> ButtonDispatch | None:
     """Check again at the last input boundary, after any preparation or lock wait."""
-    dispatch, cleanup = _current.get()
-    if dispatch is not None and not cleanup and dispatch.cancelled.is_set():
+    stack, cleanup = _current.get()
+    if not cleanup and any(dispatch.cancelled.is_set() for dispatch in stack):
         raise _Cancelled
-    return dispatch
+    return stack[-1] if stack else None
 
 
 def check_release(held_by: ButtonDispatch | None) -> None:
     """Only the press that acquired this touch can clean it up on cancellation."""
-    dispatch, cleanup = _current.get()
-    if cleanup and dispatch is not held_by:
+    stack, cleanup = _current.get()
+    if cleanup and stack[-1] is not held_by:
         raise _Cancelled

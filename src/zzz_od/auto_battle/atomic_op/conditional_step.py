@@ -14,6 +14,7 @@ from zzz_od.auto_battle.atomic_op.btn_quick_assist import AtomicBtnQuickAssist
 from zzz_od.auto_battle.atomic_op.btn_switch_agent import AtomicBtnSwitchAgent
 from zzz_od.auto_battle.atomic_op.wait import AtomicWait
 from zzz_od.auto_battle.auto_battle_state import BattleStateEnum as Battle
+from zzz_od.controller.button_dispatch import ButtonDispatch
 from zzz_od.game_data.agent import AgentEnum
 
 if TYPE_CHECKING:
@@ -225,7 +226,8 @@ class AtomicConditionalStep(AtomicOp):
                     return False
                 if duration is not None:
                     self._held = inner
-                inner.execute()
+                with ButtonDispatch(self._cancelled).bind():
+                    inner.execute()
             if duration is not None:
                 self._cancelled.wait(duration)
         finally:
@@ -246,8 +248,12 @@ class AtomicConditionalStep(AtomicOp):
             held, self._held = self._held, None
             held.stop()
 
-    def stop(self) -> None:
+    def signal_stop(self) -> None:
+        """Reach the child's input checks even while it owns the release lock."""
         self._cancelled.set()
+
+    def stop(self) -> None:
+        self.signal_stop()
         with self._lock:
             if self._release_error is not None:
                 error, self._release_error = self._release_error, None
