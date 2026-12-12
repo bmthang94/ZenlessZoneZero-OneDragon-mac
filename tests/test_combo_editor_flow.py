@@ -9,7 +9,7 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING, cast
 
 import pytest
-from PySide6.QtCore import QTimer
+from PySide6.QtCore import QCoreApplication, QEvent, QTimer
 from PySide6.QtTest import QSignalSpy, QTest
 from PySide6.QtWidgets import QApplication, QDialog, QWidget
 from qfluentwidgets import ComboBox, PushButton
@@ -93,9 +93,13 @@ def editor(editor_root: Path) -> Iterator[ComboEditorPage]:
         try:
             yield page
         finally:
+            # Destroy the graph and its embedded buttons before PySide shuts down.
+            destroyed = QSignalSpy(page.destroyed)
             page.close()
-            app.processEvents()
+            page.deleteLater()
+            QCoreApplication.sendPostedEvents(page, QEvent.Type.DeferredDelete)
             update_default_lang(language)
+            assert destroyed.count() == 1
 
 
 def select(control: ComboBox, data: str) -> None:
