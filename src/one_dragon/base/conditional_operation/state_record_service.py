@@ -36,6 +36,31 @@ class StateRecordService(ABC):
         self._observation_version: int = 0
         self._publishing: int = 0
         self._incomplete: bool = False
+        self._last_records: dict[str, tuple[StateRecord, int]] = {}
+
+    def is_current_event(
+        self, record: StateRecord, states: set[str], now: float, *, deferred: bool
+    ) -> bool:
+        """Check the original publication, including time spent queued before its callback."""
+        recorder = self.get_state_recorder(record.state_name)
+        with self._write_lock:
+            latest = self._last_records.get(record.state_name)
+            if latest is None:
+                # A direct operator callback need not publish to the service.
+                return not deferred
+            current, version = latest
+            if current is not record or recorder is None or recorder.last_record_time <= 0:
+                return False
+            if not deferred and (
+                version == self._observation_version or self._observed_states.isdisjoint(states)
+            ):
+                return True
+            # Reassess within the default native state window. The scene
+            # still enforces any shorter explicit condition.
+            return (
+                recorder.last_record_time == record.trigger_time
+                and 0 <= now - record.trigger_time <= 1
+            )
 
     def observation_version(self, states: set[str]) -> int | None:
         """A matching version before and after a read excludes overlapping writes."""
@@ -151,6 +176,7 @@ class StateRecordService(ABC):
         with self._write_lock:
             if self._batch_generation.get(self._generation) != self._generation:
                 return None
+            self._last_records[new_record.state_name] = (new_record, self._observation_version)
             if new_record.is_clear:
                 recorder.clear_state_record()
             else:
