@@ -7,6 +7,8 @@ from contextvars import ContextVar
 from threading import Event
 from typing import TYPE_CHECKING
 
+from one_dragon.base.controller.macos_vhid import observe_mouse_input
+
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
@@ -26,7 +28,8 @@ class ButtonDispatch:
         parents, _ = _current.get()
         token = _current.set(((*parents, self), cleanup))
         try:
-            yield
+            with observe_mouse_input(check_dispatch):
+                yield
         except _Cancelled:
             pass
         finally:

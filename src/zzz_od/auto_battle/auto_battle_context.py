@@ -11,6 +11,7 @@ import numpy as np
 from cv2.typing import MatLike
 
 from one_dragon.base.conditional_operation.state_recorder import StateRecord
+from one_dragon.base.controller.macos_vhid import observe_mouse_input
 from one_dragon.base.debug.debug_trace_bus import TimelineTraceItem
 from one_dragon.base.matcher.match_result import MatchResult
 from one_dragon.base.screen import screen_utils
@@ -32,6 +33,7 @@ from zzz_od.auto_battle.auto_battle_state_record_service import (
     AutoBattleStateRecordService,
 )
 from zzz_od.auto_battle.auto_battle_target_context import AutoBattleTargetContext
+from zzz_od.controller.button_dispatch import check_dispatch
 from zzz_od.game_data.agent import Agent, AgentEnum
 
 if TYPE_CHECKING:
@@ -414,21 +416,24 @@ class AutoBattleContext:
             order = team.next_agent_order()
 
         # Cancellation can raise here. Neither it nor a rejected touch commits a switch.
-        result = self.ctx.controller.switch_next(press=press, press_time=press_time, release=False)
+        with observe_mouse_input(check_dispatch) as submission:
+            result = self.ctx.controller.switch_next(press=press, press_time=press_time, release=False)
         if result is False:
             return False
+        # Keep the original attempt time for session ownership and keyboard prediction.
+        cutoff = submission.submitted_at if result is True and submission.submitted_at is not None else started
         service = self.state_record_service
         with service.session_lock:
             if team is not self.agent_context.team_info or started < service.started_at:
                 return False
             records = self.agent_context.finish_next_input(
-                started, order, touch=result is True, check_agent=check_agent,
+                cutoff, order, touch=result is True, check_agent=check_agent,
             )
             service.batch_update_states([StateRecord(button, time.time()), *records])
             if result is True:
                 # Also reject a batch built before dispatch but published later
                 # with the exact same timestamp as the touch.
-                service.last_touch_at = max(service.last_touch_at, started)
+                service.last_touch_at = max(service.last_touch_at, cutoff)
         return True
 
     def switch_prev(self, press: bool = False, press_time: float | None = None, release: bool = False):

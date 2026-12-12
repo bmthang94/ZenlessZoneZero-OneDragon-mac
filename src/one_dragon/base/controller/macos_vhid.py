@@ -3,8 +3,49 @@ from __future__ import annotations
 import selectors
 import subprocess
 import threading
+import time
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
+
+
+@dataclass
+class MouseSubmission:
+    """One synchronous input, scoped to the caller even when the device is shared."""
+
+    check: Callable[[], object]
+    submitted_at: float | None = None
+
+
+_submission: ContextVar[MouseSubmission | None] = ContextVar('mouse_submission', default=None)
+
+
+@contextmanager
+def observe_mouse_input(check: Callable[[], object]) -> Iterator[MouseSubmission]:
+    submission = MouseSubmission(check)
+    token = _submission.set(submission)
+    try:
+        yield submission
+    finally:
+        _submission.reset(token)
+
+
+@contextmanager
+def mouse_click_boundary() -> Iterator[None]:
+    """Use the call time only if a successful backend has no separate write queue."""
+    submission = _submission.get()
+    if submission is None:
+        yield
+        return
+    submission.submitted_at = None
+    started = time.time()
+    yield
+    if submission.submitted_at is None:
+        submission.submitted_at = started
+
 
 # 修饰键走 HID 报告里的 modifier 位，不能当成普通按键 usage。
 _MODIFIER_BITS: dict[str, int] = {
@@ -237,6 +278,12 @@ class MacVirtualHIDMouse:
                 raise RuntimeError('虚拟 HID 点击客户端已退出')
             if self._process.stdin is None:
                 raise RuntimeError('虚拟 HID 点击客户端输入通道不可用')
+            submission = _submission.get() if command in ('click', 'press') else None
+            if submission is not None:
+                # Preparation and lock contention can both outlast the action.
+                submission.submitted_at = None
+                submission.check()
+                submitted_at = time.time()
             self._process.stdin.write(
                 f'{command} {button_id} {duration_ms}\n'
             )
@@ -246,6 +293,8 @@ class MacVirtualHIDMouse:
             if response != 'OK':
                 raise RuntimeError(response.removeprefix('ERROR ').strip() or
                                    '虚拟 HID 鼠标操作失败')
+            if submission is not None:
+                submission.submitted_at = submitted_at
 
     def close(self) -> None:
         """释放鼠标按键并关闭客户端进程。"""

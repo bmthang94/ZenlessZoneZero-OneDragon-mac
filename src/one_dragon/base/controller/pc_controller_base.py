@@ -13,6 +13,7 @@ from pynput import keyboard
 from one_dragon.base.controller.controller_base import ControllerBase
 from one_dragon.base.controller.macos_vhid import (
     MacVirtualHIDMouse,
+    mouse_click_boundary,
     resolve_macos_hid_key,
 )
 from one_dragon.base.controller.pc_button import pc_button_utils
@@ -300,7 +301,8 @@ class PcControllerBase(ControllerBase):
                 )
                 time.sleep(self.MAC_MOUSE_MOVE_SETTLE)
                 self._before_hid_input()
-                mouse.click(press_time=press_time)
+                with mouse_click_boundary():
+                    mouse.click(press_time=press_time)
                 if pc_alt:
                     # Alt 多保持一小段，等游戏处理完 click 事件再松开
                     time.sleep(0.05)
