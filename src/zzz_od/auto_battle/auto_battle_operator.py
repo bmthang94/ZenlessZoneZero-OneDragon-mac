@@ -29,6 +29,7 @@ if TYPE_CHECKING:
     from one_dragon.base.conditional_operation.execution_info import ExecutionInfo
     from one_dragon.base.conditional_operation.scene import Scene
     from zzz_od.auto_battle.auto_battle_context import AutoBattleContext
+    from zzz_od.auto_battle.playcover_prompts import ChainRecoveryTrace
 
 _auto_battle_operator_executor = ThreadPoolExecutor(thread_name_prefix='_auto_battle_operator_executor', max_workers=2)
 
@@ -40,6 +41,9 @@ _VELINA_MISS_TRACE_INTERVAL: float = 1.0
 _PROMPT_MISS_TRACE_INTERVAL: float = 1.0
 _PROMPT_TRIGGERS = frozenset((
     BattleStateEnum.STATUS_CHAIN_READY.value, BattleStateEnum.STATUS_QUICK_ASSIST_READY.value,
+))
+_REMIELLE_RECOVERY_BRANCHES = frozenset((
+    'Request Phoenix', 'Retry one interrupted Shift after Chain', 'Retry one missed Phoenix handoff from fresh Remielle',
 ))
 _prompt_rule_miss: ContextVar[list[PromptTiming] | None] = ContextVar('prompt_rule_miss', default=None)
 
@@ -175,16 +179,26 @@ class AutoBattleOperator(ConditionalOperator):
         return super()._start_task(info, scene_id, trigger_time)
 
     def _match_scene(self, scene: Scene, now: float) -> tuple[ExecutionInfo | None, bool]:
+        recovery = None
         if (scene is self.normal_scene and self.has_targeted_prompts
-                and getattr(self.ctx.ctx, 'is_playcover_touch_ui', False)
-                and (not self.ctx.last_check_in_battle or self.ctx.playcover_prompt_pending(now))):
-            return None, False
+                and getattr(self.ctx.ctx, 'is_playcover_touch_ui', False)):
+            in_battle = self.ctx.last_check_in_battle
+            blocked = 'outside_battle' if not in_battle else 'prompt_confirmation_pending' if (
+                self.ctx.playcover_prompt_pending(now)
+            ) else None
+            if playcover_trace_enabled():
+                recovery = self.ctx._playcover_prompts.chain_recovery_trace
+            if blocked is not None:
+                if recovery is not None:
+                    self._trace_remielle_recovery_miss(scene, now, recovery, blocked)
+                return None, False
         trace_due = (
             scene is self.normal_scene and now >= self._next_velina_miss_trace
             and playcover_trace_enabled()
             and getattr(self.ctx.ctx, 'is_playcover_touch_ui', False) is True
         )
-        version = self.state_record_service.observation_version(scene.usage_states) if trace_due else None
+        recovery_due = recovery is not None and (recovery.hud_returned, 'no_match') not in recovery.misses
+        version = self.state_record_service.observation_version(scene.usage_states) if trace_due or recovery_due else None
         info, stable_miss = super()._match_scene(scene, now)
         prompt_miss = _prompt_rule_miss.get()
         if prompt_miss is not None and stable_miss:
@@ -192,7 +206,48 @@ class AutoBattleOperator(ConditionalOperator):
         if info is None and trace_due:
             self._next_velina_miss_trace = now + _VELINA_MISS_TRACE_INTERVAL
             self._trace_velina_miss(scene, now, stable_miss, version)
+        if info is None and recovery_due:
+            reason = 'no_match' if stable_miss and version is not None else 'observation_pending'
+            self._trace_remielle_recovery_miss(scene, now, recovery, reason, version)
         return info, stable_miss
+
+    def _trace_remielle_recovery_miss(
+        self, scene: Scene, now: float, recovery: ChainRecoveryTrace, reason: str, version: int | None = None,
+    ) -> None:
+        key = (recovery.hud_returned, reason)
+        if key in recovery.misses:
+            return
+        hud = self.ctx.agent_context.trace_hud_fields(now)
+        if hud.get('front') != 'remielle':
+            return
+        parent = next((handler for handler in scene.handlers if handler.display_name == 'Remielle'), None)
+        if parent is None or parent.state_cal_tree is None:
+            return
+        trees = {handler.display_name: handler.state_cal_tree for handler in parent.sub_handlers
+                 if handler.display_name in _REMIELLE_RECOVERY_BRANCHES and handler.state_cal_tree is not None}
+        if 'Request Phoenix' not in trees:
+            return
+        trees['Remielle'] = parent.state_cal_tree
+        states = {}
+        conditions = None
+        if reason == 'no_match':
+            conditions = {name: tree.in_time_range(now) for name, tree in trees.items()}
+            for tree in trees.values():
+                for recorder in tree.usage_recorders:
+                    stamp = recorder.last_record_time
+                    states[recorder.state_name] = (recorder.last_value, round((now - stamp) * 1000) if stamp > 0 else None)
+            if version != self.state_record_service.observation_version(scene.usage_states):
+                reason, states, conditions = 'observation_pending', {}, None
+                key = (recovery.hud_returned, reason)
+                if key in recovery.misses:
+                    return
+        recovery.misses.add(key)
+        team = self.ctx.agent_context.team_info
+        trace_playcover(
+            'remielle_recovery_miss', reason=reason, in_battle=self.ctx.last_check_in_battle,
+            hud_returned=recovery.hud_returned, conditions=conditions, states_value_age_ms=states,
+            **PromptTiming(now, recovery.last_offer_at, (team.observed_at, team.last_touch_at)).fields(), **hud,
+        )
 
     def _trigger_scene(self, state_name: str, run_stop: Event | _QueuedTrigger | None = None) -> None:
         if (state_name not in _PROMPT_TRIGGERS or not self.has_targeted_prompts

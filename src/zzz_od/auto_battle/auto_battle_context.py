@@ -40,6 +40,7 @@ from zzz_od.auto_battle.playcover_prompts import (
     PROMPT_CONFIRM_SECONDS,
     PROMPT_MAX_AGE,
     AssistHudRefresh,
+    ChainRecoveryTrace,
     PlayCoverCaptureTiming,
     PlayCoverPrompts,
     PromptAction,
@@ -63,6 +64,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
     from one_dragon.base.geometry.rectangle import Rect
+    from zzz_od.auto_battle.playcover_prompts import PromptTarget
     from zzz_od.context.zzz_context import ZContext
 
 
@@ -100,13 +102,18 @@ class _BattleRecords(AutoBattleStateRecordService):
                     self._front_time = record.trigger_time
             super().batch_update_states(state_records)
 
-    def latest_trace_record(self, state_name: str) -> StateRecord | None:
+    def latest_trace_record(self, state_name: str, *, include_untimed_clear: bool = False) -> StateRecord | None:
         """Read the most recent publication, including explicit clears."""
         with self._write_lock:
             entry = self._last_records.get(state_name)
-            if entry is None or entry[0].trigger_time < self.started_at:
+            if entry is None:
                 return None
-            return entry[0]
+            record = entry[0]
+            if record.trigger_time < self.started_at and not (
+                include_untimed_clear and record.is_clear and record.trigger_time == 0
+            ):
+                return None
+            return record
 
 
 def _cleanup(*actions: Callable[[], None]) -> None:
@@ -171,6 +178,7 @@ class AutoBattleContext:
         self._playcover_prompts = PlayCoverPrompts()
         self._playcover_capture_frames: deque[PlayCoverCaptureTiming] = deque(maxlen=8)
         self._last_chain_capture_trace_at: float = 0
+        self._last_assist_capture_trace_at: float = 0
 
         # 识别结果
         self.last_check_in_battle: bool = False  # 是否在战斗画面
@@ -290,6 +298,7 @@ class AutoBattleContext:
             self._playcover_prompts = PlayCoverPrompts()
             self._playcover_capture_frames.clear()
             self._last_chain_capture_trace_at = 0
+            self._last_assist_capture_trace_at = 0
             self.clear_all_states()
             with self._lifecycle_lock:
                 if generation != self._stop_generation or op is not self.auto_op:
@@ -972,17 +981,18 @@ class AutoBattleContext:
         # template sweep out of the combat loop.
         team = self.agent_context.team_info
         tracing = playcover_trace_enabled()
-        timing = self._playcover_capture_timing(captured_at) if tracing and not in_battle else None
-        chain_trace = timing.fields if timing is not None else None
+        timing = self._playcover_capture_timing(captured_at) if tracing else None
+        chain_trace = timing.fields if timing is not None and not in_battle else None
+        stage = 'assist' if in_battle else 'chain'
         if timing is not None:
-            timing.mark('chain_start_ms')
+            timing.mark(f'{stage}_start_ms')
         with team.update_agent_lock:
             candidates = [(info.agent, info.matched_template_id) for info in team.agent_list if info.agent is not None]
             reserves = {info.agent.agent_name for info in team.agent_list[1:] if info.agent is not None}
             order = tuple(info.agent for info in team.agent_list) if assist_check is AgentCheckResult.INTERVAL else ()
             team_observation = (team.observed_at, team.last_touch_at) if tracing else None
         if timing is not None:
-            timing.mark('chain_team_ready_ms')
+            timing.mark(f'{stage}_team_ready_ms')
             timing.fields['team_observed_at'] = team_observation[0]
         targets = ()
         if reserves and candidates:
@@ -997,11 +1007,13 @@ class AutoBattleContext:
                     )
             targets = tuple((action, target) for action, target in targets if target.name in reserves)
         if timing is not None:
-            if not reserves or not candidates:
+            if chain_trace is not None and (not reserves or not candidates):
                 timing.fields['chain_timer_result'] = 'skipped_no_reserve_team'
-            timing.fields['chain_eligible_targets'] = tuple((action.name, target.name) for action, target in targets)
-            timing.mark('chain_recognized_ms')
+            timing.fields[f'{stage}_eligible_targets'] = tuple((action.name, target.name) for action, target in targets)
+            timing.mark(f'{stage}_recognized_ms')
         viewport = self.ctx.controller.combat_prompt_viewport(screen) if targets else None
+        if targets and timing is not None and in_battle:
+            timing.mark('assist_viewport_checked_ms')
         dispatchable = viewport is not None
         if viewport is not None and assist_check is AgentCheckResult.INTERVAL:
             dispatchable = (still_current is not None
@@ -1012,7 +1024,9 @@ class AutoBattleContext:
                 with team.update_agent_lock:
                     team_observation = (team.observed_at, team.last_touch_at)
         if timing is not None:
-            timing.mark('chain_viewport_done_ms')
+            timing.mark(f'{stage}_viewport_done_ms')
+            if in_battle:
+                timing.fields['assist_team_observed_at'] = team_observation[0]
         status = None
         if tracing:
             if dispatchable:
@@ -1030,11 +1044,12 @@ class AutoBattleContext:
             return
         with tracker.lock:
             offered = dict(sample.targets) if dispatchable and not tracker.consumed and tracker.pending is None else {}
-        if offered and tracing:
+        observed_at = time.time() if offered and tracing else None
+        if observed_at is not None:
             trace_playcover(
                 'prompt_observed', captured_at=captured_at,
                 targets={action.value: (target.name, target.point.tuple()) for action, target in offered.items()},
-                **PromptTiming(time.time(), captured_at, team_observation).fields(),
+                **PromptTiming(observed_at, captured_at, team_observation).fields(),
             )
         updates = []
         for action in PromptAction:
@@ -1055,25 +1070,85 @@ class AutoBattleContext:
             ),
         ))
         if timing is not None:
-            timing.fields['chain_observation'] = status
-            timing.fields['chain_published_targets'] = tuple((action.name, target.name) for action, target in offered.items())
-            timing.mark('chain_publish_start_ms')
+            timing.fields[f'{stage}_observation'] = status
+            timing.fields[f'{stage}_published_targets'] = tuple((action.name, target.name) for action, target in offered.items())
+            if in_battle:
+                timing.fields['assist_observed_at'] = observed_at
+            timing.mark(f'{stage}_publish_start_ms')
+        recovery = None
         with service.session_lock:
             if session != service.started_at or (still_current is not None and not still_current()):
                 return
             with tracker.lock:
                 if tracker.sample is not sample:
                     return
+                if tracing:
+                    recovery = self._note_chain_recovery(tracker, sample, offered, in_battle)
             service.batch_update_states(updates)
         if timing is not None:
-            timing.mark('chain_publish_end_ms')
-            if offered and captured_at - self._last_chain_capture_trace_at >= 1:
+            timing.mark(f'{stage}_publish_end_ms')
+        if recovery is not None:
+            self._trace_chain_recovery(sample, in_battle, timing, *recovery)
+        if timing is not None and offered:
+            if in_battle and captured_at - self._last_assist_capture_trace_at >= 1:
+                self._last_assist_capture_trace_at = captured_at
+                timing.fields['assist_published_at'] = time.time()
+                _battle_state_check_executor.submit(
+                    trace_playcover, 'assist_capture_timing', captured_at=captured_at, capture=timing.snapshot(),
+                )
+            elif not in_battle and captured_at - self._last_chain_capture_trace_at >= 1:
                 self._last_chain_capture_trace_at = captured_at
                 frames = [frame.snapshot() for frame in self._playcover_capture_frames.copy()
                           if frame.captured_at >= session]
                 _battle_state_check_executor.submit(
                     trace_playcover, 'chain_capture_timing', captured_at=captured_at, frames=frames,
                 )
+
+    def _note_chain_recovery(
+        self, tracker: PlayCoverPrompts, sample: PromptSample, offered: dict[PromptAction, PromptTarget],
+        in_battle: bool,
+    ) -> tuple[float, bool, dict[str, object] | None] | None:
+        captured_at = sample.captured_at
+        recovery = tracker.chain_recovery_trace
+        if any(action != PromptAction.ASSIST for action in offered):
+            if recovery is None or recovery.hud_returned:
+                tracker.chain_recovery_trace = ChainRecoveryTrace(captured_at)
+            else:
+                recovery.last_offer_at = captured_at
+            return None
+        if recovery is None or recovery.hud_returned:
+            return None
+        hud = None
+        if in_battle and sample.team_observation is not None and sample.team_observation[0] == captured_at:
+            hud = self.agent_context.trace_hud_fields(time.time())
+            reserves = hud.get('reserves')
+            if (hud.get('captured_at') != captured_at or not hud.get('front')
+                    or not isinstance(reserves, tuple) or not reserves or None in reserves):
+                hud = None
+        cleared = not recovery.cleared
+        recovery.cleared = True
+        recovery.hud_returned = hud is not None
+        return (recovery.last_offer_at, cleared, hud) if cleared or hud is not None else None
+
+    def _trace_chain_recovery(
+        self, sample: PromptSample, in_battle: bool, timing: PlayCoverCaptureTiming | None,
+        last_offer_at: float, cleared: bool, hud: dict[str, object] | None,
+    ) -> None:
+        now, captured_at = time.time(), sample.captured_at
+        fields = PromptTiming(now, last_offer_at, sample.team_observation).fields()
+        details = timing.fields if timing is not None else {}
+        if cleared:
+            trace_playcover(
+                'chain_offer_cleared', captured_at=captured_at, offer_expires_at=last_offer_at + PROMPT_MAX_AGE,
+                expired_by_clear=now - last_offer_at > PROMPT_MAX_AGE,
+                in_battle=in_battle, observation=sample.observation_status,
+                timer=details.get('chain_timer_result'), cards=details.get('chain_cards_result'), **fields,
+            )
+        if hud is not None:
+            trace_playcover(
+                'chain_hud_resumed', in_battle=True,
+                agent_publish_done_ms=details.get('agent_publish_done_ms'), **fields, **hud,
+            )
 
     def _check_playcover_agent_and_assist(
         self, screen: MatLike, captured_at: float, generation: int | None = None,

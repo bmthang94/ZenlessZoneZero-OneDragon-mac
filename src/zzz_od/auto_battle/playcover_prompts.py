@@ -141,6 +141,16 @@ class PromptExpired(Exception):
     """The queued click no longer agrees with the latest game observation."""
 
 
+@dataclass(slots=True)
+class ChainRecoveryTrace:
+    """Diagnostic state for the most recent selector, including its first returning HUD."""
+
+    last_offer_at: float
+    cleared: bool = False
+    hud_returned: bool = False
+    misses: set[tuple[bool, str]] = field(default_factory=set)
+
+
 class PlayCoverPrompts:
     def __init__(self) -> None:
         self.lock = threading.Lock()
@@ -149,6 +159,7 @@ class PlayCoverPrompts:
         self.absent_since: float | None = None
         self.offer: tuple[tuple[PromptAction, str], ...] = ()
         self.pending: tuple[str, float] | None = None
+        self.chain_recovery_trace: ChainRecoveryTrace | None = None
 
     def observe(self, sample: PromptSample) -> bool:
         """Keep duplicate protection through a short recognition dropout."""

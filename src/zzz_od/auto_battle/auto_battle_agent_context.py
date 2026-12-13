@@ -362,7 +362,7 @@ class _HudSample:
         }
         if front == 'phoenix':
             fields.update(radiance=self.radiance, pyre=self.pyre, ascension=self.ascension)
-        elif front == 'velina' and len(self.slots) > 1 and self.slots[1] == 'remielle':
+        elif front == 'remielle' or (front == 'velina' and len(self.slots) > 1 and self.slots[1] == 'remielle'):
             fields['radiance'] = self.radiance
         return fields
 
