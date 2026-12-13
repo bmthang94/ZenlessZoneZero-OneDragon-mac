@@ -28,10 +28,7 @@ class ResumeTests(unittest.TestCase):
             calls.append(command)
             return type('Result', (), {'returncode': sudo_status if len(calls) == 1 else send_status})()
 
-        with patch.object(resume.sys, 'platform', 'darwin'), patch.object(resume.os, 'geteuid', return_value=501), \
-             patch.object(resume.sys.stdin, 'isatty', return_value=True), \
-             patch.object(resume.sys.stdout, 'isatty', return_value=True), \
-             patch.dict(os.environ, {'ORCA_TERMINAL_HANDLE': 'term_sender', 'ORCA_CLI_COMMAND': 'orca'}), \
+        with patch.object(resume, 'preflight', return_value=('orca', 'term_sender')), \
              patch.object(resume.subprocess, 'run', side_effect=fake_run), contextlib.redirect_stderr(io.StringIO()):
             return resume.run(request), calls
 
@@ -40,6 +37,8 @@ class ResumeTests(unittest.TestCase):
         self.assertEqual(result, 0)
         self.assertEqual(calls[0], ['/usr/bin/sudo', '-v'])
         self.assertEqual(calls[1][calls[1].index('--to') + 1], self.target)
+        self.assertEqual(calls[1][calls[1].index('--environment') + 1], 'local')
+        self.assertEqual(calls[1][calls[1].index('--from') + 1], 'term_sender')
         self.assertIn('succeeded', calls[1][calls[1].index('--body') + 1])
 
     def test_failure_cancel_and_timeout_are_not_success(self) -> None:
@@ -94,11 +93,7 @@ class ResumeTests(unittest.TestCase):
                         clock.return_value = 4601
                     return type('Result', (), {'returncode': 0})()
 
-                with patch.object(resume.sys, 'platform', 'darwin'), \
-                     patch.object(resume.os, 'geteuid', return_value=501), \
-                     patch.object(resume.sys.stdin, 'isatty', return_value=True), \
-                     patch.object(resume.sys.stdout, 'isatty', return_value=True), \
-                     patch.dict(os.environ, {'ORCA_TERMINAL_HANDLE': 'term_sender'}), \
+                with patch.object(resume, 'preflight', return_value=('orca', 'term_sender')), \
                      patch.object(resume.subprocess, 'run', side_effect=authenticate), \
                      patch.object(resume.time, 'time', return_value=1000) as clock, \
                      contextlib.redirect_stderr(io.StringIO()):
@@ -107,6 +102,62 @@ class ResumeTests(unittest.TestCase):
 
         for scenario in ('cancelled', 'expired'):
             exercise(scenario)
+
+    def test_preflight_rejects_bad_identity_without_claiming(self) -> None:
+        request = resume.prepare(self.target)
+        good = {'ORCA_TERMINAL_HANDLE': 'term_sender', 'ORCA_TAB_ID': 'tab',
+                'ORCA_PANE_KEY': 'tab:pane', 'ORCA_CLI_COMMAND': 'orca'}
+        for change in ({'ORCA_TERMINAL_HANDLE': ''}, {'ORCA_TERMINAL_HANDLE': 'bad'},
+                       {'ORCA_PANE_KEY': 'wrong:pane'}, {'ORCA_AGENT_SESSION_ID': 'conflict'}):
+            env = dict(good, **change)
+            with self.subTest(change=change), patch.dict(os.environ, env, clear=True), \
+                 patch.object(resume.sys, 'platform', 'darwin'), \
+                 patch.object(resume.os, 'geteuid', return_value=501), \
+                 patch.object(resume.os, 'isatty', return_value=True), \
+                 patch.object(resume.os, 'ttyname', return_value='/dev/ttys004'), \
+                 patch.object(resume.os, 'tcgetpgrp', return_value=1), \
+                 patch.object(resume.os, 'getpgrp', return_value=1), self.assertRaises(ValueError):
+                resume.run(request)
+            self.assertFalse((request / 'claimed').exists())
+        self.assertEqual(self.execute(request)[0], 0)
+
+    def test_wrong_tty_can_retry_and_local_show_overrides_host(self) -> None:
+        request = resume.prepare(self.target)
+        env = {'ORCA_TERMINAL_HANDLE': 'term_sender', 'ORCA_TAB_ID': 'tab',
+               'ORCA_PANE_KEY': 'tab:pane', 'ORCA_CLI_COMMAND': 'orca',
+               'ORCA_ENVIRONMENT': 'remote', 'ORCA_PAIRING_CODE': 'remote'}
+        with patch.dict(os.environ, env, clear=True), patch.object(resume.sys, 'platform', 'darwin'), \
+             patch.object(resume.os, 'geteuid', return_value=501), \
+             patch.object(resume.os, 'isatty', return_value=False), self.assertRaises(ValueError):
+            resume.run(request)
+        self.assertFalse((request / 'claimed').exists())
+        with patch.dict(os.environ, env, clear=True), patch.object(resume.sys, 'platform', 'darwin'), \
+             patch.object(resume.os, 'geteuid', return_value=501), \
+             patch.object(resume.os, 'isatty', return_value=True), \
+             patch.object(resume.os, 'ttyname', return_value='/dev/ttys004'), \
+             patch.object(resume.os, 'tcgetpgrp', return_value=1), \
+             patch.object(resume.os, 'getpgrp', return_value=1), \
+             patch.object(resume.subprocess, 'run') as checked:
+            checked.return_value.returncode = 0
+            self.assertEqual(resume.preflight(), ('orca', 'term_sender'))
+            args = checked.call_args.args[0]
+            self.assertEqual(args[args.index('--environment') + 1], 'local')
+        self.assertEqual(self.execute(request)[0], 0)
+
+    def test_unrecognized_terminal_is_not_claimed(self) -> None:
+        request = resume.prepare(self.target)
+        env = {'ORCA_TERMINAL_HANDLE': 'term_missing', 'ORCA_TAB_ID': 'tab', 'ORCA_PANE_KEY': 'tab:pane'}
+        with patch.dict(os.environ, env, clear=True), patch.object(resume.sys, 'platform', 'darwin'), \
+             patch.object(resume.os, 'geteuid', return_value=501), \
+             patch.object(resume.os, 'isatty', return_value=True), \
+             patch.object(resume.os, 'ttyname', return_value='/dev/ttys004'), \
+             patch.object(resume.os, 'tcgetpgrp', return_value=1), \
+             patch.object(resume.os, 'getpgrp', return_value=1), \
+             patch.object(resume.subprocess, 'run') as checked:
+            checked.return_value.returncode = 1
+            with self.assertRaises(ValueError):
+                resume.run(request)
+        self.assertFalse((request / 'claimed').exists())
 
     def test_dispatch_and_terminal_targets(self) -> None:
         for target in ('term_abc123', 'dispatch:ctx_abc123'):

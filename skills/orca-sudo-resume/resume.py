@@ -43,12 +43,37 @@ def claim(directory: Path) -> dict:
     return request
 
 
-def run(directory: Path) -> int:
-    request = claim(directory)
-    if sys.platform != 'darwin' or os.geteuid() == 0 or not sys.stdin.isatty() or not sys.stdout.isatty():
+def preflight() -> tuple[str, str]:
+    if sys.platform != 'darwin' or os.geteuid() == 0:
         raise ValueError('Run as the local macOS user in a visible interactive terminal')
-    if not os.environ.get('ORCA_TERMINAL_HANDLE'):
-        raise ValueError('Run in an Orca terminal with a sender handle')
+    try:
+        if (not all(os.isatty(fd) for fd in (0, 1, 2))
+                or len({os.ttyname(fd) for fd in (0, 1, 2)}) != 1
+                or os.tcgetpgrp(0) != os.getpgrp()):
+            raise ValueError('Run in the foreground of one interactive terminal')
+    except OSError as exc:
+        raise ValueError('Could not verify the interactive terminal') from exc
+    sender = os.environ.get('ORCA_TERMINAL_HANDLE', '')
+    pane = os.environ.get('ORCA_PANE_KEY', '')
+    tab = os.environ.get('ORCA_TAB_ID', '')
+    if not re.fullmatch(r'term_[A-Za-z0-9_-]+', sender) or not tab or not pane.startswith(f'{tab}:'):
+        raise ValueError('Missing or invalid Orca shell identity')
+    if any(os.environ.get(name) for name in (
+        'ORCA_AGENT_SESSION_ID', 'ORCA_AGENT_SESSION_SPAWN_TOKEN', 'ORCA_STRUCTURED_SESSION'
+    )):
+        raise ValueError('Conflicting Orca agent session identity; use an ordinary shell')
+    command = os.environ.get('ORCA_CLI_COMMAND') or 'orca'
+    checked = subprocess.run([command, 'terminal', 'show', '--terminal', sender,
+                              '--environment', 'local', '--json'],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+    if checked.returncode:
+        raise ValueError('Orca did not recognize the local sender terminal')
+    return command, sender
+
+
+def run(directory: Path) -> int:
+    command, sender = preflight()
+    request = claim(directory)
     try:
         result = subprocess.run(['/usr/bin/sudo', '-v'], check=False).returncode
     except KeyboardInterrupt:
@@ -61,8 +86,8 @@ def run(directory: Path) -> int:
             'This is only an authentication result. Verify the current session, task, authorization, '
             'desktop ownership, processes and HID readiness before continuing. '
             'Do not start the game or send input based on this message alone.')
-    command = os.environ.get('ORCA_CLI_COMMAND') or 'orca'
-    sent = subprocess.run([command, 'orchestration', 'send', '--to', request['target'],
+    sent = subprocess.run([command, 'orchestration', 'send', '--environment', 'local',
+                           '--from', sender, '--to', request['target'],
                            '--type', 'handoff', '--subject', 'Sudo authentication result',
                            '--body', body, '--json'], check=False)
     if sent.returncode:
