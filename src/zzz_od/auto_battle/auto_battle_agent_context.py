@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import threading
+import time
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import cv2
@@ -19,6 +21,7 @@ from one_dragon.utils.i18_utils import gt
 from one_dragon.utils.log_utils import log
 from zzz_od.auto_battle.agent_state import agent_state_checker
 from zzz_od.auto_battle.auto_battle_state import BattleStateEnum
+from zzz_od.controller.button_dispatch import playcover_trace_enabled, trace_playcover
 from zzz_od.game_data.agent import (
     Agent,
     AgentEnum,
@@ -309,11 +312,30 @@ class CheckAgentState:
         self.pos: int = pos
 
 
+@dataclass(frozen=True, slots=True)
+class _HudSample:
+    captured_at: float
+    slots: tuple[str | None, ...]
+    voidflare: int | None
+    windbloom: int | None
+
+    def fields(self, now: float) -> dict[str, object]:
+        return {
+            'captured_at': self.captured_at,
+            'age_ms': round((now - self.captured_at) * 1000),
+            'front': self.slots[0] if self.slots else None,
+            'reserves': self.slots[1:],
+            'voidflare': self.voidflare,
+            'windbloom': self.windbloom,
+        }
+
+
 class AutoBattleAgentContext:
 
     def __init__(self, ctx: ZContext):
         self.ctx: ZContext = ctx
         self.team_info: TeamInfo = TeamInfo()
+        self._trace_hud_sample: _HudSample | None = None
 
         # 识别锁 保证每种类型只有1实例在进行识别
         self._check_agent_lock = threading.Lock()
@@ -361,6 +383,7 @@ class AutoBattleAgentContext:
         自动战斗前的初始化
         """
         self.team_info: TeamInfo = TeamInfo()
+        self._trace_hud_sample = None
         # 上一次识别的时间
         self._last_check_agent_time: float = 0
 
@@ -421,11 +444,40 @@ class AutoBattleAgentContext:
                 for i in other_state_list:
                     update_state_record_list.append(i)
 
+                if playcover_trace_enabled() and self.ctx.is_playcover_touch_ui is True:
+                    self._record_trace_hud(screen_agent_list, other_state_list, screenshot_time)
+
             self.ctx.auto_battle_context.state_record_service.batch_update_states(update_state_record_list)
         except Exception:
             log.error(gt('识别画面角色失败', model='log'), exc_info=True)
         finally:
             self._check_agent_lock.release()
+
+    def _record_trace_hud(
+        self, agents: list[tuple[Agent | None, str | None]], readings: list[StateRecord],
+        captured_at: float,
+    ) -> None:
+        values = {record.state_name: record.value for record in readings}
+        sample = _HudSample(
+            captured_at, tuple(agent.agent_id if agent is not None else None for agent, _ in agents),
+            values.get('蕾米埃尔-虚曜'), values.get('维琳娜-风华'),
+        )
+        previous, self._trace_hud_sample = self._trace_hud_sample, sample
+        if (previous is None
+                or sample.slots != previous.slots
+                or sample.voidflare != previous.voidflare
+                or sample.windbloom != previous.windbloom
+                or self.team_info.first_frame_after_switch == captured_at):
+            trace_playcover('hud_observed', **sample.fields(time.time()))
+
+    def trace_hud_fields(self, now: float) -> dict[str, object]:
+        sample = self._trace_hud_sample
+        team = self.team_info
+        target = team.predicted_front if team.switched_at >= team.observed_at else None
+        return {
+            **(sample.fields(now) if sample is not None else {'captured_at': None}),
+            'pending_target': target.agent_id if target is not None else None,
+        }
 
     def _normalize_playcover_hud(self, screen: MatLike) -> MatLike:
         """

@@ -6,6 +6,7 @@ import time
 import pyautogui
 from cv2.typing import MatLike
 
+from one_dragon.base.controller.macos_vhid import observe_mouse_input
 from one_dragon.base.controller.pc_button.keyboard_mouse_controller import (
     KeyboardMouseController,
 )
@@ -18,6 +19,7 @@ from zzz_od.controller.button_dispatch import (
     ButtonDispatch,
     check_dispatch,
     check_release,
+    trace_playcover,
 )
 from zzz_od.screen_area.screen_normal_world import ScreenNormalWorldEnum
 
@@ -72,6 +74,7 @@ class ZPcController(PcControllerBase):
         self._touch_vec: Point = Point(0, 0)
         self._touch_owner: str | None = None
         self._touch_dispatch: ButtonDispatch | None = None
+        self._traced_hold: tuple[int, float] | None = None
         self._touch_lock: threading.RLock = threading.RLock()
         self._touch_generation: int = 0
         self._touch_move_tokens: dict[str, object] = {}
@@ -307,7 +310,24 @@ class ZPcController(PcControllerBase):
         with self._touch_lock:
             dispatch = check_dispatch()
             if press:
-                if self._touch_held or not self.touch_down(pos):
+                trace_id = dispatch.trace_id if dispatch is not None else None
+                if self._touch_held:
+                    if trace_id is not None:
+                        trace_playcover('press_result', input_id=trace_id, outcome='touch_busy')
+                    return
+                if trace_id is None:
+                    pressed = self.touch_down(pos)
+                else:
+                    with observe_mouse_input(check_dispatch) as submission:
+                        pressed = self.touch_down(pos)
+                    returned_at = time.time()
+                    trace_playcover(
+                        'press_result', input_id=trace_id, pressed=pressed,
+                        submitted_at=submission.submitted_at, returned_at=returned_at,
+                    )
+                    if pressed:
+                        self._traced_hold = (trace_id, submission.submitted_at or returned_at)
+                if not pressed:
                     return
                 self._touch_owner = owner
                 self._touch_dispatch = dispatch
@@ -335,13 +355,30 @@ class ZPcController(PcControllerBase):
     def touch_up(self) -> None:
         """抬起触点并清除对应动作状态。"""
         with self._touch_lock:
+            traced_hold, self._traced_hold = self._traced_hold, None
             self._touch_owner = None
             self._touch_move_actions.clear()
             self._touch_move_tokens.clear()
             self._touch_vec = Point(0, 0)
             self._touch_generation += 1
+            release_at = time.time() if traced_hold is not None else 0.0
             try:
                 PcControllerBase.touch_up(self)
+            except Exception as exc:
+                if traced_hold is not None:
+                    trace_playcover(
+                        'release_result', input_id=traced_hold[0], outcome='failed',
+                        requested_at=release_at, error=type(exc).__name__,
+                    )
+                raise
+            else:
+                if traced_hold is not None:
+                    returned_at = time.time()
+                    trace_playcover(
+                        'release_result', input_id=traced_hold[0], outcome='returned',
+                        requested_at=release_at, returned_at=returned_at,
+                        held_seconds=round(release_at - traced_hold[1], 3),
+                    )
             finally:
                 self._touch_dispatch = None
 

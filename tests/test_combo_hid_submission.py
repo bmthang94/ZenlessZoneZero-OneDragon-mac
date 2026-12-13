@@ -8,6 +8,7 @@ from threading import Event, Lock
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
+import numpy as np
 import pytest
 from test_combo_switch_confirmation import (
     AGENTS,
@@ -23,6 +24,7 @@ from test_combo_touch_cancel import TARGET, Gate, prepare_mouse
 
 from one_dragon.base.conditional_operation.operation_def import OperationDef
 from one_dragon.base.conditional_operation.operation_executor import OperationExecutor
+from one_dragon.base.conditional_operation.state_recorder import StateRecord
 from one_dragon.base.controller import macos_vhid, pc_controller_base
 from one_dragon.base.controller.macos_vhid import MacVirtualHIDMouse
 from zzz_od.application.battle_assistant.combo_editor.model import Step
@@ -204,7 +206,9 @@ def test_unacknowledged_write_does_not_commit_the_switch(
     trace: Trace,
     monkeypatch: pytest.MonkeyPatch,
     response: str,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
+    monkeypatch.setenv('OD_PLAYCOVER_TRACE', '1')
     op = editor(trace)
     initial = frame(trace)
     pipe = Pipe(trace, monkeypatch)
@@ -215,6 +219,11 @@ def test_unacknowledged_write_does_not_commit_the_switch(
     pipe.response = 'OK'
     assert match(op, 'remielle').run_async().result(timeout=2)
     assert pipe.writes == ['click 1 100'] * 2
+    outcomes = [line for line in caplog.messages if line.startswith('PlayCover trace next_result ')]
+    assert len(outcomes) == 2
+    assert "outcome='write_unconfirmed'" in outcomes[0]
+    assert 'submitted_at=None' in outcomes[0] and 'write_attempted_at=None' not in outcomes[0]
+    assert "outcome='acknowledged'" in outcomes[1] and 'submitted_at=None' not in outcomes[1]
     assert op.normal_scene.match_execution(time.time()) is None
 
 
@@ -223,7 +232,9 @@ def test_cancel_while_waiting_for_the_command_lock(
     trace: Trace,
     monkeypatch: pytest.MonkeyPatch,
     hold: bool,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
+    monkeypatch.setenv('OD_PLAYCOVER_TRACE', '1')
     op = editor(trace)
     initial = frame(trace)
     pipe = Pipe(trace, monkeypatch)
@@ -242,6 +253,9 @@ def test_cancel_while_waiting_for_the_command_lock(
         worker.result(timeout=2)
     assert not task.result(timeout=2)
     assert pipe.writes == []
+    assert any(line.startswith('PlayCover trace input_cancelled ') for line in caplog.messages)
+    assert not any(line.startswith(('PlayCover trace next_result ', 'PlayCover trace press_result '))
+                   for line in caplog.messages)
     unchanged(trace, initial)
     assert not trace.controller._touch_held
     assert match(op, 'remielle').run_async().result(timeout=2)
@@ -251,7 +265,9 @@ def test_cancel_while_waiting_for_the_command_lock(
 def test_consecutive_switches_keep_separate_submission_times(
     trace: Trace,
     monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
+    monkeypatch.setenv('OD_PLAYCOVER_TRACE', '1')
     op = editor(trace, entry=[Step('switch_next'), Step('switch_next')])
     frame(trace)
     pipe = Pipe(trace, monkeypatch)
@@ -263,6 +279,11 @@ def test_consecutive_switches_keep_separate_submission_times(
     pipe.on_ack = after_first_write
     assert match(op, 'remielle').run_async().result(timeout=2)
     assert pipe.writes == ['click 1 100'] * 2
+    next_results = [
+        message for message in caplog.messages
+        if message.startswith('PlayCover trace next_result ')
+    ]
+    assert len(next_results) == 2
     assert op.state_record_service.last_touch_at > observed[0]
     assert op.normal_scene.match_execution(time.time()) is None
     frame(trace, 2)
@@ -272,7 +293,9 @@ def test_consecutive_switches_keep_separate_submission_times(
 def test_stop_after_press_does_not_cancel_release(
     trace: Trace,
     monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
+    monkeypatch.setenv('OD_PLAYCOVER_TRACE', '1')
     pipe = Pipe(trace, monkeypatch)
     run = switch(trace, f'{BASIC}-按下')
     gate = Gate()
@@ -294,12 +317,113 @@ def test_stop_after_press_does_not_cancel_release(
     assert not task.result(timeout=2)
     assert pipe.writes == ['press 1 0', 'release 1 0']
     assert not trace.controller._touch_held
+    assert any(line.startswith('PlayCover trace input_stop_requested ') for line in caplog.messages)
+    assert any(line.startswith('PlayCover trace release_result ') and "outcome='returned'" in line
+               for line in caplog.messages)
+
+
+def test_playcover_trace_records_real_matches_hud_and_timed_holds(
+    trace: Trace, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    monkeypatch.setenv('OD_PLAYCOVER_TRACE', '1')
+    trace.battle.ctx.is_playcover_touch_ui = True
+    op = editor(trace, entry=[Step('basic', 2.0), Step('special', 2.0), Step('switch_next')])
+    pipe = Pipe(trace, monkeypatch)
+    context = trace.battle.agent_context
+    monkeypatch.setattr(context, '_normalize_playcover_hud', lambda screen: screen)
+    monkeypatch.setattr(context, '_check_agent_interval', 0)
+    image = np.zeros((16, 16, 3), dtype=np.uint8)
+
+    def observe(slot: int, voidflare: int | None, windbloom: int | None) -> None:
+        now = time.time()
+        agents = [(AGENTS[name], None) for name in TEAM[slot:] + TEAM[:slot]]
+        gauges = [
+            StateRecord(name, now, value) for name, value in (
+                ('蕾米埃尔-虚曜', voidflare), ('维琳娜-风华', windbloom),
+            ) if value is not None
+        ]
+        monkeypatch.setattr(context, '_check_agent_in_parallel', lambda _: agents)
+        monkeypatch.setattr(
+            context, '_check_all_agent_state', lambda *_: ([], [], [], gauges),
+        )
+        context.check_agent_related(image, now)
+
+    observe(0, 3, None)
+    observe(0, 3, None)
+    now = time.time()
+    info = op.normal_scene.match_execution(now)
+    assert info is not None and 'remielle' in info.expr_display
+    with op._task_lock:
+        battle = op._start_task(info, id(op.normal_scene), now)
+    assert battle.result(timeout=8)
+
+    observe(1, 0, 92)
+    assert switch(trace, NEXT).run_async().result(timeout=3)
+    observe(2, None, 95)
+    fan = trace.battle.atomic_op_factory.get_atomic_op(
+        OperationDef({'op_name': BASIC, 'way': '按下', 'press': 2.5}),
+    )
+    assert OperationExecutor([fan], time.time()).run_async().result(timeout=5)
+
+    assert pipe.writes == [
+        'press 1 0', 'release 1 0', 'press 1 0', 'release 1 0',
+        'click 1 100', 'click 1 100', 'press 1 0', 'release 1 0',
+    ]
+    messages = caplog.messages
+    hud = [line for line in messages if line.startswith('PlayCover trace hud_observed ')]
+    assert len(hud) == 3
+    assert "front='remielle'" in hud[0] and 'voidflare=3 windbloom=None' in hud[0]
+    assert "front='phoenix'" in hud[1] and 'voidflare=0 windbloom=92' in hud[1]
+    assert "front='velina'" in hud[2] and 'voidflare=None windbloom=95' in hud[2]
+    assert "reserves=('velina', 'remielle')" in hud[1]
+    rules = [line for line in messages if line.startswith('PlayCover trace rule_matched ')]
+    assert len(rules) == 1 and 'age_ms=' in rules[0] and 'operations=' in rules[0]
+
+    requests = [line for line in messages if line.startswith('PlayCover trace input_request ')
+                and "mode='press'" in line]
+    presses = [line for line in messages if line.startswith('PlayCover trace press_result ')]
+    releases = [line for line in messages if line.startswith('PlayCover trace release_result ')]
+    assert len(requests) == len(presses) == len(releases) == 3
+    for requested, pressed, released, duration in zip(
+        requests, presses, releases, (2.0, 2.0, 2.5), strict=True,
+    ):
+        token = requested.split()[3]
+        assert token.startswith('input_id=') and token in pressed and token in released
+        assert requested.endswith(f'hold_seconds={duration}')
+        assert 'pressed=True' in pressed and 'submitted_at=None' not in pressed
+        assert float(released.split(' held_seconds=')[1]) >= duration - 0.02
+    assert sum(line.startswith('PlayCover trace next_result ') for line in messages) == 2
+
+
+def test_trace_reports_release_failure(
+    trace: Trace, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    monkeypatch.setenv('OD_PLAYCOVER_TRACE', '1')
+    pipe = Pipe(trace, monkeypatch)
+
+    def reject_release() -> None:
+        pipe.response = 'ERROR release rejected'
+
+    def accept_press() -> None:
+        pipe.on_ack = reject_release
+
+    pipe.on_ack = accept_press
+    hold = trace.battle.atomic_op_factory.get_atomic_op(
+        OperationDef({'op_name': BASIC, 'way': '按下', 'press': 0.01}),
+    )
+    future = OperationExecutor([hold], time.time()).run_async()
+    assert future.exception(timeout=3) is not None
+    assert pipe.writes == ['press 1 0', 'release 1 0']
+    assert any(line.startswith('PlayCover trace release_result ') and "outcome='failed'" in line
+               for line in caplog.messages)
 
 
 def test_ack_after_a_session_reset_cannot_commit_the_old_switch(
     trace: Trace,
     monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
+    monkeypatch.delenv('OD_PLAYCOVER_TRACE', raising=False)
     op = editor(trace)
     initial = frame(trace)
     pipe = Pipe(trace, monkeypatch)
@@ -314,3 +438,4 @@ def test_ack_after_a_session_reset_cannot_commit_the_old_switch(
     assert pipe.writes == ['click 1 100']
     unchanged(trace, initial)
     assert service.last_touch_at == -1
+    assert not any(line.startswith('PlayCover trace ') for line in caplog.messages)

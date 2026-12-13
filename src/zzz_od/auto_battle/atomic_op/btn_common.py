@@ -10,7 +10,11 @@ from typing import TYPE_CHECKING, ClassVar
 from one_dragon.base.conditional_operation.atomic_op import AtomicOp
 from one_dragon.base.conditional_operation.operation_def import OperationDef
 from zzz_od.auto_battle.auto_battle_state import BattleStateEnum
-from zzz_od.controller.button_dispatch import ButtonDispatch
+from zzz_od.controller.button_dispatch import (
+    ButtonDispatch,
+    playcover_trace_enabled,
+    trace_playcover,
+)
 
 if TYPE_CHECKING:
     from zzz_od.auto_battle.auto_battle_context import AutoBattleContext
@@ -61,6 +65,11 @@ class AtomicBtnCommon(AtomicOp):
         self._update_lock: threading.Lock = threading.Lock()
         self._held: bool = False
         self._method: Callable[[bool, float, bool], None] = None
+        self._trace_button: bool = op_name in (
+            BattleStateEnum.BTN_SWITCH_NORMAL_ATTACK.value,
+            BattleStateEnum.BTN_SWITCH_SPECIAL_ATTACK.value,
+            BattleStateEnum.BTN_SWITCH_NEXT.value,
+        )
         if op_name == BattleStateEnum.BTN_DODGE.value:
             self._method = self.ctx.dodge
         elif op_name == BattleStateEnum.BTN_SWITCH_NEXT.value:
@@ -123,6 +132,11 @@ class AtomicBtnCommon(AtomicOp):
                 self._held = self.is_press
 
             # Timed presses block here. Stop must be able to release them.
+            if (self._trace_button and not self.is_release and playcover_trace_enabled()
+                    and getattr(self.ctx.ctx.controller, 'touch_ui_enabled', False) is True):
+                self._dispatch.trace_request(
+                    self.op_name, self.press_time, 'press' if self.is_press else 'tap',
+                )
             with self._dispatch.bind():
                 self._method(
                     press=self.is_press,
@@ -146,8 +160,11 @@ class AtomicBtnCommon(AtomicOp):
     def signal_stop(self) -> None:
         """Cancel a queued or preparing input without waiting for controller cleanup."""
         with self._update_lock:
+            trace_id = self._dispatch.trace_id if not self._dispatch.cancelled.is_set() else None
             self._dispatch.cancelled.set()
             self._status = BtnRunStatus.STOP
+        if trace_id is not None:
+            trace_playcover('input_stop_requested', input_id=trace_id)
 
     def stop(self) -> None:
         self.signal_stop()

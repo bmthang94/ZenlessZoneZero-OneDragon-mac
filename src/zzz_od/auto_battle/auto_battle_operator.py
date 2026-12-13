@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import os
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from threading import Event, Lock
 from typing import TYPE_CHECKING, Any
 
@@ -18,8 +18,10 @@ from zzz_od.auto_battle.atomic_op.conditional_step import AtomicConditionalStep
 from zzz_od.auto_battle.atomic_op.turn import AtomicTurn
 from zzz_od.auto_battle.auto_battle_state import BattleStateEnum
 from zzz_od.context.zzz_context import ZContext
+from zzz_od.controller.button_dispatch import playcover_trace_enabled, trace_playcover
 
 if TYPE_CHECKING:
+    from one_dragon.base.conditional_operation.execution_info import ExecutionInfo
     from zzz_od.auto_battle.auto_battle_context import AutoBattleContext
 
 _auto_battle_operator_executor = ThreadPoolExecutor(thread_name_prefix='_auto_battle_operator_executor', max_workers=2)
@@ -143,6 +145,18 @@ class AutoBattleOperator(ConditionalOperator):
         super().build()
         if self._guard_states:
             self.usage_states.update(self._guard_states)
+
+    def _start_task(
+        self, info: ExecutionInfo, scene_id: int, trigger_time: float,
+    ) -> Future[bool]:
+        if playcover_trace_enabled() and getattr(self.ctx.ctx, 'is_playcover_touch_ui', False) is True:
+            trace_playcover(
+                'rule_matched', matched_at=trigger_time, trigger=info.trigger or 'routine',
+                rule=info.expr_display[:360],
+                operations=tuple(op.op_name[:80] for op in info.op_list[:12]),
+                **self.ctx.agent_context.trace_hud_fields(time.time()),
+            )
+        return super()._start_task(info, scene_id, trigger_time)
 
     def get_atomic_op(self, op_def: OperationDef) -> AtomicOp:
         """

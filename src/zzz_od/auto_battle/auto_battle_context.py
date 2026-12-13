@@ -33,7 +33,11 @@ from zzz_od.auto_battle.auto_battle_state_record_service import (
     AutoBattleStateRecordService,
 )
 from zzz_od.auto_battle.auto_battle_target_context import AutoBattleTargetContext
-from zzz_od.controller.button_dispatch import check_dispatch
+from zzz_od.controller.button_dispatch import (
+    check_dispatch,
+    current_input_trace_id,
+    trace_playcover,
+)
 from zzz_od.game_data.agent import Agent, AgentEnum
 
 if TYPE_CHECKING:
@@ -415,9 +419,32 @@ class AutoBattleContext:
             started = time.time()
             order = team.next_agent_order()
 
-        # Cancellation can raise here. Neither it nor a rejected touch commits a switch.
-        with observe_mouse_input(check_dispatch) as submission:
+        input_id = current_input_trace_id()
+        write_attempted_at = None
+
+        def before_traced_write() -> None:
+            nonlocal write_attempted_at
+            check_dispatch()
+            write_attempted_at = time.time()
+
+        # The submission timestamp may be absent when the helper errors after a write.
+        # Keep the existing last-moment cancellation check on both paths.
+        with observe_mouse_input(before_traced_write if input_id is not None else check_dispatch) as submission:
             result = self.ctx.controller.switch_next(press=press, press_time=press_time, release=False)
+        if input_id is not None:
+            target = order[0].agent if order else None
+            outcome = (
+                'acknowledged' if result is True and submission.submitted_at is not None else
+                'controller_success' if result is True else
+                'write_unconfirmed' if write_attempted_at is not None else
+                'rejected' if result is False else 'unknown'
+            )
+            trace_playcover(
+                'next_result', input_id=input_id, outcome=outcome,
+                requested_at=started, submitted_at=submission.submitted_at,
+                write_attempted_at=write_attempted_at,
+                predicted_target=target.agent_id if target is not None else None,
+            )
         if result is False:
             return False
         # Keep the original attempt time for session ownership and keyboard prediction.
@@ -425,6 +452,8 @@ class AutoBattleContext:
         service = self.state_record_service
         with service.session_lock:
             if team is not self.agent_context.team_info or started < service.started_at:
+                if input_id is not None:
+                    trace_playcover('next_state_discarded', input_id=input_id, reason='session_changed')
                 return False
             records = self.agent_context.finish_next_input(
                 cutoff, order, touch=result is True, check_agent=check_agent,
