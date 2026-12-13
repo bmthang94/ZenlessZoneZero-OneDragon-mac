@@ -344,18 +344,25 @@ class _HudSample:
     windbloom: int | None
     special_detected: bool | None
     special_published: bool | None
+    radiance: int | None = None
+    pyre: int | None = None
+    ascension: int | None = None
 
     def fields(self, now: float) -> dict[str, object]:
-        return {
+        front = self.slots[0] if self.slots else None
+        fields = {
             'captured_at': self.captured_at,
             'age_ms': round((now - self.captured_at) * 1000),
-            'front': self.slots[0] if self.slots else None,
+            'front': front,
             'reserves': self.slots[1:],
             'voidflare': self.voidflare,
             'windbloom': self.windbloom,
             'special_detected': self.special_detected,
             'special_published': self.special_published,
         }
+        if front == 'phoenix':
+            fields.update(radiance=self.radiance, pyre=self.pyre, ascension=self.ascension)
+        return fields
 
 
 class AutoBattleAgentContext:
@@ -606,6 +613,7 @@ class AutoBattleAgentContext:
             captured_at, tuple(agent.agent_id if agent is not None else None for agent, _ in agents),
             values.get('蕾米埃尔-虚曜'), values.get('维琳娜-风华'),
             special_detected, special_published,
+            radiance=values.get('蕾米埃尔-浮晖'), pyre=values.get('菲欧妮-燔焰'), ascension=values.get('菲欧妮-升变'),
         )
         previous, self._trace_hud_sample = self._trace_hud_sample, sample
         if (previous is None
@@ -815,6 +823,9 @@ class AutoBattleAgentContext:
             if trace is not None:
                 trace.fields['route'] = 'playcover'
             value = agent_state_checker.check_playcover_front_special(self.ctx, screen, trace)
+        elif (self.ctx.is_playcover_touch_ui is True and state.template_id == 'remielle_voidflare'
+              and to_check.total == 3 and to_check.pos == 3):
+            value = agent_state_checker.check_playcover_reserve_voidflare(self.ctx, screen, state)
         else:
             if trace is not None:
                 trace.fields['route'] = 'desktop'

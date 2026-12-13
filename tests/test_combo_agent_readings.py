@@ -12,6 +12,7 @@ import cv2
 import numpy as np
 import pytest
 
+from one_dragon.base.conditional_operation.state_recorder import StateRecord
 from one_dragon.base.geometry.rectangle import Rect
 from one_dragon.base.screen.template_loader import TemplateLoader
 from one_dragon.utils import os_utils
@@ -28,7 +29,6 @@ from zzz_od.game_data.agent import AgentEnum, CommonAgentStateEnum
 if TYPE_CHECKING:
     from cv2.typing import MatLike
 
-    from one_dragon.base.conditional_operation.state_recorder import StateRecord
     from zzz_od.context.zzz_context import ZContext
     from zzz_od.game_data.agent import AgentStateDef
 
@@ -177,6 +177,77 @@ def templates(tmp_path: Path, battle: AutoBattleContext) -> TemplateLoader:
     for path in ('assets/template/agent_state', 'assets/template/battle/btn_special_attack_playcover'):
         shutil.copytree(Path(__file__).resolve().parents[1] / path, tmp_path / path)
     return battle.ctx.template_loader
+
+
+@pytest.mark.parametrize('palette', [(152, 148, 246), (146, 119, 230), (150, 60, 252)])
+@pytest.mark.parametrize('lit_count', [0, 1, 2, 3])
+def test_playcover_reserve_voidflare_counts_only_filled_pips(
+    battle: AutoBattleContext, templates: TemplateLoader, palette: tuple[int, int, int], lit_count: int,
+) -> None:
+    battle.ctx.is_playcover_touch_ui = True
+    state = next(state for state in AgentEnum.REMIELLE.value.state_list if state.template_id == 'remielle_voidflare')
+    template = templates.get_template('agent_state', 'remielle_voidflare_3_3')
+    screen = np.zeros((1080, 1920, 3), dtype=np.uint8)
+    bright = cv2.cvtColor(np.asarray([[palette]], dtype=np.uint8), cv2.COLOR_HSV2RGB)[0, 0]
+    gray_blue = cv2.cvtColor(np.asarray([[(110, 26, 220)]], dtype=np.uint8), cv2.COLOR_HSV2RGB)[0, 0]
+    for index, (start, end) in enumerate(zip(template.point_list[::2], template.point_list[1::2], strict=True)):
+        screen[start.y:end.y + 1, start.x:end.x + 1] = bright if index < lit_count else gray_blue
+        screen[end.y, end.x] = bright  # One matching pixel is insufficient on its own.
+    screen[103:107, 780:783] = bright  # Reflections between the configured pips do not count.
+
+    reading = battle.agent_context._check_agent_state(screen, 100, agents.CheckAgentState(state, 3, 3))
+    assert reading is not None and reading.value == lit_count and reading.trigger_time == 100
+
+
+@pytest.mark.parametrize(('playcover', 'slot'), [(False, 3), (True, 1), (True, 2)])
+def test_reserve_voidflare_palette_is_scoped_to_playcover_third_slot(
+    battle: AutoBattleContext, templates: TemplateLoader, playcover: bool, slot: int,
+) -> None:
+    battle.ctx.is_playcover_touch_ui = playcover
+    state = next(state for state in AgentEnum.REMIELLE.value.state_list if state.template_id == 'remielle_voidflare')
+    for hsv, expected in (((152, 148, 246), 0), ((150, 60, 252), 1)):
+        screen = np.zeros((1080, 1920, 3), dtype=np.uint8)
+        start, end, *_ = templates.get_template('agent_state', f'remielle_voidflare_3_{slot}').point_list
+        screen[start.y:end.y, start.x:end.x] = cv2.cvtColor(np.asarray([[hsv]], dtype=np.uint8), cv2.COLOR_HSV2RGB)[0, 0]
+        reading = battle.agent_context._check_agent_state(screen, 100, agents.CheckAgentState(state, 3, slot))
+        assert reading is not None and reading.value == expected
+
+
+def test_missing_playcover_reserve_voidflare_template_publishes_no_reading(battle: AutoBattleContext) -> None:
+    battle.ctx.is_playcover_touch_ui = True
+    state = next(state for state in AgentEnum.REMIELLE.value.state_list if state.template_id == 'remielle_voidflare')
+    reading = battle.agent_context._check_agent_state(
+        np.zeros((1080, 1920, 3), dtype=np.uint8), 100, agents.CheckAgentState(state, 3, 3),
+    )
+    assert reading is None
+
+
+def test_phoenix_trace_includes_the_current_entry_resources_when_enabled(
+    battle: AutoBattleContext, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    context = battle.agent_context
+    battle.ctx.is_playcover_touch_ui = True
+    monkeypatch.setattr(context, '_check_agent_in_parallel', lambda _: TEAM)
+
+    def read(_screen: MatLike, captured_at: float, *_: object) -> tuple[list, list, list, list[StateRecord]]:
+        return [], [], [], [
+            StateRecord('蕾米埃尔-虚曜', captured_at, 1),
+            StateRecord('蕾米埃尔-浮晖', captured_at, 0),
+            StateRecord('菲欧妮-燔焰', captured_at, 112),
+        ]
+
+    monkeypatch.setattr(context, '_check_all_agent_state', read)
+    screen = np.zeros((1, 1, 3), dtype=np.uint8)
+    monkeypatch.delenv('OD_PLAYCOVER_TRACE', raising=False)
+    context.check_agent_related(screen, 100)
+    assert context.trace_hud_fields(100)['captured_at'] is None
+    monkeypatch.setenv('OD_PLAYCOVER_TRACE', '1')
+    context.check_agent_related(screen, 101)
+    trace = context.trace_hud_fields(101.25)
+    assert (trace['age_ms'], trace['voidflare'], trace['radiance'], trace['pyre'], trace['ascension']) == (
+        250, 1, 0, 112, None,
+    )
+    assert 'radiance=0 pyre=112 ascension=None' in caplog.text
 
 
 @pytest.mark.filterwarnings('error::RuntimeWarning')
