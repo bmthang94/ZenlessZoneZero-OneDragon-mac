@@ -8,6 +8,7 @@ import time
 from collections.abc import Callable
 from contextlib import suppress
 from pathlib import Path
+from time import perf_counter_ns
 from typing import TYPE_CHECKING, TypeVar
 
 import cv2
@@ -96,18 +97,18 @@ class PilScreencapper(ScreencapperBase):
 
         screenshot = None
         if trace:
-            waiting_ns = time.perf_counter_ns()
+            waiting_ns = perf_counter_ns()
         with self._capture_lock:
             if trace:
-                native_start_ns = time.perf_counter_ns()
+                native_start_ns = perf_counter_ns()
             try:
                 image_ref = self._capture_screen_kit(window_id, outer)
                 if trace:
-                    native_done_ns = time.perf_counter_ns()
+                    native_done_ns = perf_counter_ns()
                 if image_ref is not None:
                     screenshot = self._mac_image_to_rgb(image_ref, rect, outer)
                     if trace:
-                        rgb_done_ns = time.perf_counter_ns()
+                        rgb_done_ns = perf_counter_ns()
                     if screenshot is None:
                         raise RuntimeError('Could not convert the ScreenCaptureKit image')
             except Exception:
