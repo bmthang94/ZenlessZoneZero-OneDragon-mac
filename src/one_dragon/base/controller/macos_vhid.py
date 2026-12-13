@@ -18,14 +18,17 @@ class MouseSubmission:
 
     check: Callable[[], object]
     submitted_at: float | None = None
+    prepare: Callable[[], None] | None = None
 
 
 _submission: ContextVar[MouseSubmission | None] = ContextVar('mouse_submission', default=None)
 
 
 @contextmanager
-def observe_mouse_input(check: Callable[[], object]) -> Iterator[MouseSubmission]:
-    submission = MouseSubmission(check)
+def observe_mouse_input(
+    check: Callable[[], object], *, prepare: Callable[[], None] | None = None,
+) -> Iterator[MouseSubmission]:
+    submission = MouseSubmission(check, prepare=prepare)
     token = _submission.set(submission)
     try:
         yield submission
@@ -294,6 +297,8 @@ class MacVirtualHIDMouse:
             if submission is not None:
                 # Preparation and lock contention can both outlast the action.
                 submission.submitted_at = None
+                if submission.prepare is not None:
+                    submission.prepare()
                 submission.check()
                 submitted_at = time.time()
             self._process.stdin.write(

@@ -6,7 +6,7 @@ import hashlib
 import time
 from copy import deepcopy
 from pathlib import Path
-from threading import Event
+from threading import Event, Lock
 from types import SimpleNamespace
 
 import cv2
@@ -22,7 +22,7 @@ from one_dragon.base.conditional_operation.operation_def import OperationDef
 from one_dragon.base.conditional_operation.operation_executor import OperationExecutor
 from one_dragon.base.conditional_operation.operator import _QueuedTrigger
 from one_dragon.base.conditional_operation.state_recorder import StateRecord
-from one_dragon.base.controller import macos_vhid
+from one_dragon.base.controller import macos_vhid, pc_controller_base
 from one_dragon.base.geometry.point import Point
 from one_dragon.base.geometry.rectangle import Rect
 from one_dragon.base.screen.template_loader import TemplateLoader
@@ -53,6 +53,7 @@ from zzz_od.auto_battle.playcover_prompts import (
     recognize_playcover_assist,
     recognize_playcover_chain,
 )
+from zzz_od.controller import zzz_pc_controller
 from zzz_od.game_data.agent import AgentEnum
 
 SOURCE = Path(__file__).resolve().parents[1]
@@ -319,8 +320,6 @@ def test_chain_trace_disabled_does_not_log_or_change_input(
 def test_chain_checks_cursor_after_waiting_for_hid(
     replay: tuple[Trace, Pipe], monkeypatch: pytest.MonkeyPatch, cursor_moved: bool,
 ) -> None:
-    from one_dragon.base.controller import pc_controller_base
-
     trace, pipe = replay
     captured_at = frame(trace, 2)
     tracker = trace.battle._playcover_prompts
@@ -339,6 +338,111 @@ def test_chain_checks_cursor_after_waiting_for_hid(
     assert pauses == []
     assert pipe.writes == ([] if cursor_moved else ['click 1 100'])
     assert tracker.consumed is not cursor_moved
+
+
+class ObservedLock:
+    def __init__(self) -> None:
+        self.lock = Lock()
+        self.waiting = Event()
+
+    def acquire(self, blocking: bool = True) -> bool:
+        if blocking and self.lock.locked():
+            self.waiting.set()
+        return self.lock.acquire(blocking=blocking)
+
+    def release(self) -> None:
+        self.lock.release()
+
+    def __enter__(self) -> None:
+        self.acquire()
+
+    def __exit__(self, *_exc: object) -> None:
+        self.release()
+
+
+@pytest.mark.parametrize(('action', 'point'), [
+    (PromptAction.ASSIST, ASSIST_POINT), (PromptAction.CHAIN_RIGHT, CHAIN_RIGHT),
+])
+@pytest.mark.parametrize('change', [
+    'none', 'cursor', 'unreadable', 'focus', 'window', 'cancel', 'stale_team', 'new_writer',
+])
+def test_prompt_rechecks_destination_after_team_lock_wait(
+    replay: tuple[Trace, Pipe], monkeypatch: pytest.MonkeyPatch, action: PromptAction, point: Point, change: str,
+) -> None:
+    trace, pipe = replay
+    battle = trace.battle
+    controller = trace.controller
+    window = controller.game_win
+    window.win_rect = WINDOW[2]
+    window.get_win = lambda: SimpleNamespace(window_id=WINDOW[0], owner_pid=WINDOW[1])
+    monkeypatch.setattr(zzz_pc_controller, 'sys', SimpleNamespace(platform='darwin'))
+    monkeypatch.setattr(controller, 'combat_prompt_viewport', type(controller).combat_prompt_viewport.__get__(controller))
+    observed_at = frame(trace, 2)
+    team = battle.agent_context.team_info
+    tracker = battle._playcover_prompts
+    team_lock = ObservedLock()
+    monkeypatch.setattr(team, 'update_agent_lock', team_lock)
+    clock = SimpleNamespace(now=observed_at + 0.4)
+    monkeypatch.setattr(auto_battle_context, 'time', SimpleNamespace(time=lambda: clock.now))
+
+    def offer(captured_at: float) -> None:
+        assert tracker.observe(PromptSample(captured_at, 0, ((action, PromptTarget(TEAM[1], point)),), WINDOW))
+
+    offer(observed_at + 0.3)
+    run = prompt_run(trace, action)
+    with monkeypatch.context() as patch:
+        patch.setattr(pipe.mouse, 'nudge_cursor', team_lock.acquire)
+        future = run.run_async()
+        try:
+            assert team_lock.waiting.wait(2)
+            assert tracker.lock.locked() and pipe.mouse._lock.locked()
+            if change == 'cursor':
+                pc_controller_base.pyautogui.moveTo(70, 50)
+            elif change == 'unreadable':
+                def unreadable_cursor() -> Point:
+                    raise OSError('unreadable cursor')
+
+                patch.setattr(pc_controller_base.pyautogui, 'position', unreadable_cursor)
+            elif change == 'focus':
+                patch.setattr(window, 'is_win_active', False)
+            elif change == 'window':
+                patch.setattr(window, 'win_rect', Rect(101, 100, 1272, 689))
+            elif change == 'cancel':
+                run.stop()
+            elif change == 'stale_team':
+                clock.now = observed_at + 0.81
+            elif change == 'new_writer':
+                position = pc_controller_base.pyautogui.position
+
+                def cursor_during_publication() -> Point:
+                    assert not tracker.lock.locked()
+                    assert team_lock.acquire(blocking=False)
+                    return position()
+
+                patch.setattr(pc_controller_base.pyautogui, 'position', cursor_during_publication)
+        finally:
+            if team_lock.lock.locked():
+                team_lock.release()
+        try:
+            future.result(timeout=3)
+        finally:
+            if change == 'new_writer' and team_lock.lock.locked():
+                team_lock.release()
+
+    if change != 'none':
+        assert pipe.writes == []
+        assert tracker.pending is None and not tracker.consumed
+        assert team.last_touch_at == battle.state_record_service.last_touch_at == -1
+        clock.now = observed_at + 1
+        names = TEAM[2:] + TEAM[:2]
+        assert team.update_agent_list([(AGENTS[name], None) for name in names], [0] * 3, [0] * 3, [0] * 3, clock.now)
+        offer(clock.now)
+        assert prompt_run(trace, action).run_async().result(timeout=3)
+
+    assert tracker.pending is not None and tracker.consumed
+    assert prompt_run(trace, action).run_async().result(timeout=3)
+    assert pipe.writes == ['click 1 100']
+    assert pipe.positions == [point.tuple()]
 
 
 @pytest.mark.parametrize('change', ['target', 'coordinates', 'expired'])

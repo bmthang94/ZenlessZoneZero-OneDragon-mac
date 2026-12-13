@@ -3,6 +3,7 @@ from __future__ import annotations
 import threading
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import ExitStack
 from functools import partial
 from typing import TYPE_CHECKING
 
@@ -776,12 +777,22 @@ class AutoBattleContext:
         guard_pending = None
         reason = 'guard_not_reached'
 
-        def before_write() -> None:
-            nonlocal attempted_at, guard, guard_sample, guard_eligible, guard_consumed, guard_pending
+        def prepare_write() -> None:
+            # Wait for observation writers before querying the active window and cursor.
+            with tracker.lock, team.update_agent_lock:
+                check_dispatch()
             if controller.combat_prompt_viewport() != sample.viewport:
                 raise PromptExpired('viewport_changed')
-            check_dispatch()
-            with tracker.lock, team.update_agent_lock:
+
+        def before_write() -> None:
+            nonlocal attempted_at, guard, guard_sample, guard_eligible, guard_consumed, guard_pending
+            # Window and cursor checks have run. Another observation writer must
+            # not make the destination checks stale by blocking this commit.
+            with ExitStack() as held_locks:
+                for lock in (tracker.lock, team.update_agent_lock):
+                    if not lock.acquire(blocking=False):
+                        raise PromptExpired('observation_busy')
+                    held_locks.callback(lock.release)
                 now = time.time()
                 current = tracker.eligible(action, agent_name, now, session)
                 if tracing:
@@ -803,13 +814,14 @@ class AutoBattleContext:
                     raise PromptExpired('offer_changed_or_expired')
                 if [info.agent for info in team.agent_list] != [info.agent for info in order]:
                     raise PromptExpired('lineup_changed')
+                check_dispatch()
                 tracker.consumed = True
                 attempted_at = time.time()
                 tracker.pending = agent_name, attempted_at
 
         result = False
         try:
-            with observe_mouse_input(before_write) as submission:
+            with observe_mouse_input(before_write, prepare=prepare_write) as submission:
                 result = controller.click_combat_prompt(target.point)
         except PromptExpired as exc:
             reason = str(exc)
