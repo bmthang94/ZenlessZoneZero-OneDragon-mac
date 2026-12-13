@@ -689,8 +689,13 @@ class AutoBattleAgentContext:
         :return:
         """
         state = to_check.state
-        check_method = _agent_state_check_method[state.check_way]
-        value = check_method(ctx=self.ctx, screen=screen, state_def=state, total=to_check.total, pos=to_check.pos)
+        if self.ctx.is_playcover_touch_ui is True and state in (
+            CommonAgentStateEnum.SPECIAL_31.value, CommonAgentStateEnum.SPECIAL_21.value,
+        ):
+            value = agent_state_checker.check_playcover_front_special(self.ctx, screen)
+        else:
+            check_method = _agent_state_check_method[state.check_way]
+            value = check_method(ctx=self.ctx, screen=screen, state_def=state, total=to_check.total, pos=to_check.pos)
 
         if value is not None and value > -1 and value >= state.min_value_trigger_state:
             # 对于切人-冷却和格挡破碎，值为0时视为清除信号

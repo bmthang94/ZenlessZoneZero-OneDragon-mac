@@ -6,12 +6,53 @@ import cv2
 import numpy as np
 from cv2.typing import MatLike
 
+from one_dragon.base.geometry.rectangle import Rect
 from one_dragon.utils import cv2_utils
 
 if TYPE_CHECKING:
     from one_dragon.base.screen.template_info import TemplateInfo
     from zzz_od.context.zzz_context import ZContext
     from zzz_od.game_data.agent import AgentStateDef
+
+
+_PLAYCOVER_SPECIAL_RECT = Rect(1350, 833, 1498, 981)
+_PLAYCOVER_SPECIAL_SIZE: tuple[int, int] = (106, 119)
+_PLAYCOVER_SPECIAL_SHAPE_THRESHOLD: float = 0.95
+
+
+def check_playcover_front_special(ctx: ZContext, screen: MatLike) -> int:
+    """Recognize the enabled Special artwork in the normalized touch layout."""
+    rect = _PLAYCOVER_SPECIAL_RECT
+    if screen.shape[0] < rect.y2 or screen.shape[1] < rect.x2:
+        return 0
+    template = ctx.template_loader.get_template('battle', 'btn_special_attack_playcover')
+    if template is None or template.raw is None or template.mask is None:
+        return 0
+
+    # The normalized PlayCover viewport stretches the circular artwork.
+    raw = cv2.resize(template.raw, _PLAYCOVER_SPECIAL_SIZE, interpolation=cv2.INTER_AREA)
+    mask = cv2.resize(template.mask, _PLAYCOVER_SPECIAL_SIZE, interpolation=cv2.INTER_NEAREST)
+    image = cv2_utils.crop_image_only(screen, rect)
+    match = cv2_utils.match_template(
+        image, raw, _PLAYCOVER_SPECIAL_SHAPE_THRESHOLD, mask=mask, ignore_inf=True,
+    ).max
+    if match is None:
+        return 0
+
+    width, height = _PLAYCOVER_SPECIAL_SIZE
+    button = image[match.y:match.y + height, match.x:match.x + width]
+    brightness = raw.max(axis=2)
+    colored = (mask > 0) & (np.ptp(raw, axis=2) >= 64) & (brightness >= 140)
+    center = np.s_[height // 2 - 14:height // 2 + 15, width // 2 - 13:width // 2 + 14]
+    dark_glyph = (mask[center] > 0) & (brightness[center] < 50)
+    if not colored.any() or not dark_glyph.any():
+        return 0
+
+    # Check absolute color and the dark center to reject dimming and overlays.
+    difference = np.abs(button.astype(np.int16) - raw).max(axis=2)
+    color_matches = (difference[colored] <= 20).mean()
+    glyph_matches = (difference[center][dark_glyph] <= 40).mean()
+    return int(color_matches >= 0.97 and glyph_matches >= 0.95)
 
 
 def get_template(ctx: ZContext, state_def: AgentStateDef,

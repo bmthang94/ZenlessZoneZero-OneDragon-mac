@@ -7,6 +7,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, cast
 
+import cv2
 import numpy as np
 import pytest
 
@@ -168,8 +169,8 @@ def test_missing_energy_template_produces_no_measurement(
 
 @pytest.fixture
 def templates(tmp_path: Path, battle: AutoBattleContext) -> TemplateLoader:
-    path = Path('assets/template/agent_state')
-    shutil.copytree(Path(__file__).resolve().parents[1] / path, tmp_path / path)
+    for path in ('assets/template/agent_state', 'assets/template/battle/btn_special_attack_playcover'):
+        shutil.copytree(Path(__file__).resolve().parents[1] / path, tmp_path / path)
     return battle.ctx.template_loader
 
 
@@ -232,3 +233,95 @@ def test_dark_energy_crop_cannot_give_phoenix_velinas_special(
         assert record('维琳娜-特殊技可用').last_record_time == timestamp
         assert record('蕾米埃尔-虚曜').last_record_time == timestamp
     assert not [item for item in caplog.records if item.levelname == 'ERROR']
+
+
+@pytest.fixture
+def touch_special_screen(templates: TemplateLoader) -> MatLike:
+    screen = np.zeros((1080, 1920, 3), dtype=np.uint8)
+    template = templates.get_template('battle', 'btn_special_attack_playcover')
+    screen[841:960, 1372:1478] = cv2.resize(template.raw, (106, 119), interpolation=cv2.INTER_AREA)
+    return screen
+
+
+@pytest.mark.parametrize(
+    'variant',
+    [
+        'ready', 'missing', 'grey', 'dim', 'purple', 'occluded',
+        'cooldown-number', 'cooldown-sector', 'misplaced',
+        'btn_normal_attack_playcover', 'btn_ban_special_attack',
+    ],
+)
+def test_playcover_front_special_requires_enabled_icon(
+    battle: AutoBattleContext, touch_special_screen: MatLike, variant: str,
+) -> None:
+    battle.ctx.is_playcover_touch_ui = True
+    button = touch_special_screen[841:960, 1372:1478]
+    if variant == 'missing':
+        button[:] = 0
+    elif variant == 'grey':
+        button[:] = cv2.cvtColor(cv2.cvtColor(button, cv2.COLOR_RGB2GRAY), cv2.COLOR_GRAY2RGB)
+    elif variant == 'dim':
+        button[:] = (button * 0.90).astype(np.uint8)
+    elif variant == 'purple':
+        button[:] = (103, 61, 190)
+    elif variant == 'occluded':
+        button[60:, 25:85] = (105, 15, 100)
+    elif variant == 'cooldown-number':
+        cv2.putText(touch_special_screen, '3', (1416, 913), cv2.FONT_HERSHEY_DUPLEX,
+                    0.7, (245, 245, 245), 2, cv2.LINE_AA)
+    elif variant == 'cooldown-sector':
+        sector = np.zeros(button.shape[:2], dtype=np.uint8)
+        cv2.ellipse(sector, (53, 59), (53, 59), 0, -35, 27, 255, -1)
+        button[sector > 0] //= 2
+    elif variant == 'misplaced':
+        touch_special_screen[841:960, 1530:1636] = button
+        button[:] = 0
+    elif variant.startswith('btn_'):
+        path = Path(__file__).resolve().parents[1] / 'assets/template/battle' / variant / 'raw.png'
+        unrelated = cv2.cvtColor(cv2.imread(str(path)), cv2.COLOR_BGR2RGB)
+        button[:] = cv2.resize(unrelated, (106, 119), interpolation=cv2.INTER_AREA)
+
+    reading = battle.agent_context._check_agent_state(
+        touch_special_screen, 100, agents.CheckAgentState(CommonAgentStateEnum.SPECIAL_31.value),
+    )
+    assert reading is not None
+    assert reading.value == int(variant == 'ready')
+
+
+@pytest.mark.parametrize('team_size', [1, 2, 3])
+def test_front_special_uses_playcover_icon_and_preserves_reserves(
+    battle: AutoBattleContext, templates: TemplateLoader, touch_special_screen: MatLike,
+    monkeypatch: pytest.MonkeyPatch, team_size: int,
+) -> None:
+    context = battle.agent_context
+    monkeypatch.setattr(context, '_check_agent_in_parallel', lambda _: TEAM[:team_size])
+    desktop = touch_special_screen.copy()
+    desktop[833:981, 1350:1498] = 0
+
+    def paint(screen: MatLike, template_id: str) -> None:
+        rect = templates.get_template('agent_state', template_id).get_template_rect_by_point()
+        screen[rect.y1:rect.y2, rect.x1:rect.x2] = 255
+
+    paint(desktop, 'special_3_1')
+    if team_size > 1:
+        reserve = 'energy_2_2' if team_size == 2 else 'energy_3_2'
+        paint(desktop, reserve)
+        paint(touch_special_screen, reserve)
+
+    recorder = battle.state_record_service.get_state_recorder
+    for timestamp, playcover, screen, front_ready in (
+        (100, False, desktop, True),
+        (101, False, touch_special_screen, False),
+        (102, True, touch_special_screen, True),
+        (103, True, desktop, False),
+    ):
+        battle.ctx.is_playcover_touch_ui = playcover
+        context.check_agent_related(screen, timestamp)
+        assert context.team_info.observed_at == timestamp
+        assert [agent.special_ready for agent in context.team_info.agent_list] == [
+            front_ready, True, False,
+        ][:team_size]
+        assert recorder('菲欧妮-特殊技可用').last_record_time == (timestamp if front_ready else 0)
+        assert recorder('按键可用-特殊攻击').last_record_time == (timestamp if front_ready else 0)
+        if team_size > 1:
+            assert recorder('维琳娜-特殊技可用').last_record_time == timestamp
