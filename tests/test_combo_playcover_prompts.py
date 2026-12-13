@@ -41,6 +41,7 @@ from zzz_od.application.battle_assistant.combo_editor.storage import (
 from zzz_od.application.battle_assistant.combo_editor.touch import validate_touch_preset
 from zzz_od.auto_battle import auto_battle_context, auto_battle_operator
 from zzz_od.auto_battle.atomic_op import btn_common, btn_quick_assist
+from zzz_od.auto_battle.atomic_op.wait import AtomicWait
 from zzz_od.auto_battle.auto_battle_operator import AutoBattleOperator
 from zzz_od.auto_battle.auto_battle_state import BattleStateEnum as Battle
 from zzz_od.auto_battle.playcover_prompts import (
@@ -340,6 +341,35 @@ def test_chain_checks_cursor_after_waiting_for_hid(
     assert tracker.consumed is not cursor_moved
 
 
+@pytest.mark.parametrize('change', ['target', 'coordinates', 'expired'])
+def test_assist_rejects_an_ineligible_latest_offer_after_waiting_for_hid(
+    replay: tuple[Trace, Pipe], monkeypatch: pytest.MonkeyPatch, change: str,
+) -> None:
+    trace, pipe = replay
+    captured_at = frame(trace, 2)
+    tracker = trace.battle._playcover_prompts
+    assert tracker.observe(PromptSample(
+        captured_at, 0, ((PromptAction.ASSIST, PromptTarget(TEAM[1], ASSIST_POINT)),), WINDOW,
+    ))
+    clock = SimpleNamespace(now=captured_at + 0.1)
+    monkeypatch.setattr(auto_battle_context, 'time', SimpleNamespace(time=lambda: clock.now))
+    entered = pipe.block_command(monkeypatch)
+    with pipe.mouse._lock:
+        result = prompt_run(trace).run_async()
+        assert entered.wait(2)
+        if change == 'expired':
+            clock.now = captured_at + 0.651
+        else:
+            target = (
+                PromptTarget(TEAM[0], ASSIST_POINT) if change == 'target'
+                else PromptTarget(TEAM[1], Point(ASSIST_POINT.x + 5, ASSIST_POINT.y))
+            )
+            assert tracker.observe(PromptSample(captured_at + 0.05, 0, ((PromptAction.ASSIST, target),), WINDOW))
+    result.result(timeout=3)
+    assert pipe.writes == []
+    assert not tracker.consumed and tracker.pending is None
+
+
 @pytest.mark.parametrize(('action', 'key'), [(PromptAction.ASSIST, 'c'), (PromptAction.CHAIN_LEFT, 'q')])
 @pytest.mark.parametrize('change', ['same', 'replaced', 'cleared'])
 def test_named_native_prompt_checks_active_target_after_delay(
@@ -534,6 +564,104 @@ def test_automatic_requires_fresh_remielle_entry_stock(
             assert matched and expected_rule in matched.expr_display, (stock, radiance, age)
         else:
             assert matched is None, (stock, radiance, age)
+
+
+def test_automatic_retries_interrupted_shift_after_chain_expires(
+    replay: tuple[Trace, Pipe], automatic: AutoBattleOperator,
+) -> None:
+    trace, pipe = replay
+    battle = trace.battle
+    service = battle.state_record_service
+
+    def observe_shift_gauges() -> None:
+        captured_at = frame(trace)
+        service.batch_update_states([
+            StateRecord('蕾米埃尔-虚曜', captured_at, 0), StateRecord('蕾米埃尔-浮晖', captured_at, 97),
+        ])
+
+    observe_shift_gauges()
+    service.update_state(StateRecord('自定义-Empty pips', time.time() - 0.6))
+    started = Event()
+    pipe.on_ack = started.set
+    shift = match(automatic, 'Shift after refill')
+    result = shift.run_async()
+    try:
+        assert started.wait(2)
+    finally:
+        shift.stop()
+    assert not result.result(timeout=3)
+    assert pipe.writes == ['press 1 0', 'release 1 0']
+    assert service.get_state_recorder('自定义-Shift input returned').last_record_time <= 0
+
+    service.update_state(StateRecord('自定义-Shift attempted', trigger_time_add=2.1))
+    battle.last_check_in_battle = False
+    assert automatic._match_scene(automatic.normal_scene, time.time()) == (None, False)
+    battle.last_check_in_battle = True
+    observe_shift_gauges()
+    assert match(automatic, 'Retry one interrupted Shift').run_async().result(timeout=5)
+    assert pipe.writes == ['press 1 0', 'release 1 0'] * 2
+    observe_shift_gauges()
+    assert match(automatic, 'Request Phoenix').run_async().result(timeout=3)
+    assert pipe.writes == ['press 1 0', 'release 1 0'] * 2 + ['click 1 100']
+
+
+def test_automatic_builds_velina_energy_when_missed_assist_leaves_no_entry_stock(
+    replay: tuple[Trace, Pipe], automatic: AutoBattleOperator,
+) -> None:
+    trace, pipe = replay
+    service = trace.battle.state_record_service
+    captured_at = frame(trace, 2)
+    service.batch_update_states([
+        StateRecord('维琳娜-风华', captured_at, 0), StateRecord('蕾米埃尔-虚曜', captured_at, 0),
+        StateRecord('蕾米埃尔-浮晖', captured_at, 56), StateRecord('维琳娜-特殊技可用', captured_at, is_clear=True),
+        *(StateRecord(f'自定义-{flag}', captured_at - 4) for flag in (
+            'First fan attempted', 'Fan attempted', 'Fan input returned', 'Second EX attempted',
+        )),
+    ])
+    assert match(automatic, 'Rearm Velina after a missed reverse assist').run_async().result(timeout=3)
+    assert pipe.writes == []
+    assert match(automatic, 'Build Velina energy').run_async().result(timeout=3)
+    assert pipe.positions == [trace.controller.TOUCH_NORMAL_ATTACK.tuple()]
+
+    captured_at = frame(trace, 2)
+    service.update_state(StateRecord('维琳娜-风华', captured_at, 0))
+    trace.observe('维琳娜-特殊技可用')
+    assert match(automatic, 'Build first Windbloom stage').run_async().result(timeout=3)
+    assert pipe.positions[-1] == trace.controller.TOUCH_BUTTON_POS['special_attack'].tuple()
+
+
+@pytest.mark.parametrize('release_rejected', [False, True])
+def test_fan_marks_return_after_release_and_before_settle(
+    replay: tuple[Trace, Pipe], automatic: AutoBattleOperator, monkeypatch: pytest.MonkeyPatch,
+    release_rejected: bool,
+) -> None:
+    trace, pipe = replay
+    service = trace.battle.state_record_service
+    service.update_state(StateRecord('维琳娜-风华', frame(trace, 2), 90))
+    returned = service.get_state_recorder('自定义-Fan input returned')
+    settled: list[float] = []
+
+    def mark_settle(wait: AtomicWait) -> None:
+        assert pipe.writes == ['press 1 0', 'release 1 0']
+        assert returned.last_record_time > 0
+        settled.append(wait.wait_seconds)
+
+    def after_press() -> None:
+        assert returned.last_record_time <= 0
+        if release_rejected:
+            pipe.on_ack = lambda: setattr(pipe, 'response', 'ERROR release denied')
+
+    pipe.on_ack = after_press
+    monkeypatch.setattr(AtomicWait, 'execute', mark_settle)
+    future = match(automatic, 'Eye of the Storm').run_async()
+    if release_rejected:
+        with pytest.raises(RuntimeError, match='release denied'):
+            future.result(timeout=5)
+        assert returned.last_record_time <= 0
+        assert settled == []
+    else:
+        assert future.result(timeout=5)
+        assert settled == [0.8]
 
 
 @pytest.mark.parametrize('first_next', ['OK', 'ERROR locked', 'timeout'])

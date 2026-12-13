@@ -107,6 +107,18 @@ def derive_automatic_rotation(guide: dict[str, Any]) -> dict[str, Any]:
     remielle = _find(handlers, 'Remielle')['sub_handlers']
     phoenix = _find(handlers, 'Phoenix')['sub_handlers']
     velina = _find(handlers, 'Velina')['sub_handlers']
+    shift_retry = '自定义-Interrupted Shift retried'
+    shift = _find(remielle, 'Shift after refill')
+    remielle.insert(remielle.index(shift) + 1, {
+        'debug_name': 'Retry one interrupted Shift after Chain',
+        'states': (
+            '[自定义-Shift attempted, 2, 999999] & ![自定义-Shift input returned, 0, 999999]'
+            f' & ![{shift_retry}, 0, 999999] & ![自定义-Phoenix requested, 0, 999999]'
+            ' & [蕾米埃尔-虚曜, 0, 0.45]{0, 0} & [蕾米埃尔-浮晖, 0, 0.45]{90, 100}'
+            ' & ![按键可用-快速支援, 0, 0.45]'
+        ),
+        'operations': [_flag(shift_retry), *deepcopy(shift['operations'])],
+    })
     phoenix_retry = '自定义-Phoenix handoff retried'
     remielle.insert(remielle.index(_find(remielle, 'Request Phoenix')) + 1, {
         'debug_name': 'Retry one missed Phoenix handoff from fresh Remielle',
@@ -120,16 +132,24 @@ def derive_automatic_rotation(guide: dict[str, Any]) -> dict[str, Any]:
             {'op_name': Battle.BTN_SWITCH_NEXT.value, 'post_delay': 0.8},
         ],
     })
-    _find(phoenix, 'Observe Phoenix')['operations'].insert(1, _flag(phoenix_retry, clear=True))
+    _find(phoenix, 'Observe Phoenix')['operations'][1:1] = [
+        _flag(phoenix_retry, clear=True), _flag(shift_retry, clear=True),
+    ]
     # Keep the fan's original duration and require its release before accepting a reverse Assist.
     fan_recovery = '自定义-Fan recovery attempted'
     recovery_unattempted = f'![{fan_recovery}, 0, 999999]'
+    velina_rebuilding = '自定义-Velina rebuilding after missed Assist'
     remielle_requested = '自定义-Remielle requested'
     fan = _find(velina, 'Eye of the Storm')['operations']
-    fan.insert(0, _flag(fan_recovery, clear=True))
+    fan[:0] = [_flag(name, clear=True) for name in (fan_recovery, velina_rebuilding, _FAN_RETURN)]
+    hold = next(operation for operation in fan if operation['op_name'] == Battle.BTN_SWITCH_NORMAL_ATTACK.value)
+    settle = hold.pop('post_delay')
     fan.append(_flag(_FAN_RETURN))
+    fan.append({'op_name': '等待秒数', 'seconds': settle})
     for group, name in ((velina, 'Observe Velina'), (remielle, 'Settle after entry')):
-        _find(group, name)['operations'][:0] = [_flag(_FAN_RETURN, clear=True), _flag(fan_recovery, clear=True)]
+        _find(group, name)['operations'][:0] = [
+            _flag(flag, clear=True) for flag in (_FAN_RETURN, fan_recovery, velina_rebuilding)
+        ]
 
     # A Chain may interrupt the action before it writes Fan input returned.
     # Phoenix plus two fresh low readings still establishes that the gauge fell.
@@ -139,7 +159,9 @@ def derive_automatic_rotation(guide: dict[str, Any]) -> dict[str, Any]:
     returned = _find(phoenix, 'Observe manual return after fan')
     returned['debug_name'] = 'Confirm Phoenix return after fan'
     returned['states'] = f'{reserve_drop}, 0.5, 1.6] & {return_guard}'
-    returned['operations'][:0] = [_flag(_FAN_RETURN, clear=True), _flag(fan_recovery, clear=True)]
+    returned['operations'][:0] = [
+        _flag(flag, clear=True) for flag in (_FAN_RETURN, fan_recovery, velina_rebuilding)
+    ]
     _find(phoenix, 'Discard Reserve Windbloom drop')['states'] = (
         f'{reserve_drop}, 0, 1.6] & !({return_guard})'
     )
@@ -190,6 +212,32 @@ def derive_automatic_rotation(guide: dict[str, Any]) -> dict[str, Any]:
             {'op_name': Battle.BTN_SWITCH_NEXT.value, 'post_delay': 0.8},
         ],
     }]
+
+    # With no legal Remielle entry, build the next fan on the observed Velina.
+    # Only a new, recognized Assist can request Phoenix again.
+    no_assist = f'![{Battle.STATUS_QUICK_ASSIST_READY.value}, 0, 0.45]'
+    rebuild = f'[{velina_rebuilding}, 0, 999999]'
+    fan_attempted = '[自定义-Fan attempted, 0, 999999]'
+    velina.insert(3, {
+        'debug_name': 'Rearm Velina after a missed reverse assist',
+        'states': (
+            f'{fan_attempted} & [{_FAN_RETURN}, 3, 999999] & {_LOW_WIND} & !{rebuild}'
+            f' & !{_READY_ENTRY} & [蕾米埃尔-虚曜, 0, 0.45] & [蕾米埃尔-浮晖, 0, 0.45] & {no_assist}'
+        ),
+        'operations': [
+            _flag(velina_rebuilding), _flag('自定义-Fan attempted', clear=True),
+            _flag('自定义-First EX attempted', clear=True), _flag('自定义-Second EX attempted', clear=True),
+        ],
+    })
+    usual_cycle = f'(!{_HAS_FANNED} | [自定义-Phoenix revisited, 0, 999999])'
+    for name in ('Eye of the Storm', 'Build first Windbloom stage', 'Build second Windbloom stage'):
+        handler = _find(velina, name)
+        handler['states'] = handler['states'].replace(usual_cycle, f'{usual_cycle[:-1]} | {rebuild})')
+    velina.append({
+        'debug_name': 'Build Velina energy after a missed reverse assist',
+        'states': f'{rebuild} & !{fan_attempted} & [维琳娜-风华, 0, 0.45]{{0, 89}} & {no_assist}',
+        'operations': [{'op_name': Battle.BTN_SWITCH_NORMAL_ATTACK.value, 'post_delay': 0.5}],
+    })
 
     # Return from a failed switch to the observed actor after a bounded wait.
     # The ordinary predicates still decide whether the route is legal again.
