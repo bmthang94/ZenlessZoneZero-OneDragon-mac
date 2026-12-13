@@ -730,6 +730,10 @@ class AutoBattleContext:
         tracker = self._playcover_prompts
         team = self.agent_context.team_info
         session = service.started_at
+
+        def team_is_fresh(now: float) -> bool:
+            return team.observed_at > team.last_touch_at and 0 <= now - team.observed_at <= 0.8
+
         with tracker.lock:
             target = tracker.eligible(action, agent_name, time.time(), session)
             sample = tracker.sample
@@ -738,7 +742,7 @@ class AutoBattleContext:
                 trace_playcover('prompt_rejected', action=action.value, target=agent_name, reason='no_fresh_offer')
             return
         with team.update_agent_lock:
-            if team.observed_at <= team.last_touch_at or not 0 <= time.time() - team.observed_at <= 0.8:
+            if not team_is_fresh(time.time()):
                 return
             order = team.agent_list.copy()
         index = next((i for i, info in enumerate(order)
@@ -755,10 +759,11 @@ class AutoBattleContext:
                 raise PromptExpired
             check_dispatch()
             with tracker.lock, team.update_agent_lock:
-                current = tracker.eligible(action, agent_name, time.time(), session)
+                now = time.time()
+                current = tracker.eligible(action, agent_name, now, session)
                 if (tracker is not self._playcover_prompts or session != service.started_at
                         or self._stopping or team is not self.agent_context.team_info
-                        or team.observed_at <= team.last_touch_at
+                        or not team_is_fresh(now)
                         or tracker.sample is None or tracker.sample.viewport != sample.viewport
                         or current is None or abs(current.point.x - target.point.x) > 4
                         or abs(current.point.y - target.point.y) > 4

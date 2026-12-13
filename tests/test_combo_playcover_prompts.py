@@ -13,13 +13,14 @@ import numpy as np
 import pytest
 import yaml
 from test_combo_hid_submission import Pipe
-from test_combo_switch_confirmation import frame, match
+from test_combo_switch_confirmation import AGENTS, frame, match
 from test_combo_touch import TEAM, Trace
 from test_combo_touch_cancel import prepare_mouse
 
 from one_dragon.base.conditional_operation.operation_def import OperationDef
 from one_dragon.base.conditional_operation.operation_executor import OperationExecutor
 from one_dragon.base.conditional_operation.state_recorder import StateRecord
+from one_dragon.base.controller import macos_vhid
 from one_dragon.base.geometry.point import Point
 from one_dragon.base.geometry.rectangle import Rect
 from one_dragon.base.screen.template_loader import TemplateLoader
@@ -36,6 +37,7 @@ from zzz_od.application.battle_assistant.combo_editor.storage import (
     save_new,
 )
 from zzz_od.application.battle_assistant.combo_editor.touch import validate_touch_preset
+from zzz_od.auto_battle import auto_battle_context
 from zzz_od.auto_battle.atomic_op import btn_common
 from zzz_od.auto_battle.auto_battle_operator import AutoBattleOperator
 from zzz_od.auto_battle.auto_battle_state import BattleStateEnum as Battle
@@ -150,6 +152,61 @@ def test_invalid_assist_never_writes(
     if reason == 'locked':
         trace.controller._touch_held = False
     assert pipe.writes == []
+
+
+@pytest.mark.parametrize(('action', 'point'), [
+    (PromptAction.ASSIST, ASSIST_POINT), (PromptAction.CHAIN_RIGHT, CHAIN_RIGHT),
+])
+@pytest.mark.parametrize(('write_at', 'refresh_slot', 'allowed'), [
+    pytest.param(1.799, None, True, id='fresh'),
+    pytest.param(1.8, None, True, id='age-limit'),
+    pytest.param(1.801, None, False, id='stale'),
+    pytest.param(1.84, 2, True, id='refreshed-same-order'),
+    pytest.param(1.84, 0, False, id='refreshed-different-order'),
+])
+def test_prompt_rechecks_team_at_command_lock(
+    replay: tuple[Trace, Pipe], monkeypatch: pytest.MonkeyPatch, action: PromptAction,
+    point: Point, write_at: float, refresh_slot: int | None, allowed: bool,
+) -> None:
+    trace, pipe = replay
+    team = trace.battle.agent_context.team_info
+    tracker = trace.battle._playcover_prompts
+    clock = SimpleNamespace(now=1.51)
+    wall_time = SimpleNamespace(time=lambda: clock.now)
+    monkeypatch.setattr(auto_battle_context, 'time', wall_time)
+    monkeypatch.setattr(macos_vhid, 'time', wall_time)
+
+    def observe_team(slot: int, captured_at: float) -> None:
+        agents = [(AGENTS[name], None) for name in TEAM[slot:] + TEAM[:slot]]
+        assert team.update_agent_list(agents, [0] * 3, [0] * 3, [0] * 3, captured_at)
+
+    def observe_offer(captured_at: float) -> None:
+        assert tracker.observe(PromptSample(captured_at, 0, ((action, PromptTarget(TEAM[1], point)),), WINDOW))
+
+    observe_team(2, 1.0)
+    observe_offer(1.49)
+    entered = pipe.block_command(monkeypatch)
+    with pipe.mouse._lock:
+        result = prompt_run(trace, action).run_async()
+        assert entered.wait(2)
+        if refresh_slot is not None:
+            observe_team(refresh_slot, 1.75)
+        clock.now = write_at
+    result.result(timeout=3)
+
+    if not allowed:
+        assert pipe.writes == []
+        assert tracker.pending is None and not tracker.consumed
+        assert team.last_touch_at == trace.battle.state_record_service.last_touch_at == -1
+        clock.now = 2.0
+        observe_team(2 if refresh_slot is None else refresh_slot, clock.now)
+        observe_offer(clock.now)
+        assert prompt_run(trace, action).run_async().result(timeout=3)
+
+    assert tracker.consumed and tracker.pending == (TEAM[1], clock.now)
+    assert prompt_run(trace, action).run_async().result(timeout=3)
+    assert pipe.writes == ['click 1 100']
+    assert pipe.positions == [point.tuple()]
 
 
 @pytest.mark.parametrize('ack', ['OK', 'timeout'])
