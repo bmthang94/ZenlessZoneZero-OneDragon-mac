@@ -470,8 +470,12 @@ def test_automatic_reconciles_a_missed_assist_and_next(
     assert match(automatic, 'Retry one missed Remielle recovery').run_async().result(timeout=3)
     assert pipe.positions == [ASSIST_POINT.tuple(), next_point, next_point]
     service.update_state(StateRecord('自定义-Remielle requested', trigger_time_add=3.2))
+    trace.observe('自定义-Phoenix revisited')
+    service.update_state(StateRecord('自定义-Entry depletion', time.time() - .7))
     observe_unchanged_team()
-    assert automatic.normal_scene.match_execution(time.time()) is None
+    matched = automatic.normal_scene.match_execution(time.time())
+    assert matched and 'Build first Windbloom stage' in matched.expr_display
+    assert pipe.positions == [ASSIST_POINT.tuple(), next_point, next_point]
 
 
 @pytest.mark.skipif(not GUIDE.is_file(), reason='The verified player Guide is local.')

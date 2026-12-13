@@ -123,12 +123,13 @@ def derive_automatic_rotation(guide: dict[str, Any]) -> dict[str, Any]:
     _find(phoenix, 'Observe Phoenix')['operations'].insert(1, _flag(phoenix_retry, clear=True))
     # Keep the fan's original duration and require its release before accepting a reverse Assist.
     fan_recovery = '自定义-Fan recovery attempted'
+    recovery_unattempted = f'![{fan_recovery}, 0, 999999]'
     remielle_requested = '自定义-Remielle requested'
     fan = _find(velina, 'Eye of the Storm')['operations']
     fan.insert(0, _flag(fan_recovery, clear=True))
     fan.append(_flag(_FAN_RETURN))
-    _find(velina, 'Observe Velina')['operations'].insert(0, _flag(_FAN_RETURN, clear=True))
-    _find(remielle, 'Settle after entry')['operations'].insert(0, _flag(_FAN_RETURN, clear=True))
+    for group, name in ((velina, 'Observe Velina'), (remielle, 'Settle after entry')):
+        _find(group, name)['operations'][:0] = [_flag(_FAN_RETURN, clear=True), _flag(fan_recovery, clear=True)]
 
     # A Chain may interrupt the action before it writes Fan input returned.
     # Phoenix plus two fresh low readings still establishes that the gauge fell.
@@ -138,7 +139,7 @@ def derive_automatic_rotation(guide: dict[str, Any]) -> dict[str, Any]:
     returned = _find(phoenix, 'Observe manual return after fan')
     returned['debug_name'] = 'Confirm Phoenix return after fan'
     returned['states'] = f'{reserve_drop}, 0.5, 1.6] & {return_guard}'
-    returned['operations'].insert(0, _flag(_FAN_RETURN, clear=True))
+    returned['operations'][:0] = [_flag(_FAN_RETURN, clear=True), _flag(fan_recovery, clear=True)]
     _find(phoenix, 'Discard Reserve Windbloom drop')['states'] = (
         f'{reserve_drop}, 0, 1.6] & !({return_guard})'
     )
@@ -160,6 +161,9 @@ def derive_automatic_rotation(guide: dict[str, Any]) -> dict[str, Any]:
     for name in ('Request Remielle on observed stock', 'Request Remielle after depletion',
                  'Check Low Windbloom', 'Rearm after Windbloom falls'):
         _find(velina, name)['states'] += f' & !{_RECENT_FAN}'
+    # The usual entry rules must wait once recovery owns this fan's Next attempt.
+    for name in ('Request Remielle on observed stock', 'Check Entry depletion', 'Request Remielle after depletion'):
+        _find(velina, name)['states'] += f' & {recovery_unattempted}'
 
     # If no reverse Assist arrives, take the legal Next route only when a fresh
     # reserve observation shows Remielle qualifies for the entry. Her own HUD
@@ -170,7 +174,7 @@ def derive_automatic_rotation(guide: dict[str, Any]) -> dict[str, Any]:
     )
     velina[1:1] = [{
         'debug_name': 'Recover via eligible Remielle after the fan',
-        'states': f'{recovery_ready} & ![{fan_recovery}, 0, 999999]',
+        'states': f'{recovery_ready} & {recovery_unattempted}',
         'operations': [
             _flag(fan_recovery), _flag(remielle_requested),
             {'op_name': Battle.BTN_SWITCH_NEXT.value, 'post_delay': 0.8},
