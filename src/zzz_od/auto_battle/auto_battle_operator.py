@@ -22,6 +22,7 @@ from zzz_od.controller.button_dispatch import playcover_trace_enabled, trace_pla
 
 if TYPE_CHECKING:
     from one_dragon.base.conditional_operation.execution_info import ExecutionInfo
+    from one_dragon.base.conditional_operation.scene import Scene
     from zzz_od.auto_battle.auto_battle_context import AutoBattleContext
 
 _auto_battle_operator_executor = ThreadPoolExecutor(thread_name_prefix='_auto_battle_operator_executor', max_workers=2)
@@ -30,6 +31,7 @@ _auto_battle_operator_executor = ThreadPoolExecutor(thread_name_prefix='_auto_ba
 FALLBACK_TEMPLATE_NAME = '全配队通用'
 # 战斗中未匹配到执行信息时的兜底普攻间隔(秒)
 FALLBACK_ATTACK_INTERVAL = 0.2
+_VELINA_MISS_TRACE_INTERVAL: float = 1.0
 
 
 class AutoBattleOperator(ConditionalOperator):
@@ -85,6 +87,7 @@ class AutoBattleOperator(ConditionalOperator):
         self.last_turn_time: float = 0  # 上一次转动视角的时间
         self._last_fallback_attack_time: float = 0  # 上一次兜底普攻的时间
         self.fallback_attack_enabled: bool = True  # 是否启用兜底普攻
+        self._next_velina_miss_trace: float = 0.0
 
         # 停止事件
         self._lifecycle_lock = Lock()
@@ -157,6 +160,60 @@ class AutoBattleOperator(ConditionalOperator):
                 **self.ctx.agent_context.trace_hud_fields(time.time()),
             )
         return super()._start_task(info, scene_id, trigger_time)
+
+    def _match_scene(self, scene: Scene, now: float) -> tuple[ExecutionInfo | None, bool]:
+        trace_due = (
+            scene is self.normal_scene and now >= self._next_velina_miss_trace
+            and playcover_trace_enabled()
+            and getattr(self.ctx.ctx, 'is_playcover_touch_ui', False) is True
+        )
+        version = self.state_record_service.observation_version(scene.usage_states) if trace_due else None
+        info, stable_miss = super()._match_scene(scene, now)
+        if info is None and trace_due:
+            self._next_velina_miss_trace = now + _VELINA_MISS_TRACE_INTERVAL
+            self._trace_velina_miss(scene, now, stable_miss, version)
+        return info, stable_miss
+
+    def _trace_velina_miss(
+        self, scene: Scene, now: float, stable_miss: bool, version: int | None,
+    ) -> None:
+        hud = self.ctx.agent_context.trace_hud_fields(now)
+        if hud.get('front') not in (None, 'velina'):
+            return
+        parent = next((handler for handler in scene.handlers if handler.display_name == 'Velina'), None)
+        if parent is None or parent.state_cal_tree is None:
+            return
+        branches = {
+            handler.display_name: handler.state_cal_tree
+            for handler in parent.sub_handlers if handler.state_cal_tree is not None
+        }
+        if 'Build second Windbloom stage' not in branches:
+            return
+
+        service = self.ctx.state_record_service
+        if not stable_miss or version is None:
+            trace_playcover('velina_rule_miss', checked_at=now, outcome='observation_pending', **hud)
+            return
+
+        trees = {'Velina': parent.state_cal_tree, **branches}
+        conditions = {name: tree.in_time_range(now) for name, tree in trees.items()}
+        states = {}
+        for tree in trees.values():
+            for recorder in tree.usage_recorders:
+                recorded_at = recorder.last_record_time
+                age_ms = round((now - recorded_at) * 1000) if recorded_at > 0 else None
+                states[recorder.state_name] = (recorder.last_value, age_ms)
+        ready = service.latest_trace_record('维琳娜-特殊技可用')
+        if version != service.observation_version(scene.usage_states):
+            trace_playcover('velina_rule_miss', checked_at=now, outcome='observation_changed', **hud)
+            return
+        trace_playcover(
+            'velina_rule_miss', checked_at=now, outcome='no_match',
+            conditions=conditions, states_value_age_ms=states,
+            special_accepted=None if ready is None else not ready.is_clear,
+            special_accepted_age_ms=None if ready is None else round((now - ready.trigger_time) * 1000),
+            **hud,
+        )
 
     def get_atomic_op(self, op_def: OperationDef) -> AtomicOp:
         """

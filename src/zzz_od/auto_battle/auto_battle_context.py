@@ -81,6 +81,14 @@ class _BattleRecords(AutoBattleStateRecordService):
                     self._front_time = record.trigger_time
             super().batch_update_states(state_records)
 
+    def latest_trace_record(self, state_name: str) -> StateRecord | None:
+        """Read the most recent publication, including explicit clears."""
+        with self._write_lock:
+            entry = self._last_records.get(state_name)
+            if entry is None or entry[0].trigger_time < self.started_at:
+                return None
+            return entry[0]
+
 
 def _cleanup(*actions: Callable[[], None]) -> None:
     """Attempt each cleanup once and report every failure in order."""

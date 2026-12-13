@@ -39,6 +39,7 @@ if TYPE_CHECKING:
 _battle_agent_context_executor = ThreadPoolExecutor(thread_name_prefix='od_battle_agent_context', max_workers=16)
 
 _AGENT_LIST_DIFF_SECONDS: float = 30.0  # 名单持续对不上这个时长就重新全量识别 太短会在换人换位的过渡期反复全量
+_VELINA_HUD_TRACE_INTERVAL: float = 2.0
 
 _agent_state_check_method: dict[AgentStateCheckWay, Callable] = {
     AgentStateCheckWay.COLOR_RANGE_CONNECT: agent_state_checker.check_cnt_by_color_range,
@@ -318,6 +319,8 @@ class _HudSample:
     slots: tuple[str | None, ...]
     voidflare: int | None
     windbloom: int | None
+    special_detected: bool | None
+    special_published: bool | None
 
     def fields(self, now: float) -> dict[str, object]:
         return {
@@ -327,6 +330,8 @@ class _HudSample:
             'reserves': self.slots[1:],
             'voidflare': self.voidflare,
             'windbloom': self.windbloom,
+            'special_detected': self.special_detected,
+            'special_published': self.special_published,
         }
 
 
@@ -336,6 +341,7 @@ class AutoBattleAgentContext:
         self.ctx: ZContext = ctx
         self.team_info: TeamInfo = TeamInfo()
         self._trace_hud_sample: _HudSample | None = None
+        self._trace_hud_logged_at: float = 0.0
 
         # 识别锁 保证每种类型只有1实例在进行识别
         self._check_agent_lock = threading.Lock()
@@ -384,6 +390,7 @@ class AutoBattleAgentContext:
         """
         self.team_info: TeamInfo = TeamInfo()
         self._trace_hud_sample = None
+        self._trace_hud_logged_at = 0.0
         # 上一次识别的时间
         self._last_check_agent_time: float = 0
 
@@ -430,12 +437,13 @@ class AutoBattleAgentContext:
 
             update_state_record_list = []
             # 尝试更新代理人列表 成功的话 更新状态记录
-            if self.team_info.update_agent_list(
+            team_observed = self.team_info.update_agent_list(
                     screen_agent_list,
                     [(i.value if i is not None else 0) for i in energy_state_list],
                     [(i.value if i is not None else 0) for i in special_state_list],
                     [(i.value if i is not None else 0) for i in ultimate_state_list],
-                    screenshot_time):
+                    screenshot_time)
+            if team_observed:
 
                 for i in self._get_agent_state_records(screenshot_time):
                     update_state_record_list.append(i)
@@ -444,10 +452,12 @@ class AutoBattleAgentContext:
                 for i in other_state_list:
                     update_state_record_list.append(i)
 
-                if playcover_trace_enabled() and self.ctx.is_playcover_touch_ui is True:
-                    self._record_trace_hud(screen_agent_list, other_state_list, screenshot_time)
-
             self.ctx.auto_battle_context.state_record_service.batch_update_states(update_state_record_list)
+            if team_observed and playcover_trace_enabled() and self.ctx.is_playcover_touch_ui is True:
+                self._record_trace_hud(
+                    screen_agent_list, update_state_record_list, screenshot_time,
+                    special_state_list[0] if special_state_list else None,
+                )
         except Exception:
             log.error(gt('识别画面角色失败', model='log'), exc_info=True)
         finally:
@@ -455,19 +465,39 @@ class AutoBattleAgentContext:
 
     def _record_trace_hud(
         self, agents: list[tuple[Agent | None, str | None]], readings: list[StateRecord],
-        captured_at: float,
+        captured_at: float, special: StateRecord | None,
     ) -> None:
         values = {record.state_name: record.value for record in readings}
+        front = agents[0][0] if agents else None
+        velina_front = front is not None and front.agent_id == 'velina'
+        special_detected = (
+            special.value > 0
+            if velina_front and special is not None and special.value is not None else None
+        )
+        special_published = None
+        if velina_front:
+            service = self.ctx.auto_battle_context.state_record_service
+            front_record = service.latest_trace_record('前台-维琳娜')
+            if front_record is None or front_record.trigger_time != captured_at or front_record not in readings:
+                return
+            ready = service.latest_trace_record('维琳娜-特殊技可用')
+            if ready is not None and ready.trigger_time == captured_at and ready in readings:
+                special_published = not ready.is_clear
         sample = _HudSample(
             captured_at, tuple(agent.agent_id if agent is not None else None for agent, _ in agents),
             values.get('蕾米埃尔-虚曜'), values.get('维琳娜-风华'),
+            special_detected, special_published,
         )
         previous, self._trace_hud_sample = self._trace_hud_sample, sample
         if (previous is None
                 or sample.slots != previous.slots
                 or sample.voidflare != previous.voidflare
                 or sample.windbloom != previous.windbloom
+                or sample.special_detected != previous.special_detected
+                or sample.special_published != previous.special_published
+                or (velina_front and captured_at - self._trace_hud_logged_at >= _VELINA_HUD_TRACE_INTERVAL)
                 or self.team_info.first_frame_after_switch == captured_at):
+            self._trace_hud_logged_at = captured_at
             trace_playcover('hud_observed', **sample.fields(time.time()))
 
     def trace_hud_fields(self, now: float) -> dict[str, object]:
