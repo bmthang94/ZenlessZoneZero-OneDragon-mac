@@ -17,10 +17,11 @@ from one_dragon.utils import cv2_utils
 from zzz_od.auto_battle.auto_battle_state import BattleStateEnum as Battle
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Callable, Sequence
 
     from cv2.typing import MatLike
 
+    from one_dragon.base.conditional_operation.state_handler import StateHandler
     from one_dragon.base.screen.template_loader import TemplateLoader
     from zzz_od.game_data.agent import Agent
 
@@ -69,6 +70,34 @@ class PlayCoverCaptureTiming:
 
 
 @dataclass(frozen=True, slots=True)
+class AssistHudRefresh:
+    team_order: tuple[str, ...]
+    gauges: frozenset[str]
+    is_current: Callable[[], bool]
+
+
+def targeted_assist_states(
+    handlers: Sequence[StateHandler], target: str, parent_states: frozenset[str] = frozenset(),
+) -> set[str] | None:
+    """Find the HUD dependencies of the existing rules for this named target."""
+    matched = None
+    for handler in handlers:
+        states = parent_states.union(handler.state_cal_tree.usage_states) if handler.state_cal_tree else parent_states
+        if handler.sub_handlers:
+            used_states = targeted_assist_states(handler.sub_handlers, target, states)
+        elif any(operation.op_name == PromptAction.ASSIST and operation.original_data.get('prompt_agent') == target
+                 for operation in handler.operations):
+            used_states = states
+        else:
+            continue
+        if used_states is not None:
+            if matched is None:
+                matched = set()
+            matched.update(used_states)
+    return matched
+
+
+@dataclass(frozen=True, slots=True)
 class PromptTarget:
     name: str
     point: Point
@@ -82,6 +111,7 @@ class PromptSample:
     viewport: tuple[int, int, Rect] | None = None
     team_observation: tuple[float, float] | None = None
     observation_status: str | None = None
+    dispatchable: bool = True
 
     def target(self, action: PromptAction) -> PromptTarget | None:
         return next((target for kind, target in self.targets if kind == action), None)
@@ -149,7 +179,7 @@ class PlayCoverPrompts:
 
     def eligible(self, action: PromptAction, name: str, now: float, session: float) -> PromptTarget | None:
         sample = self.sample
-        if (sample is None or sample.session != session or sample.captured_at < session
+        if (sample is None or not sample.dispatchable or sample.session != session or sample.captured_at < session
                 or not 0 <= now - sample.captured_at <= PROMPT_MAX_AGE or self.consumed
                 or self.pending is not None):
             return None

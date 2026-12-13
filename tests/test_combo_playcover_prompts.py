@@ -19,6 +19,7 @@ from test_combo_switch_confirmation import AGENTS, frame, match
 from test_combo_touch import TEAM, Trace, guarded
 from test_combo_touch_cancel import prepare_mouse
 
+from one_dragon.base.conditional_operation import operator as conditional_operator
 from one_dragon.base.conditional_operation.operation_def import OperationDef
 from one_dragon.base.conditional_operation.operation_executor import OperationExecutor
 from one_dragon.base.conditional_operation.operator import _QueuedTrigger
@@ -804,6 +805,128 @@ def automatic(replay: tuple[Trace, Pipe], request: pytest.FixtureRequest) -> Aut
     operator.init()
     request.addfinalizer(operator.dispose)
     return operator
+
+
+@pytest.mark.parametrize(('gap', 'offer_age'), [(0.157534, 0.324884), (0.190758, 0.354581)])
+@pytest.mark.parametrize('case', [
+    'fresh', 'no_fan', 'missing_team', 'wrong_order', 'missing_gauge', 'missing_gauge_fresh_prior',
+    'busy', 'no_offer', 'irrelevant', 'replaced', 'window_changed', 'stopped', 'stopped_in_queue',
+    'late_rule', 'expired_during_read',
+])
+def test_assist_refresh_uses_the_offer_frame_before_publishing(
+    replay: tuple[Trace, Pipe], templates: TemplateLoader, automatic: AutoBattleOperator,
+    monkeypatch: pytest.MonkeyPatch, gap: float, offer_age: float, case: str,
+) -> None:
+    trace, pipe = replay
+    battle = trace.battle
+    battle.ctx.template_loader = templates
+    battle.last_check_in_battle = False  # Isolate the prompt branch from the normal rotation.
+    agent = battle.agent_context
+    agent.init_auto_op(automatic)
+    assert agent._check_agent_interval == 0.2
+    service = battle.state_record_service
+    tracker = battle._playcover_prompts
+    team_at = time.time()
+    offer_at = team_at + gap
+    clock = SimpleNamespace(now=offer_at + (0.2 if case == 'missing_gauge_fresh_prior' else offer_age))
+    wall_time = SimpleNamespace(
+        time=lambda: clock.now, monotonic=time.monotonic, sleep=time.sleep,
+        perf_counter=time.perf_counter, perf_counter_ns=time.perf_counter_ns,
+    )
+    for module in (auto_battle_context, conditional_operator, macos_vhid):
+        monkeypatch.setattr(module, 'time', wall_time)
+    wake = Event()
+    triggered = automatic._trigger_scene
+
+    def observe_trigger(name: str, token: _QueuedTrigger) -> None:
+        try:
+            triggered(name, token)
+        finally:
+            if name == ASSIST:
+                wake.set()
+
+    monkeypatch.setattr(automatic, '_trigger_scene', observe_trigger)
+    empty = assist_screen(templates, lit=False)
+    offer = assist_screen(templates)
+    order = TEAM[2:] + TEAM[:2]
+    wind = '维琳娜-风华'
+    reads = []
+
+    def portraits(screen: np.ndarray) -> list[tuple[object, None]]:
+        if screen is offer and case == 'missing_team':
+            return [(AGENTS[name], None) for name in order[:2]]
+        if screen is offer and case == 'wrong_order':
+            return [(AGENTS[name], None) for name in (order[0], order[2], order[1])]
+        return [(AGENTS[name], None) for name in order]
+
+    def gauges(screen: np.ndarray, captured_at: float, *_: object) -> tuple[list, list, list, list[StateRecord]]:
+        reads.append(captured_at)
+        if screen is offer:
+            if case in ('missing_gauge', 'missing_gauge_fresh_prior'):
+                return [], [], [], []
+            if case == 'replaced':
+                battle._observe_playcover_prompts(empty, offer_at + 0.01, in_battle=True)
+            elif case == 'window_changed':
+                monkeypatch.setattr(trace.controller, 'combat_prompt_viewport', lambda *_: (42, 99, WINDOW[2]))
+            elif case == 'stopped':
+                monkeypatch.setattr(battle, 'stop_context', lambda: None)
+                battle.stop_auto_battle()
+            elif case == 'expired_during_read':
+                clock.now = offer_at + 0.651
+        return [], [], [], [StateRecord(wind, captured_at, 0)]
+
+    monkeypatch.setattr(agent, '_check_agent_in_parallel', portraits)
+    monkeypatch.setattr(agent, '_check_all_agent_state', gauges)
+    assert automatic.start_running_async()
+    if case != 'no_fan':
+        service.update_state(StateRecord('自定义-Fan input returned', team_at))
+    battle._check_playcover_agent_and_assist(empty, team_at)
+    assert agent.team_info.observed_at == team_at
+    assert offer_at + offer_age - team_at > 0.45
+    generation = battle._stop_generation
+    if case == 'stopped_in_queue':
+        monkeypatch.setattr(battle, 'stop_context', lambda: None)
+        battle.stop_auto_battle()
+    if case == 'irrelevant':
+        del automatic.trigger_2_scene[ASSIST]
+    if case == 'late_rule':
+        clock.now = offer_at + 0.451
+    if case == 'busy':
+        agent._check_agent_lock.acquire()
+    try:
+        battle._check_playcover_agent_and_assist(empty if case == 'no_offer' else offer, offer_at, generation)
+    finally:
+        if case == 'busy':
+            agent._check_agent_lock.release()
+
+    if case in ('fresh', 'no_fan', 'late_rule'):
+        assert wake.wait(2)
+        deadline = time.monotonic() + 2
+        while automatic._task_future is not None and time.monotonic() < deadline:
+            time.sleep(0.002)
+        assert automatic._task_future is None
+        assert reads == [team_at, offer_at]
+        if case != 'fresh':
+            assert agent._last_check_agent_time == team_at
+        assert service.latest_trace_record(wind).trigger_time == offer_at
+        assert service.latest_trace_record(ASSIST).trigger_time == offer_at
+    elif case != 'stopped':
+        current = service.latest_trace_record(ASSIST)
+        assert current is None or current.is_clear
+    if case in ('busy', 'no_offer', 'wrong_order', 'missing_team', 'irrelevant', 'stopped_in_queue'):
+        assert reads == [team_at]
+    if case == 'replaced':
+        assert tracker.sample.captured_at == offer_at + 0.01
+        assert agent.team_info.observed_at == team_at
+    if case == 'fresh':
+        assert pipe.writes == ['click 1 100']
+        assert (tracker.pending[0], tracker.consumed) == (TEAM[1], True)
+        battle._check_playcover_agent_and_assist(offer, offer_at)
+        assert reads == [team_at, offer_at]
+        assert pipe.writes == ['click 1 100']
+    else:
+        assert pipe.writes == []
+        assert tracker.pending is None and not tracker.consumed
 
 
 @pytest.mark.parametrize('assist', [False, True], ids=['post-fan-next', 'entry-assist'])

@@ -24,6 +24,7 @@ from one_dragon.utils.i18_utils import gt
 from one_dragon.utils.log_utils import log
 from zzz_od.auto_battle.atomic_op.atomic_op_factory import AtomicOpFactory
 from zzz_od.auto_battle.auto_battle_agent_context import (
+    AgentCheckResult,
     AutoBattleAgentContext,
     FrontReadiness,
 )
@@ -37,6 +38,8 @@ from zzz_od.auto_battle.auto_battle_state_record_service import (
 from zzz_od.auto_battle.auto_battle_target_context import AutoBattleTargetContext
 from zzz_od.auto_battle.playcover_prompts import (
     PROMPT_CONFIRM_SECONDS,
+    PROMPT_MAX_AGE,
+    AssistHudRefresh,
     PlayCoverCaptureTiming,
     PlayCoverPrompts,
     PromptAction,
@@ -46,6 +49,7 @@ from zzz_od.auto_battle.playcover_prompts import (
     playcover_chain_time_available,
     recognize_playcover_assist,
     recognize_playcover_chain,
+    targeted_assist_states,
 )
 from zzz_od.controller.button_dispatch import (
     check_dispatch,
@@ -916,7 +920,51 @@ class AutoBattleContext:
         return next((frame for frame in reversed(self._playcover_capture_frames.copy())
                      if frame.captured_at == captured_at), None)
 
-    def _observe_playcover_prompts(self, screen: MatLike, captured_at: float, in_battle: bool) -> None:
+    def _refresh_playcover_assist_hud(
+        self, screen: MatLike, captured_at: float, target: str, order: tuple[Agent | None, ...],
+        still_current: Callable[[], bool],
+    ) -> bool:
+        operator = self.auto_op
+        if operator is None or not still_current():
+            return False
+        scene = operator.trigger_2_scene.get(BattleStateEnum.STATUS_QUICK_ASSIST_READY.value)
+        if scene is None or not order or any(agent is None for agent in order):
+            return False
+        states = targeted_assist_states(scene.handlers, target)
+        if states is None:
+            return False
+        gauges = frozenset(
+            name for entry in AgentEnum
+            for name in (f'{entry.value.agent_name}-能量', *(state.state_name for state in entry.value.state_list or ()))
+            if name in states
+        )
+        tracker = self._playcover_prompts
+
+        def eligible() -> bool:
+            if not still_current() or not 0 <= time.time() - captured_at <= PROMPT_MAX_AGE:
+                return False
+            with tracker.lock:
+                return (tracker.pending is None
+                        and not (tracker.consumed and tracker.offer == ((PromptAction.ASSIST, target),))
+                        and (tracker.sample is None or tracker.sample.captured_at < captured_at))
+
+        if not eligible():
+            return False
+        timing = self._playcover_capture_timing(captured_at)
+        if timing is not None:
+            timing.mark('assist_refresh_start_ms')
+        refresh = AssistHudRefresh(tuple(agent.agent_name for agent in order), gauges, eligible)
+        result = self.agent_context.check_agent_related(screen, captured_at, assist_refresh=refresh)
+        if timing is not None:
+            timing.mark('assist_refresh_end_ms')
+            timing.fields['assist_refresh_result'] = result.name
+        return (result is AgentCheckResult.OBSERVED and eligible()
+                and self.agent_context.team_info.observed_at == captured_at)
+
+    def _observe_playcover_prompts(
+        self, screen: MatLike, captured_at: float, in_battle: bool, *,
+        assist_check: AgentCheckResult | None = None, still_current: Callable[[], bool] | None = None,
+    ) -> None:
         service = self.state_record_service
         session = service.started_at
         tracker = self._playcover_prompts
@@ -930,6 +978,7 @@ class AutoBattleContext:
         with team.update_agent_lock:
             candidates = [(info.agent, info.matched_template_id) for info in team.agent_list if info.agent is not None]
             reserves = {info.agent.agent_name for info in team.agent_list[1:] if info.agent is not None}
+            order = tuple(info.agent for info in team.agent_list) if assist_check is AgentCheckResult.INTERVAL else ()
             team_observation = (team.observed_at, team.last_touch_at) if tracing else None
         if timing is not None:
             timing.mark('chain_team_ready_ms')
@@ -937,23 +986,42 @@ class AutoBattleContext:
         targets = ()
         if reserves and candidates:
             if in_battle:
-                targets = recognize_playcover_assist(screen, self.ctx.template_loader, candidates)
+                if assist_check not in (AgentCheckResult.BUSY, AgentCheckResult.REJECTED):
+                    targets = recognize_playcover_assist(screen, self.ctx.template_loader, candidates)
             elif playcover_chain_time_available(screen):
                 targets = recognize_playcover_chain(screen, self.ctx.template_loader, candidates)
             targets = tuple((action, target) for action, target in targets if target.name in reserves)
         if timing is not None:
             timing.mark('chain_recognized_ms')
         viewport = self.ctx.controller.combat_prompt_viewport(screen) if targets else None
+        dispatchable = viewport is not None
+        if viewport is not None and assist_check is AgentCheckResult.INTERVAL:
+            dispatchable = (still_current is not None
+                            and self._refresh_playcover_assist_hud(screen, captured_at, targets[0][1].name, order,
+                                                                  still_current)
+                            and self.ctx.controller.combat_prompt_viewport(screen) == viewport)
+            if dispatchable and tracing:
+                with team.update_agent_lock:
+                    team_observation = (team.observed_at, team.last_touch_at)
         if timing is not None:
             timing.mark('chain_viewport_done_ms')
         status = None
         if tracing:
-            status = 'recognized' if viewport is not None else 'viewport_unavailable' if targets else 'no_eligible_target'
-        sample = PromptSample(captured_at, session, targets if viewport is not None else (), viewport, team_observation, status)
-        if session != service.started_at or not tracker.observe(sample):
+            if dispatchable:
+                status = 'recognized'
+            elif viewport is not None:
+                status = 'assist_hud_unavailable'
+            else:
+                status = 'viewport_unavailable' if targets else 'no_eligible_target'
+        sample = PromptSample(
+            captured_at, session, targets if viewport is not None else (), viewport, team_observation, status,
+            dispatchable=dispatchable,
+        )
+        if (session != service.started_at or (still_current is not None and not still_current())
+                or not tracker.observe(sample)):
             return
         with tracker.lock:
-            offered = dict(sample.targets) if not tracker.consumed and tracker.pending is None else {}
+            offered = dict(sample.targets) if dispatchable and not tracker.consumed and tracker.pending is None else {}
         if offered and tracing:
             trace_playcover(
                 'prompt_observed', captured_at=captured_at,
@@ -981,7 +1049,13 @@ class AutoBattleContext:
         if timing is not None:
             timing.fields['chain_observation'] = status
             timing.mark('chain_publish_start_ms')
-        service.batch_update_states(updates)
+        with service.session_lock:
+            if session != service.started_at or (still_current is not None and not still_current()):
+                return
+            with tracker.lock:
+                if tracker.sample is not sample:
+                    return
+            service.batch_update_states(updates)
         if timing is not None:
             timing.mark('chain_publish_end_ms')
             if offered and captured_at - self._last_chain_capture_trace_at >= 1:
@@ -992,14 +1066,36 @@ class AutoBattleContext:
                     trace_playcover, 'chain_capture_timing', captured_at=captured_at, frames=frames,
                 )
 
-    def _check_playcover_agent_and_assist(self, screen: MatLike, captured_at: float) -> None:
+    def _check_playcover_agent_and_assist(
+        self, screen: MatLike, captured_at: float, generation: int | None = None,
+    ) -> None:
         # Publish the same frame's front and gauges before an Assist can trigger.
+        session = self.state_record_service.started_at
+        if generation is None:
+            generation = self._stop_generation
+        operator = self.auto_op
+        tracker = self._playcover_prompts
+        team = self.agent_context.team_info
+        previous = tracker.sample
+        if previous is not None and captured_at <= previous.captured_at:
+            return
+
+        def still_current() -> bool:
+            return (not self._stopping and generation == self._stop_generation
+                    and operator is self.auto_op and tracker is self._playcover_prompts
+                    and team is self.agent_context.team_info
+                    and session == self.state_record_service.started_at and captured_at >= session)
+
+        if not still_current():
+            return
         timing = self._playcover_capture_timing(captured_at)
         if timing is None:
-            self.agent_context.check_agent_related(screen, captured_at)
+            result = self.agent_context.check_agent_related(screen, captured_at)
         else:
-            self.agent_context.check_agent_related(screen, captured_at, timing=timing)
-        self._observe_playcover_prompts(screen, captured_at, in_battle=True)
+            result = self.agent_context.check_agent_related(screen, captured_at, timing=timing)
+        if still_current():
+            self._observe_playcover_prompts(screen, captured_at, in_battle=True, assist_check=result,
+                                            still_current=still_current)
 
     def switch_by_name(self, agent_name: str) -> None:
         pos = self.agent_context.team_info.get_agent_pos_by_name(agent_name)
@@ -1031,6 +1127,7 @@ class AutoBattleContext:
         if screen is None:
             return self.last_check_in_battle
 
+        generation = self._stop_generation
         timing = self._playcover_capture_timing(screenshot_time)
         if timing is not None:
             timing.mark('battle_check_start_ms')
@@ -1104,10 +1201,16 @@ class AutoBattleContext:
                 future_list.append(_battle_state_check_executor.submit(self.dodge_context.check_dodge_flash, screen, screenshot_time, audio_future))
 
             # 角色状态
-            check_agent = self._check_playcover_agent_and_assist if targeted_playcover else self.agent_context.check_agent_related
             if timing is not None:
                 timing.mark('agent_queued_ms')
-            future_list.append(_battle_state_check_executor.submit(check_agent, screen, screenshot_time))
+            if targeted_playcover:
+                future_list.append(_battle_state_check_executor.submit(
+                    self._check_playcover_agent_and_assist, screen, screenshot_time, generation,
+                ))
+            else:
+                future_list.append(_battle_state_check_executor.submit(
+                    self.agent_context.check_agent_related, screen, screenshot_time,
+                ))
 
             # 目标状态
             future_list.append(_battle_state_check_executor.submit(self.target_context.run_all_checks, screen, screenshot_time))

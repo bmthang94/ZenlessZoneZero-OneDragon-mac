@@ -7,6 +7,7 @@ import time
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
+from enum import Enum, auto
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -38,7 +39,10 @@ from zzz_od.game_data.agent import (
 if TYPE_CHECKING:
     from one_dragon.base.geometry.rectangle import Rect
     from zzz_od.auto_battle.auto_battle_operator import AutoBattleOperator
-    from zzz_od.auto_battle.playcover_prompts import PlayCoverCaptureTiming
+    from zzz_od.auto_battle.playcover_prompts import (
+        AssistHudRefresh,
+        PlayCoverCaptureTiming,
+    )
     from zzz_od.context.zzz_context import ZContext
 
 _battle_agent_context_executor = ThreadPoolExecutor(thread_name_prefix='od_battle_agent_context', max_workers=16)
@@ -47,6 +51,14 @@ _AGENT_LIST_DIFF_SECONDS: float = 30.0  # 名单持续对不上这个时长就�
 _VELINA_HUD_TRACE_INTERVAL: float = 2.0
 _SPECIAL_TRACE_INTERVAL: float = 1.0
 _SPECIAL_TRACE_CROP_LIMIT: int = 6
+
+
+class AgentCheckResult(Enum):
+    OBSERVED = auto()
+    INTERVAL = auto()
+    BUSY = auto()
+    REJECTED = auto()
+
 
 _agent_state_check_method: dict[AgentStateCheckWay, Callable] = {
     AgentStateCheckWay.COLOR_RANGE_CONNECT: agent_state_checker.check_cnt_by_color_range,
@@ -428,7 +440,8 @@ class AutoBattleAgentContext:
 
     def check_agent_related(
         self, screen: MatLike, screenshot_time: float, *, timing: PlayCoverCaptureTiming | None = None,
-    ) -> None:
+        assist_refresh: AssistHudRefresh | None = None,
+    ) -> AgentCheckResult:
         """Recognize the team and publish states with the screenshot timestamp."""
         if timing is not None:
             timing.mark('agent_start_ms')
@@ -436,14 +449,18 @@ class AutoBattleAgentContext:
             if timing is not None:
                 timing.fields['agent_result'] = 'lock_busy'
                 timing.mark('agent_end_ms')
-            return
+            return AgentCheckResult.BUSY
 
         try:
-            if screenshot_time - self._last_check_agent_time < cal_utils.random_in_range(self._check_agent_interval):
-                if timing is not None:
-                    timing.fields['agent_result'] = 'interval'
-                return
-            self._last_check_agent_time = screenshot_time
+            team = self.team_info
+            if assist_refresh is None:
+                if screenshot_time - self._last_check_agent_time < cal_utils.random_in_range(self._check_agent_interval):
+                    if timing is not None:
+                        timing.fields['agent_result'] = 'interval'
+                    return AgentCheckResult.INTERVAL
+                self._last_check_agent_time = screenshot_time
+            elif screenshot_time <= self._last_check_agent_time or not assist_refresh.is_current():
+                return AgentCheckResult.REJECTED
 
             capture_screen = screen
             if self.ctx.is_playcover_touch_ui is True:
@@ -453,7 +470,12 @@ class AutoBattleAgentContext:
             if timing is not None:
                 timing.mark('agent_portraits_done_ms')
                 timing.fields['agent_portraits'] = sum(agent is not None for agent, _ in screen_agent_list)
-            if self._should_force_check_all_agents(screen_agent_list):
+            if assist_refresh is not None:
+                actual_order = tuple(agent.agent_name for agent, _ in screen_agent_list if agent is not None)
+                if (len(actual_order) != len(screen_agent_list) or actual_order != assist_refresh.team_order
+                        or not assist_refresh.is_current()):
+                    return AgentCheckResult.REJECTED
+            elif self._should_force_check_all_agents(screen_agent_list):
                 self.team_info.request_check_all_agents()
                 self._last_check_agent_time = 0
 
@@ -466,27 +488,41 @@ class AutoBattleAgentContext:
             energy_state_list, special_state_list, ultimate_state_list, other_state_list = self._check_all_agent_state(
                 screen, screenshot_time, screen_agent_list, trace,
             )
+            if assist_refresh is not None:
+                observed_gauges = {
+                    record.state_name for record in other_state_list
+                    if record.trigger_time == screenshot_time and record.value is not None and not record.is_clear
+                }
+                observed_gauges.update(
+                    f'{name}-能量' for name, record in zip(assist_refresh.team_order, energy_state_list, strict=False)
+                    if record is not None and record.trigger_time == screenshot_time and record.value is not None
+                )
+                if not assist_refresh.gauges <= observed_gauges or not assist_refresh.is_current():
+                    return AgentCheckResult.REJECTED
 
             update_state_record_list = []
             # 尝试更新代理人列表 成功的话 更新状态记录
-            team_observed = self.team_info.update_agent_list(
+            team_observed = team.update_agent_list(
                     screen_agent_list,
                     [(i.value if i is not None else 0) for i in energy_state_list],
                     [(i.value if i is not None else 0) for i in special_state_list],
                     [(i.value if i is not None else 0) for i in ultimate_state_list],
                     screenshot_time)
             if team_observed:
-
-                for i in self._get_agent_state_records(screenshot_time):
-                    update_state_record_list.append(i)
-
-                # 只有代理人列表更新成功 本次识别的状态才可用
-                for i in other_state_list:
-                    update_state_record_list.append(i)
+                states = self._get_agent_state_records(screenshot_time, allow_auto_ultimate=assist_refresh is None)
+                update_state_record_list.extend(states)
+                update_state_record_list.extend(other_state_list)
 
             battle = self.ctx.auto_battle_context
             service = battle.state_record_service
-            service.batch_update_states(update_state_record_list)
+            if assist_refresh is None:
+                service.batch_update_states(update_state_record_list)
+            else:
+                with service.session_lock:
+                    if (not team_observed or not states or team is not self.team_info
+                            or not assist_refresh.is_current()):
+                        return AgentCheckResult.REJECTED
+                    service.batch_update_states(update_state_record_list)
             if timing is not None:
                 timing.mark('agent_publish_done_ms')
                 timing.fields['agent_result'] = 'team_observed' if team_observed else 'team_rejected'
@@ -503,10 +539,12 @@ class AutoBattleAgentContext:
                 self._log_special_trace(trace, capture_screen, screenshot_time, special, published)
             if team_observed and playcover_trace_enabled() and self.ctx.is_playcover_touch_ui is True:
                 self._record_trace_hud(screen_agent_list, update_state_record_list, screenshot_time, special)
+            return AgentCheckResult.OBSERVED if team_observed else AgentCheckResult.REJECTED
         except Exception:
             if timing is not None:
                 timing.fields['agent_result'] = 'error'
             log.error(gt('识别画面角色失败', model='log'), exc_info=True)
+            return AgentCheckResult.REJECTED
         finally:
             self._check_agent_lock.release()
             if timing is not None:
@@ -1134,7 +1172,9 @@ class AutoBattleAgentContext:
                 return float('inf')
             return team.observed_at
 
-    def _get_agent_state_records(self, update_time: float, switch: bool = False) -> list[StateRecord]:
+    def _get_agent_state_records(
+        self, update_time: float, switch: bool = False, *, allow_auto_ultimate: bool = True,
+    ) -> list[StateRecord]:
         """
         获取代理人相关的状态
         :param update_time:
@@ -1183,7 +1223,7 @@ class AutoBattleAgentContext:
                 state_records.append(FrontReadiness(BattleStateEnum.STATUS_ULTIMATE_READY, update_time, ultimate_ready))
 
                 # 自动释放终结技逻辑
-                if (ultimate_ready and
+                if (allow_auto_ultimate and ultimate_ready and
                     self.ctx.auto_battle_context.auto_ultimate_enabled and
                     self.ctx.auto_battle_context.auto_op is not None and
                     self.ctx.auto_battle_context.auto_op.is_running):
