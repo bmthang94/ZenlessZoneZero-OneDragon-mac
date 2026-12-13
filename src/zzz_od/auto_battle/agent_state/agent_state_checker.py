@@ -31,6 +31,33 @@ class PlayCoverSpecialTrace:
     crop: MatLike | None = None
 
 
+def _playcover_special_srgb_scores(
+    button: MatLike, artwork: MatLike, colored: MatLike,
+) -> tuple[float, float]:
+    """Match the bright blue and red regions of sRGB capture separately."""
+    red, _, blue = artwork.astype(np.int16).transpose(2, 0, 1)
+    blue_region = colored & (blue >= 195) & (blue - red >= 60)
+    red_region = colored & (red >= 186) & (red - blue >= 90)
+    if not blue_region.any() or not red_region.any():
+        return 0.0, 0.0
+
+    # sRGB captures retain the bright blue and raise the red highlights while
+    # reducing green by different amounts in the two regions. Compare the
+    # aligned pixels against those brightness and saturation ranges.
+    seen_red, seen_green, seen_blue = button.astype(np.int16).transpose(2, 0, 1)
+    blue_matches = (
+        (np.abs(seen_blue - blue - 9) <= 15)
+        & (np.abs(seen_red - red) <= 30)
+        & (seen_green >= 0.38 * blue) & (seen_green <= 0.46 * blue)
+    )
+    red_matches = (
+        (np.abs(seen_red - red - 42) <= 14)
+        & (np.abs(seen_blue - blue) <= 12)
+        & (seen_green >= 0.21 * red) & (seen_green <= 0.31 * red)
+    )
+    return float(blue_matches[blue_region].mean()), float(red_matches[red_region].mean())
+
+
 def check_playcover_front_special(
     ctx: ZContext, screen: MatLike, trace: PlayCoverSpecialTrace | None = None,
 ) -> int:
@@ -103,16 +130,24 @@ def check_playcover_front_special(
     difference = np.abs(button.astype(np.int16) - raw).max(axis=2)
     color_matches = (difference[colored] <= _PLAYCOVER_SPECIAL_COLOR_DELTA).mean()
     glyph_matches = (difference[center][dark_glyph] <= _PLAYCOVER_SPECIAL_GLYPH_DELTA).mean()
-    color_ok = color_matches >= _PLAYCOVER_SPECIAL_COLOR_THRESHOLD
     glyph_ok = glyph_matches >= _PLAYCOVER_SPECIAL_GLYPH_THRESHOLD
+    color_match = 'template_rgb' if color_matches >= _PLAYCOVER_SPECIAL_COLOR_THRESHOLD else None
+    if color_match is None and glyph_ok:
+        blue_score, red_score = _playcover_special_srgb_scores(button, raw, colored)
+        if min(blue_score, red_score) >= _PLAYCOVER_SPECIAL_COLOR_THRESHOLD:
+            color_match = 'srgb_artwork'
+        if trace is not None:
+            trace.fields.update(srgb_blue_score=round(blue_score, 5), srgb_red_score=round(red_score, 5))
+
     if trace is not None:
         trace.fields.update(
             color_score=round(float(color_matches), 5),
+            color_match=color_match,
             glyph_score=round(float(glyph_matches), 5),
-            decision='color_below_threshold' if not color_ok else
+            decision='color_below_threshold' if color_match is None else
             'glyph_below_threshold' if not glyph_ok else 'ready',
         )
-    return int(color_ok and glyph_ok)
+    return int(color_match is not None and glyph_ok)
 
 
 def get_template(ctx: ZContext, state_def: AgentStateDef,

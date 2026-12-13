@@ -247,19 +247,32 @@ def touch_special_screen(templates: TemplateLoader) -> MatLike:
     return screen
 
 
+def _synthetic_managed_rgb(button: MatLike) -> MatLike:
+    """Simulate the observed saturation shift on shipped artwork without game crops."""
+    return cv2.transform(button, np.array([
+        [1.65, -1.19, 0.16, 2.27],
+        [-0.15, 0.82, 0.13, 0.88],
+        [0.02, -0.21, 1.13, -0.71],
+    ]))
+
+
+@pytest.mark.parametrize('managed_rgb', [False, True], ids=['template-rgb', 'managed-rgb'])
 @pytest.mark.parametrize(
     'variant',
     [
         'ready', 'missing', 'grey', 'dim', 'purple', 'occluded',
-        'cooldown-number', 'cooldown-sector', 'misplaced',
+        'cooldown-number', 'cooldown-sector', 'misplaced', 'red-ink-dimmed', 'blue-ink-dimmed',
         'btn_normal_attack_playcover', 'btn_ban_special_attack',
     ],
 )
 def test_playcover_front_special_requires_enabled_icon(
-    battle: AutoBattleContext, touch_special_screen: MatLike, variant: str,
+    battle: AutoBattleContext, touch_special_screen: MatLike, variant: str, managed_rgb: bool,
 ) -> None:
     battle.ctx.is_playcover_touch_ui = True
     button = touch_special_screen[841:960, 1372:1478]
+    red, _, blue = button.astype(np.int16).transpose(2, 0, 1)
+    if managed_rgb:
+        button[:] = _synthetic_managed_rgb(button)
     if variant == 'missing':
         button[:] = 0
     elif variant == 'grey':
@@ -280,10 +293,18 @@ def test_playcover_front_special_requires_enabled_icon(
     elif variant == 'misplaced':
         touch_special_screen[841:960, 1530:1636] = button
         button[:] = 0
+    elif variant == 'red-ink-dimmed':
+        pixels = (red >= 186) & (red - blue >= 90)
+        button[pixels] = (button[pixels] * 0.85).astype(np.uint8)
+    elif variant == 'blue-ink-dimmed':
+        pixels = (blue >= 195) & (blue - red >= 60)
+        button[pixels] = (button[pixels] * 0.85).astype(np.uint8)
     elif variant.startswith('btn_'):
         path = Path(__file__).resolve().parents[1] / 'assets/template/battle' / variant / 'raw.png'
         unrelated = cv2.cvtColor(cv2.imread(str(path)), cv2.COLOR_BGR2RGB)
         button[:] = cv2.resize(unrelated, (106, 119), interpolation=cv2.INTER_AREA)
+        if managed_rgb:
+            button[:] = _synthetic_managed_rgb(button)
 
     reading = battle.agent_context._check_agent_state(
         touch_special_screen, 100, agents.CheckAgentState(CommonAgentStateEnum.SPECIAL_31.value),
