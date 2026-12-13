@@ -39,6 +39,7 @@ from zzz_od.auto_battle.playcover_prompts import (
     PromptAction,
     PromptExpired,
     PromptSample,
+    playcover_chain_time_available,
     recognize_playcover_assist,
     recognize_playcover_chain,
 )
@@ -827,10 +828,8 @@ class AutoBattleContext:
         if reserves and candidates:
             if in_battle:
                 targets = recognize_playcover_assist(screen, self.ctx.template_loader, candidates)
-            else:
+            elif playcover_chain_time_available(screen):
                 targets = recognize_playcover_chain(screen, self.ctx.template_loader, candidates)
-                if targets and not self._check_chain_bar(screen, captured_at, publish=False):
-                    targets = ()
             targets = tuple((action, target) for action, target in targets if target.name in reserves)
         viewport = self.ctx.controller.combat_prompt_viewport(screen) if targets else None
         sample = PromptSample(captured_at, session, targets if viewport is not None else (), viewport)

@@ -43,9 +43,11 @@ _PROMPT_REARM_SECONDS = 0.15
 _QUICK_RECT = Rect(1638, 632, 1810, 792)
 _QUICK_CENTER = Point(1720, 709)
 _QUICK_SIZE = (106, 125)
-# Measured on the recorded mobile Chain selection cards at 1920 x 1080.
-_CHAIN_CENTERS = (Point(421, 900), Point(1501, 900))
-_CHAIN_SEARCH = tuple(Rect(p.x - 80, p.y - 95, p.x + 80, p.y + 95) for p in _CHAIN_CENTERS)
+# The mobile cards stretch the square templates in the normalized 1920 × 1080 frame.
+_CHAIN_CENTERS = (Point(421, 876), Point(1499, 876))
+_CHAIN_SIZE = (126, 140)
+_CHAIN_SEARCH = tuple(Rect(p.x - 80, p.y - 84, p.x + 80, p.y + 84) for p in _CHAIN_CENTERS)
+_CHAIN_TIMER = Rect(813, 869, 1098, 886)
 _PORTRAIT_THRESHOLD = 0.8
 _PORTRAIT_MARGIN = 0.04
 
@@ -201,15 +203,27 @@ def recognize_playcover_chain(
 ) -> tuple[tuple[PromptAction, PromptTarget], ...]:
     if screen.shape != (1080, 1920, 3):
         return ()
-    names: list[str] = []
+    targets: list[PromptTarget] = []
     for rect in _CHAIN_SEARCH:
-        match = _match_portrait(cv2_utils.crop_image_only(screen, rect), loader, agents, 'avatar_chain_')
+        match = _match_portrait(
+            cv2_utils.crop_image_only(screen, rect), loader, agents, 'avatar_chain_', _CHAIN_SIZE,
+        )
         if match is None:
             return ()
-        names.append(match[0])
-    if names[0] == names[1]:
+        name, center = match
+        targets.append(PromptTarget(name, center + rect.left_top))
+    if targets[0].name == targets[1].name:
         return ()
-    return (
-        (PromptAction.CHAIN_LEFT, PromptTarget(names[0], _CHAIN_CENTERS[0])),
-        (PromptAction.CHAIN_RIGHT, PromptTarget(names[1], _CHAIN_CENTERS[1])),
-    )
+    return (PromptAction.CHAIN_LEFT, targets[0]), (PromptAction.CHAIN_RIGHT, targets[1])
+
+
+def playcover_chain_time_available(screen: MatLike) -> bool:
+    """Check for enough of the mobile countdown's centered orange fill to select safely."""
+    if screen.shape != (1080, 1920, 3):
+        return False
+    crop = cv2_utils.crop_image_only(screen, _CHAIN_TIMER).astype(np.int16)
+    red, green, blue = np.moveaxis(crop, -1, 0)
+    warm = (red > 140) & (red - green > 55) & (red - blue > 45)
+    # Count columns with a substantial part of the fill. The bar shrinks
+    # symmetrically and can have gaps from its translucent overlay.
+    return bool(np.count_nonzero(np.count_nonzero(warm, axis=0) >= 8) >= 250)

@@ -47,6 +47,7 @@ from zzz_od.auto_battle.playcover_prompts import (
     PromptAction,
     PromptSample,
     PromptTarget,
+    playcover_chain_time_available,
     recognize_playcover_assist,
     recognize_playcover_chain,
 )
@@ -56,8 +57,8 @@ SOURCE = Path(__file__).resolve().parents[1]
 GUIDE = SOURCE / 'config/auto_battle' / f'{GUIDE_NAME}.yml'
 WINDOW = (41, 99, Rect(100, 100, 1271, 689))
 ASSIST_POINT = Point(1720, 709)
-CHAIN_LEFT = Point(421, 900)
-CHAIN_RIGHT = Point(1501, 900)
+CHAIN_LEFT = Point(421, 876)
+CHAIN_RIGHT = Point(1499, 876)
 ASSIST = Battle.STATUS_QUICK_ASSIST_READY.value
 CHAIN = Battle.STATUS_CHAIN_READY.value
 CANDIDATES = [(entry.value, None) for entry in (AgentEnum.REMIELLE, AgentEnum.PHOENIX, AgentEnum.VELINA)]
@@ -87,7 +88,8 @@ def assist_screen(templates: TemplateLoader, *, lit: bool = True) -> np.ndarray:
 def chain_screen(templates: TemplateLoader, left: str, right: str) -> np.ndarray:
     screen = np.zeros((1080, 1920, 3), dtype=np.uint8)
     for point, key in ((CHAIN_LEFT, left), (CHAIN_RIGHT, right)):
-        art = templates.get_template('battle', f'avatar_chain_{key}').raw
+        template = templates.get_template('battle', f'avatar_chain_{key}')
+        art = cv2.resize(template.raw, (126, 140))
         h, w = art.shape[:2]
         screen[point.y - h // 2:point.y - h // 2 + h, point.x - w // 2:point.x - w // 2 + w] = art
     return screen
@@ -287,7 +289,7 @@ def test_assist_consumes_offer_and_waits_for_post_input_hud(
 
 @pytest.mark.parametrize('phoenix_side', ['left', 'right'])
 def test_chain_chooses_offered_side_from_the_live_rule(
-    replay: tuple[Trace, Pipe], phoenix_side: str, templates: TemplateLoader, monkeypatch: pytest.MonkeyPatch,
+    replay: tuple[Trace, Pipe], phoenix_side: str, templates: TemplateLoader,
 ) -> None:
     trace, pipe = replay
     name = 'Prompt replay'
@@ -308,19 +310,30 @@ def test_chain_chooses_offered_side_from_the_live_rule(
         frame(trace, 2)
         left, right = ('phoenix', 'remielle') if phoenix_side == 'left' else ('remielle', 'phoenix')
         screen = chain_screen(templates, left, right)
-        timer = False
-        def check_timer(*_args: object, publish: bool = True) -> bool:
-            assert publish is False
-            return timer
-        monkeypatch.setattr(trace.battle, '_check_chain_bar', check_timer)
         trace.battle._observe_playcover_prompts(screen, time.time(), in_battle=False)
         assert op.trigger_2_scene[CHAIN].match_execution(time.time()) is None
-        timer = True
+        screen[869:886, 835:1085] = (211, 106, 42)
         trace.battle._observe_playcover_prompts(screen, time.time(), in_battle=False)
         assert match(op, f'on {phoenix_side}', CHAIN).run_async().result(timeout=3)
         assert pipe.positions == [(CHAIN_LEFT if phoenix_side == 'left' else CHAIN_RIGHT).tuple()]
     finally:
         op.dispose()
+
+
+@pytest.mark.parametrize(('width', 'height', 'rgb', 'available'), [
+    pytest.param(0, 17, (211, 106, 42), False, id='missing'),
+    pytest.param(249, 17, (211, 106, 42), False, id='too-late'),
+    pytest.param(250, 17, (211, 106, 42), True, id='minimum-fill'),
+    pytest.param(285, 1, (211, 106, 42), False, id='colored-line'),
+    pytest.param(285, 17, (211, 170, 142), False, id='wrong-color'),
+])
+def test_playcover_chain_time_requires_enough_orange_fill(
+    width: int, height: int, rgb: tuple[int, int, int], available: bool,
+) -> None:
+    screen = np.zeros((1080, 1920, 3), dtype=np.uint8)
+    x = 960 - width // 2
+    screen[869:869 + height, x:x + width] = rgb
+    assert playcover_chain_time_available(screen) is available
 
 
 def test_masked_portraits_and_ready_rim_distinguish_mobile_prompts(
@@ -338,6 +351,7 @@ def test_masked_portraits_and_ready_rim_distinguish_mobile_prompts(
     chain = dict(recognize_playcover_chain(choices, templates, CANDIDATES))
     assert chain[PromptAction.CHAIN_LEFT].name == TEAM[0]
     assert chain[PromptAction.CHAIN_RIGHT].name == TEAM[1]
+    assert chain[PromptAction.CHAIN_RIGHT].point.tuple() == CHAIN_RIGHT.tuple()
 
 
 @pytest.fixture(params=[False, True], ids=['source', 'merged'])
