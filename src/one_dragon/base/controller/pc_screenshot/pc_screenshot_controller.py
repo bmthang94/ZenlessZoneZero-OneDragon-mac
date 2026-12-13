@@ -164,6 +164,10 @@ class PcScreenshotController:
         strategy = self.strategies.get(ScreenshotMethodEnum.PIL.value.value)
         return strategy.take_mac_capture_trace() if isinstance(strategy, PilScreencapper) else None
 
+    def take_mac_capture_viewport(self) -> tuple[int, Rect] | None:
+        strategy = self.strategies.get(ScreenshotMethodEnum.PIL.value.value)
+        return strategy.take_mac_capture_viewport() if isinstance(strategy, PilScreencapper) else None
+
     def _get_method_priority_list(self, method: str) -> list:
         """获取截图方法的优先级列表
 

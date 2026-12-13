@@ -1,0 +1,348 @@
+"""Replay mobile prompt inputs without sending game or desktop input."""
+
+from __future__ import annotations
+
+import hashlib
+import time
+from copy import deepcopy
+from pathlib import Path
+from types import SimpleNamespace
+
+import cv2
+import numpy as np
+import pytest
+import yaml
+from test_combo_hid_submission import Pipe
+from test_combo_switch_confirmation import frame, match
+from test_combo_touch import TEAM, Trace
+from test_combo_touch_cancel import prepare_mouse
+
+from one_dragon.base.conditional_operation.operation_def import OperationDef
+from one_dragon.base.conditional_operation.operation_executor import OperationExecutor
+from one_dragon.base.conditional_operation.state_recorder import StateRecord
+from one_dragon.base.geometry.point import Point
+from one_dragon.base.geometry.rectangle import Rect
+from one_dragon.base.screen.template_loader import TemplateLoader
+from one_dragon.utils import os_utils
+from zzz_od.application.battle_assistant.combo_editor.remielle_automatic import (
+    GUIDE_NAME,
+    GUIDE_SHA256,
+    PRESET_NAME,
+    _chain_scene,
+    derive_automatic_rotation,
+)
+from zzz_od.application.battle_assistant.combo_editor.storage import (
+    load_draft,
+    save_new,
+)
+from zzz_od.application.battle_assistant.combo_editor.touch import validate_touch_preset
+from zzz_od.auto_battle.atomic_op import btn_common
+from zzz_od.auto_battle.auto_battle_operator import AutoBattleOperator
+from zzz_od.auto_battle.auto_battle_state import BattleStateEnum as Battle
+from zzz_od.auto_battle.playcover_prompts import (
+    PromptAction,
+    PromptSample,
+    PromptTarget,
+    recognize_playcover_assist,
+    recognize_playcover_chain,
+)
+from zzz_od.game_data.agent import AgentEnum
+
+SOURCE = Path(__file__).resolve().parents[1]
+GUIDE = SOURCE / 'config/auto_battle' / f'{GUIDE_NAME}.yml'
+WINDOW = (41, 99, Rect(100, 100, 1271, 689))
+ASSIST_POINT = Point(1720, 709)
+CHAIN_LEFT = Point(421, 900)
+CHAIN_RIGHT = Point(1501, 900)
+ASSIST = Battle.STATUS_QUICK_ASSIST_READY.value
+CHAIN = Battle.STATUS_CHAIN_READY.value
+CANDIDATES = [(entry.value, None) for entry in (AgentEnum.REMIELLE, AgentEnum.PHOENIX, AgentEnum.VELINA)]
+
+
+@pytest.fixture
+def templates(monkeypatch: pytest.MonkeyPatch) -> TemplateLoader:
+    loader = TemplateLoader()
+    with monkeypatch.context() as patch:
+        patch.setattr(os_utils, 'get_work_dir', lambda: str(SOURCE))
+        for agent, _ in CANDIDATES:
+            for key in agent.template_id_list:
+                for prefix in ('avatar_chain_', 'avatar_quick_'):
+                    assert loader.get_template('battle', prefix + key) is not None
+    return loader
+
+
+def assist_screen(templates: TemplateLoader, *, lit: bool = True) -> np.ndarray:
+    screen = np.zeros((1080, 1920, 3), dtype=np.uint8)
+    phoenix = templates.get_template('battle', 'avatar_quick_phoenix')
+    screen[647:772, 1667:1773] = cv2.resize(phoenix.raw, (106, 125))
+    if lit:
+        cv2.ellipse(screen, (1720, 709), (72, 82), 0, 0, 360, (235, 90, 44), 7)
+    return screen
+
+
+def chain_screen(templates: TemplateLoader, left: str, right: str) -> np.ndarray:
+    screen = np.zeros((1080, 1920, 3), dtype=np.uint8)
+    for point, key in ((CHAIN_LEFT, left), (CHAIN_RIGHT, right)):
+        art = templates.get_template('battle', f'avatar_chain_{key}').raw
+        h, w = art.shape[:2]
+        screen[point.y - h // 2:point.y - h // 2 + h, point.x - w // 2:point.x - w // 2 + w] = art
+    return screen
+
+
+@pytest.fixture
+def replay(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Trace, Pipe]:
+    monkeypatch.setattr(os_utils, 'get_work_dir', lambda: str(tmp_path))
+    monkeypatch.setattr(btn_common, 'time', SimpleNamespace(sleep=lambda _seconds: None))
+    trace = Trace(monkeypatch)
+    trace.battle.ctx.is_playcover_touch_ui = True
+    monkeypatch.setattr(trace.controller, 'combat_prompt_viewport', lambda *_: WINDOW)
+    pipe = Pipe(trace, monkeypatch)
+    prepare_mouse(trace, monkeypatch, ASSIST_POINT, pipe.gate)
+    monkeypatch.setattr(trace.controller, '_get_mac_virtual_hid_mouse', lambda: pipe.mouse)
+    return trace, pipe
+
+
+def observe_assist(trace: Trace, *, age: float = 0, name: str = TEAM[1]) -> float:
+    when = time.time() - age
+    trace.battle._playcover_prompts.observe(PromptSample(
+        when, trace.battle.state_record_service.started_at,
+        ((PromptAction.ASSIST, PromptTarget(name, ASSIST_POINT)),), WINDOW,
+    ))
+    return when
+
+
+def prompt_run(trace: Trace, action: PromptAction = PromptAction.ASSIST) -> OperationExecutor:
+    atom = trace.battle.atomic_op_factory.get_atomic_op(OperationDef(
+        {'op_name': action.value, 'prompt_agent': TEAM[1]},
+    ))
+    return OperationExecutor([atom], time.time())
+
+
+@pytest.mark.parametrize('reason', ['stale', 'future', 'wrong', 'locked', 'cancelled', 'changed_window', 'expired_at_write'])
+def test_invalid_assist_never_writes(
+    replay: tuple[Trace, Pipe], monkeypatch: pytest.MonkeyPatch, reason: str,
+) -> None:
+    trace, pipe = replay
+    frame(trace, 2)
+    observe_assist(
+        trace,
+        age=1 if reason == 'stale' else -1 if reason == 'future' else 0,
+        name=TEAM[0] if reason == 'wrong' else TEAM[1],
+    )
+    if reason == 'locked':
+        trace.controller._touch_held = True
+    if reason == 'changed_window':
+        monkeypatch.setattr(trace.controller, 'combat_prompt_viewport', lambda: (42, 99, WINDOW[2]))
+    if reason in ('cancelled', 'expired_at_write'):
+        pipe.gate.resume.clear()
+    run = prompt_run(trace)
+    result = run.run_async()
+    try:
+        if reason == 'expired_at_write':
+            assert pipe.gate.entered.wait(2)
+            trace.battle._playcover_prompts.observe(PromptSample(time.time(), 0))
+        elif reason == 'cancelled':
+            assert pipe.gate.entered.wait(2)
+            run.stop()
+    finally:
+        pipe.gate.resume.set()
+    result.result(timeout=3)
+    if reason == 'locked':
+        trace.controller._touch_held = False
+    assert pipe.writes == []
+
+
+@pytest.mark.parametrize('ack', ['OK', 'timeout'])
+def test_assist_consumes_offer_and_waits_for_post_input_hud(
+    replay: tuple[Trace, Pipe], ack: str,
+) -> None:
+    trace, pipe = replay
+    started = frame(trace, 2)
+    observe_assist(trace)
+    pipe.response = ack
+    assert prompt_run(trace).run_async().result(timeout=3)
+    team = trace.battle.agent_context.team_info
+    tracker = trace.battle._playcover_prompts
+    assert pipe.writes == ['click 1 100']
+    assert pipe.positions == [ASSIST_POINT.tuple()]
+    assert team.last_touch_at > started
+    assert trace.battle.playcover_prompt_pending(time.time())
+    assert tracker.confirm(TEAM[1], started) is None
+    assert tracker.confirm(TEAM[0], time.time()) is None
+    assert prompt_run(trace).run_async().result(timeout=3)
+    assert pipe.writes == ['click 1 100']
+
+    confirmed = frame(trace, 1)
+    trace.battle.confirm_playcover_prompt(TEAM[1], confirmed)
+    assert not trace.battle.playcover_prompt_pending(confirmed)
+    assert trace.battle.state_record_service.get_state_recorder(f'前台-{TEAM[1]}').last_record_time == confirmed
+
+    frame(trace, 2)
+    observe_assist(trace)
+    assert prompt_run(trace).run_async().result(timeout=3)
+    assert len(pipe.writes) == 1
+    tracker.observe(PromptSample(tracker.sample.captured_at + .001, 0))
+    tracker.observe(PromptSample(tracker.sample.captured_at + .2, 0))
+    # Two demonstrably absent frames end the old offer. A session restart
+    # cannot reuse a frame from before its own start time.
+    assert tracker.consumed is False
+
+
+@pytest.mark.parametrize('phoenix_side', ['left', 'right'])
+def test_chain_chooses_offered_side_from_the_live_rule(
+    replay: tuple[Trace, Pipe], phoenix_side: str, templates: TemplateLoader, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    trace, pipe = replay
+    name = 'Prompt replay'
+    data = {
+        'team_list': [TEAM],
+        'scenes': [
+            {'handlers': [{'states': '', 'operations': [{'op_name': '等待秒数', 'seconds': .1}]}]},
+            _chain_scene(),
+        ],
+    }
+    validate_touch_preset(data)
+    assert save_new(name, data) == name
+    op = AutoBattleOperator(trace.battle, 'auto_battle', name)
+    trace.battle.auto_op = op
+    op.init()
+    try:
+        trace.battle.ctx.template_loader = templates
+        frame(trace, 2)
+        left, right = ('phoenix', 'remielle') if phoenix_side == 'left' else ('remielle', 'phoenix')
+        screen = chain_screen(templates, left, right)
+        timer = False
+        def check_timer(*_args: object, publish: bool = True) -> bool:
+            assert publish is False
+            return timer
+        monkeypatch.setattr(trace.battle, '_check_chain_bar', check_timer)
+        trace.battle._observe_playcover_prompts(screen, time.time(), in_battle=False)
+        assert op.trigger_2_scene[CHAIN].match_execution(time.time()) is None
+        timer = True
+        trace.battle._observe_playcover_prompts(screen, time.time(), in_battle=False)
+        assert match(op, f'on {phoenix_side}', CHAIN).run_async().result(timeout=3)
+        assert pipe.positions == [(CHAIN_LEFT if phoenix_side == 'left' else CHAIN_RIGHT).tuple()]
+    finally:
+        op.dispose()
+
+
+def test_masked_portraits_and_ready_rim_distinguish_mobile_prompts(
+    templates: TemplateLoader,
+) -> None:
+    assert not recognize_playcover_assist(assist_screen(templates, lit=False), templates, CANDIDATES)
+    screen = assist_screen(templates)
+    offers = dict(recognize_playcover_assist(screen, templates, CANDIDATES))
+    assert offers[PromptAction.ASSIST].name == TEAM[1]
+    assert offers[PromptAction.ASSIST].point.tuple() == ASSIST_POINT.tuple()
+    assert not recognize_playcover_chain(screen, templates, CANDIDATES)
+    duplicate = chain_screen(templates, 'phoenix', 'phoenix')
+    assert not recognize_playcover_chain(duplicate, templates, CANDIDATES)
+    choices = chain_screen(templates, 'remielle', 'phoenix')
+    chain = dict(recognize_playcover_chain(choices, templates, CANDIDATES))
+    assert chain[PromptAction.CHAIN_LEFT].name == TEAM[0]
+    assert chain[PromptAction.CHAIN_RIGHT].name == TEAM[1]
+
+
+@pytest.mark.skipif(not GUIDE.is_file(), reason='The verified player Guide is local.')
+@pytest.mark.parametrize('merged', [False, True])
+def test_verified_guide_preserves_openers_and_reopens_automatic_copy(
+    replay: tuple[Trace, Pipe], merged: bool, templates: TemplateLoader, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    trace, pipe = replay
+    source = GUIDE.read_bytes()
+    assert hashlib.sha256(source).hexdigest() == GUIDE_SHA256
+    guide = yaml.safe_load(source)
+    original = deepcopy(guide)
+    generated = derive_automatic_rotation(guide)
+    assert guide == original
+    first_guide = guide['scenes'][0]['handlers'][0]['sub_handlers']
+    first_automatic = generated['scenes'][0]['handlers'][0]['sub_handlers']
+    for name in ('Spend observed Voidflare', 'Shift after refill'):
+        original_hold = next(h['operations'] for h in first_guide if h['debug_name'] == name)
+        generated_hold = next(h['operations'] for h in first_automatic if h['debug_name'] == name)
+        assert generated_hold == original_hold
+        assert [action['press'] for action in generated_hold if 'press' in action] == [2.0]
+    validate_touch_preset(generated)
+    assert save_new(PRESET_NAME, generated) == PRESET_NAME
+    assert load_draft(PRESET_NAME, use_merged_file=merged) == generated
+    op = AutoBattleOperator(trace.battle, 'auto_battle', PRESET_NAME, read_from_merged=merged)
+    trace.battle.auto_op = op
+    op.init()
+    try:
+        trace.battle.ctx.template_loader = templates
+        trace.battle.last_check_in_battle = True
+        holds: list[float] = []
+        monkeypatch.setattr(trace.controller, 'normal_attack', lambda **request: (
+            holds.append(request['press_time']) if request['press'] and not request['release'] else None
+        ))
+        screen = assist_screen(templates)
+        capture = frame(trace, 2)
+        trace.battle._observe_playcover_prompts(screen, capture, in_battle=True)
+        assert op.trigger_2_scene[ASSIST].match_execution(time.time()) is None
+        trace.observe('自定义-Phoenix observed')
+
+        def gauges(**states: int) -> None:
+            trace.battle.state_record_service.batch_update_states([
+                StateRecord(name, time.time(), value) for name, value in states.items()
+            ])
+
+        for index in range(2):
+            if index:
+                assert match(op, 'Request Velina for return window').run_async().result(timeout=3)
+                assert pipe.positions[-1] == trace.controller.TOUCH_BUTTON_POS['switch_next'].tuple()
+                frame(trace, 2)
+                gauges(**{'维琳娜-风华': 46})
+                assert match(op, 'Observe Velina').run_async().result(timeout=3)
+            capture = frame(trace, 2)
+            gauges(**{'维琳娜-风华': 46, '蕾米埃尔-虚曜': 0, '蕾米埃尔-浮晖': 90})
+            assert match(op, 'Build second Windbloom stage').run_async().result(timeout=3)
+            assert pipe.positions[-1] == trace.controller.TOUCH_BUTTON_POS['special_attack'].tuple()
+            assert op.normal_scene.match_execution(time.time()) is None
+            frame(trace, 2)
+            gauges(**{'维琳娜-风华': 90})
+            assert match(op, 'Eye of the Storm').run_async().result(timeout=3)
+            assert holds == [2.5] * (index + 1)
+            capture = frame(trace, 2)
+            gauges(**{'维琳娜-风华': 0})
+            trace.battle._observe_playcover_prompts(screen, capture, in_battle=True)
+            assert match(op, 'Return to Phoenix', ASSIST).run_async().result(timeout=3)
+            assert pipe.positions.count(ASSIST_POINT.tuple()) == index + 1
+            assert trace.battle.playcover_prompt_pending(time.time())
+            assert op._match_scene(op.normal_scene, time.time()) == (None, False)
+            trace.battle.confirm_playcover_prompt(TEAM[1], frame(trace, 1))
+            assert not trace.battle.playcover_prompt_pending(time.time())
+            trace.battle._playcover_prompts.observe(PromptSample(time.time(), 0))
+            gauges(**{'菲欧妮-燔焰': 0, '维琳娜-风华': 0})
+            assert match(op, 'Check Reserve Windbloom drop').run_async().result(timeout=3)
+            frame(trace, 1)
+            gauges(**{'菲欧妮-燔焰': 0, '维琳娜-风华': 0})
+            trace.battle._playcover_prompts.observe(PromptSample(time.time(), 0))
+            assert match(op, 'Confirm Phoenix return after fan').run_async().result(timeout=3)
+            frame(trace, 1)
+            gauges(**{'菲欧妮-燔焰': 0, '维琳娜-风华': 0, '蕾米埃尔-虚曜': 3, '蕾米埃尔-浮晖': 50})
+
+        frame(trace, 0)
+        gauges(**{'蕾米埃尔-虚曜': 0, '蕾米埃尔-浮晖': 100})
+        now = time.time()
+        service = trace.battle.state_record_service
+        service.batch_update_states([
+            StateRecord('自定义-Shift attempted', now - 5.2),
+            StateRecord('自定义-Shift input returned', now - 3.2),
+            StateRecord('自定义-Phoenix requested', now - 3.1),
+        ])
+        pipe.response = 'ERROR locked'
+        assert match(op, 'Retry one missed Phoenix handoff').run_async().result(timeout=3)
+        assert trace.battle.agent_context.team_info.agent_list[0].agent.agent_name == TEAM[0]
+        assert op.normal_scene.match_execution(time.time()) is None
+
+        pipe.response = 'OK'
+        frame(trace, 1)
+        gauges(**{'菲欧妮-燔焰': 0, '维琳娜-风华': 90})
+        assert match(op, 'Observe Phoenix').run_async().result(timeout=3)
+        frame(trace, 1)
+        gauges(**{'菲欧妮-燔焰': 0, '维琳娜-风华': 90})
+        service.update_state(StateRecord('自定义-Fan attempted', time.time() - 4))
+        assert match(op, 'Return to Velina after an interrupted fan').run_async().result(timeout=3)
+    finally:
+        op.dispose()
+    assert GUIDE.read_bytes() == source

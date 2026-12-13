@@ -69,13 +69,13 @@ def _describe(operation: Preset, raw: str) -> tuple[str, str]:
     if name.startswith('按键-连携技-'):
         return (
             gt('Chain Attack controls'),
-            gt('Remove this Chain Attack action or use a supported keyboard setup.'),
+            gt('Choose the exact teammate for this Chain Attack side, or remove the action.'),
         )
     if name == '按键-快速支援':
         return (
             gt('Quick Assist target'),
             gt(
-                'PlayCover cannot always reach the assist target. Remove Quick Assist or use a supported keyboard setup.'
+                'Choose the exact teammate for Quick Assist, or remove the action.'
             ),
         )
     if name in ('按键-切换角色-上一个', '按键-切换角色'):

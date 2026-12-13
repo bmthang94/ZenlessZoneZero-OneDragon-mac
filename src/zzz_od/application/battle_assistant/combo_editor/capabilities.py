@@ -15,6 +15,7 @@ from zzz_od.auto_battle.atomic_op.conditional_step import (
 )
 from zzz_od.auto_battle.atomic_op.wait import AtomicWait
 from zzz_od.auto_battle.auto_battle_state import BattleStateEnum as Battle
+from zzz_od.auto_battle.playcover_prompts import TARGETED_PROMPT_ACTIONS
 from zzz_od.game_data.agent import AgentEnum
 from zzz_od.game_data.target_state import DETECTION_TASKS
 
@@ -234,6 +235,10 @@ def _check_button(op: dict[str, Any], name: str, team: list[str], path: str) -> 
         fields.add('agent_name')
         if op.get('agent_name') not in team:
             raise ValueError(f'{path}.agent_name: select an agent on this team.')
+    elif name in TARGETED_PROMPT_ACTIONS and 'prompt_agent' in op:
+        fields.add('prompt_agent')
+        if len(team) < 2 or op['prompt_agent'] not in team:
+            raise ValueError(f'{path}.prompt_agent: select a teammate for this prompt.')
     elif name in BUTTONS:
         fields.add('repeat')
         if type(op.get('repeat', 1)) is not int or op.get('repeat', 1) < 1:

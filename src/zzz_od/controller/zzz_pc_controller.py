@@ -1,8 +1,11 @@
+from __future__ import annotations
+
 import math
 import sys
 import threading
 import time
 from collections import deque
+from typing import TYPE_CHECKING
 from weakref import ref
 
 import pyautogui
@@ -25,6 +28,9 @@ from zzz_od.controller.button_dispatch import (
     trace_playcover,
 )
 from zzz_od.screen_area.screen_normal_world import ScreenNormalWorldEnum
+
+if TYPE_CHECKING:
+    from one_dragon.base.geometry.rectangle import Rect
 
 
 class ZPcController(PcControllerBase):
@@ -82,6 +88,7 @@ class ZPcController(PcControllerBase):
         self._touch_generation: int = 0
         self._touch_move_tokens: dict[str, object] = {}
         self._special_capture_traces: deque[tuple[ref[MatLike], dict[str, object]]] = deque(maxlen=8)
+        self._combat_capture_viewports: deque[tuple[ref[MatLike], tuple[int, Rect]]] = deque(maxlen=8)
 
     def sync_game_config(self, game_config: GameConfig) -> None:
         """切换实例后同步控制器持有的账号级配置"""
@@ -106,6 +113,10 @@ class ZPcController(PcControllerBase):
             color=game_const.YOLO_DEFAULT_COLOR,
             new_image=True
         )
+        if sys.platform == 'darwin' and self.touch_ui_enabled:
+            captured_viewport = self.screenshot_controller.take_mac_capture_viewport()
+            if captured_viewport is not None:
+                self._combat_capture_viewports.append((ref(masked), captured_viewport))
         if sys.platform == 'darwin' and playcover_trace_enabled():
             capture = self.screenshot_controller.take_mac_capture_trace()
             if capture is not None:
@@ -317,6 +328,30 @@ class ZPcController(PcControllerBase):
     def switch_prev(self, press: bool = False, press_time: float | None = None, release: bool = False) -> None:
         """切换角色-上一个"""
         self._action_btn(self.action_keys['switch_prev'], press, press_time, release)
+
+    def combat_prompt_viewport(self, screen: MatLike | None = None) -> tuple[int, int, Rect] | None:
+        if not self.touch_ui_enabled or sys.platform != 'darwin':
+            return None
+        if not self.game_win.is_win_active:
+            return None
+        window = self.game_win.get_win()
+        bounds = self.game_win.win_rect
+        if window is None or bounds is None:
+            return None
+        if screen is not None and not any(
+            frame() is screen and viewport == (window.window_id, bounds)
+            for frame, viewport in self._combat_capture_viewports.copy()
+        ):
+            return None
+        return window.window_id, window.owner_pid, bounds
+
+    def click_combat_prompt(self, point: Point) -> bool:
+        """Use the normal one-touch input path for a recognized mobile portrait."""
+        with self._touch_lock:
+            check_dispatch()
+            if not self.touch_ui_enabled or self._touch_held:
+                return False
+            return self.click(point, press_time=0.1, pc_alt=False)
 
     def switch_backup(self, press: bool = False, press_time: float | None = None, release: bool = False) -> None:
         """切换后援"""

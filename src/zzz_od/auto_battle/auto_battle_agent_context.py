@@ -475,8 +475,12 @@ class AutoBattleAgentContext:
                 for i in other_state_list:
                     update_state_record_list.append(i)
 
-            service = self.ctx.auto_battle_context.state_record_service
+            battle = self.ctx.auto_battle_context
+            service = battle.state_record_service
             service.batch_update_states(update_state_record_list)
+            if (team_observed and front is not None and screenshot_time >= service.started_at
+                    and getattr(battle.auto_op, 'has_targeted_prompts', False)):
+                battle.confirm_playcover_prompt(front.agent_name, screenshot_time)
             special = special_state_list[0] if special_state_list else None
             if trace is not None:
                 ready = service.latest_trace_record('维琳娜-特殊技可用')

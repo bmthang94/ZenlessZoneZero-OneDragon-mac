@@ -14,6 +14,7 @@ from zzz_od.auto_battle.atomic_op.btn_switch_agent import AtomicBtnSwitchAgent
 from zzz_od.auto_battle.atomic_op.conditional_step import parse_conditional_step
 from zzz_od.auto_battle.atomic_op.wait import AtomicWait
 from zzz_od.auto_battle.auto_battle_state import BattleStateEnum as Battle
+from zzz_od.auto_battle.playcover_prompts import TARGETED_PROMPT_ACTIONS
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -71,7 +72,7 @@ def _leaf_issues(
         if name.endswith('-按下') and name[:-3] in ATTACKS:
             held = name[:-3]
             continue
-        issue = _route_issue(name)
+        issue = None if name in TARGETED_PROMPT_ACTIONS and action.get('prompt_agent') in team else _route_issue(name)
         if issue:
             yield f'{location}: {issue}'
 

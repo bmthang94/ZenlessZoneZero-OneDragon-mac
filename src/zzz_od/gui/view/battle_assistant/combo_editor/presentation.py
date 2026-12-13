@@ -182,8 +182,9 @@ def action_label(
         label = f'{gt("Hold")} {label}'
     elif name.endswith('-松开') or op.get('way') == '松开':
         label = f'{gt("Release")} {label}'
-    if isinstance(op.get('agent_name'), str):
-        label += f' · {agent_label(op["agent_name"])}'
+    target = op.get('prompt_agent', op.get('agent_name'))
+    if isinstance(target, str):
+        label += f' · {agent_label(target)}'
     seconds = op.get('seconds') if base == '等待秒数' else op.get('press')
     if isinstance(seconds, (int, float)):
         label += f' · {seconds:g} s'

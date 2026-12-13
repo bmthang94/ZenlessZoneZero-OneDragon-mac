@@ -78,6 +78,8 @@ def test_mac_capture_trace_reports_only_the_backend_that_returned_the_frame(
     monkeypatch.delenv('OD_PLAYCOVER_TRACE', raising=False)
     assert mac_capture.capture.capture(mac_capture.viewport) is not None
     assert mac_capture.capture.take_mac_capture_trace() is None
+    assert mac_capture.capture.take_mac_capture_viewport() == (42, mac_capture.viewport)
+    assert mac_capture.capture.take_mac_capture_viewport() is None
 
     monkeypatch.setenv('OD_PLAYCOVER_TRACE', '1')
     if backend != 'screen_capture_kit':
@@ -86,6 +88,7 @@ def test_mac_capture_trace_reports_only_the_backend_that_returned_the_frame(
         mac_capture.cli.return_value = SimpleNamespace(returncode=1)
 
     assert mac_capture.capture.capture(mac_capture.viewport) is not None
+    assert mac_capture.capture.take_mac_capture_viewport() == (42, mac_capture.viewport)
     trace = mac_capture.capture.take_mac_capture_trace()
     assert trace is not None
     assert trace['backend'] == backend
@@ -133,6 +136,7 @@ def test_capture_rejects_changed_accessibility_viewport(
             mac_capture.quartz.side_effect = capture_quartz
 
     assert mac_capture.capture.capture(mac_capture.viewport) is None
+    assert mac_capture.capture.take_mac_capture_viewport() is None
     assert mac_capture.capture.take_mac_capture_trace() is None
     if backend == 'screen_capture_kit':
         mac_capture.cli.assert_not_called()

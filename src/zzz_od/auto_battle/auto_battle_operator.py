@@ -17,6 +17,7 @@ from zzz_od.auto_battle.atomic_op.btn_lock import AtomicBtnLock
 from zzz_od.auto_battle.atomic_op.conditional_step import AtomicConditionalStep
 from zzz_od.auto_battle.atomic_op.turn import AtomicTurn
 from zzz_od.auto_battle.auto_battle_state import BattleStateEnum
+from zzz_od.auto_battle.playcover_prompts import TARGETED_PROMPT_ACTIONS
 from zzz_od.context.zzz_context import ZContext
 from zzz_od.controller.button_dispatch import playcover_trace_enabled, trace_playcover
 
@@ -88,6 +89,7 @@ class AutoBattleOperator(ConditionalOperator):
         self._last_fallback_attack_time: float = 0  # 上一次兜底普攻的时间
         self.fallback_attack_enabled: bool = True  # 是否启用兜底普攻
         self._next_velina_miss_trace: float = 0.0
+        self.has_targeted_prompts: bool = False
 
         # 停止事件
         self._lifecycle_lock = Lock()
@@ -104,6 +106,7 @@ class AutoBattleOperator(ConditionalOperator):
         Args:
             data: 配置文件内容
         """
+        self.has_targeted_prompts = False
         self.author = data.get('author', '')
         self.homepage = data.get('homepage', 'https://qm.qq.com/q/wuVRYuZzkA')
         self.thanks = data.get('thanks', '')
@@ -162,6 +165,10 @@ class AutoBattleOperator(ConditionalOperator):
         return super()._start_task(info, scene_id, trigger_time)
 
     def _match_scene(self, scene: Scene, now: float) -> tuple[ExecutionInfo | None, bool]:
+        if (scene is self.normal_scene and self.has_targeted_prompts
+                and getattr(self.ctx.ctx, 'is_playcover_touch_ui', False)
+                and (not self.ctx.last_check_in_battle or self.ctx.playcover_prompt_pending(now))):
+            return None, False
         trace_due = (
             scene is self.normal_scene and now >= self._next_velina_miss_trace
             and playcover_trace_enabled()
@@ -225,6 +232,8 @@ class AutoBattleOperator(ConditionalOperator):
         Returns:
             AtomicOp: 原子操作
         """
+        if op_def.op_name in TARGETED_PROMPT_ACTIONS and 'prompt_agent' in op_def.original_data:
+            self.has_targeted_prompts = True
         if op_def.op_name == 'conditional_step':
             team = (
                 self.team_list[0]

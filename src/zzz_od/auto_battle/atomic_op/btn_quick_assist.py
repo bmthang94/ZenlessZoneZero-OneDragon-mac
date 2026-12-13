@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, ClassVar
 from one_dragon.base.conditional_operation.atomic_op import AtomicOp
 from one_dragon.base.conditional_operation.operation_def import OperationDef
 from zzz_od.auto_battle.atomic_op.btn_common import BtnRunStatus
+from zzz_od.auto_battle.playcover_prompts import PromptAction
 from zzz_od.controller.button_dispatch import ButtonDispatch
 
 if TYPE_CHECKING:
@@ -23,8 +24,10 @@ class AtomicBtnQuickAssist(AtomicOp):
 
         self.pre_delay: float = op_def.pre_delay
         self.post_delay: float = op_def.post_delay
+        self.target: str | None = op_def.original_data.get('prompt_agent')
+        self.prompt_action: PromptAction = PromptAction(op_def.op_name)
 
-        AtomicOp.__init__(self, op_name=AtomicBtnQuickAssist.OP_NAME)
+        AtomicOp.__init__(self, op_name=op_def.op_name)
 
         self._dispatch: ButtonDispatch = ButtonDispatch()
         self._status: BtnRunStatus = BtnRunStatus.WAIT
@@ -49,7 +52,10 @@ class AtomicBtnQuickAssist(AtomicOp):
 
         if self._status == BtnRunStatus.RUNNING:
             with self._dispatch.bind():
-                self.ctx.quick_assist()
+                if self.target is None:
+                    self.ctx.quick_assist()
+                else:
+                    self.ctx.targeted_prompt(self.prompt_action, self.target)
 
         if self._status == BtnRunStatus.RUNNING and self.post_delay > 0:
             time.sleep(self.post_delay)

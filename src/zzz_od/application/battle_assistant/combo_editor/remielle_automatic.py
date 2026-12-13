@@ -1,0 +1,207 @@
+"""Publish an editable automatic rotation derived from the verified local Guide."""
+
+from __future__ import annotations
+
+import hashlib
+from copy import deepcopy
+from typing import TYPE_CHECKING, Any
+
+from zzz_od.application.battle_assistant.combo_editor.storage import (
+    load_draft,
+    save_new,
+)
+from zzz_od.application.battle_assistant.combo_editor.touch import validate_touch_preset
+from zzz_od.auto_battle.auto_battle_state import BattleStateEnum as Battle
+from zzz_od.auto_battle.playcover_prompts import PromptAction
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable
+
+GUIDE_NAME = 'Remielle M2 - Phoenix - Velina - Guide'
+GUIDE_SHA256 = 'd91bd97211050c3b1ec742b25659d11b5fb1c650bd235bf89ff4131d15a6bd22'
+PRESET_NAME = 'Remielle M2 - Phoenix - Velina - Automatic'
+REMIELLE, PHOENIX, VELINA = '蕾米埃尔', '菲欧妮', '维琳娜'
+_FAN_RETURN = '自定义-Fan input returned'
+_HAS_FANNED = '[自定义-First fan attempted, 0, 999999]'
+_RECENT_FAN = f'[{_FAN_RETURN}, 0, 3]'
+_LOW_WIND = '[维琳娜-风华, 0, 0.45]{0, 60}'
+_READY_ENTRY = (
+    '([蕾米埃尔-虚曜, 0, 0.45]{3, 3} & [蕾米埃尔-浮晖, 0, 0.45]{1, 74} | '
+    '[蕾米埃尔-虚曜, 0, 0.45]{1, 3} & [蕾米埃尔-浮晖, 0, 0.45]{0, 0})'
+)
+
+
+def _flag(name: str, *, clear: bool = False) -> dict[str, Any]:
+    return {'op_name': '清除状态' if clear else '设置状态', 'state': name}
+
+
+def _find(handlers: Iterable[dict[str, Any]], name: str) -> dict[str, Any]:
+    return next(handler for handler in handlers if handler['debug_name'] == name)
+
+
+def _assist_scene() -> dict[str, Any]:
+    common = f'[{Battle.STATUS_QUICK_ASSIST_READY.value}, 0, 0.45]'
+    return {
+        'triggers': [Battle.STATUS_QUICK_ASSIST_READY.value],
+        'priority': 80,
+        'interval': 0.2,
+        'handlers': [
+            {
+                'debug_name': 'Return to Phoenix on the reverse assist',
+                'states': (
+                    f'{common} & [快速支援-{PHOENIX}, 0, 0.45] & [前台-{VELINA}, 0, 0.45]'
+                    f' & [后台-2-{PHOENIX}, 0, 0.45] & {_RECENT_FAN} & {_LOW_WIND}'
+                ),
+                'operations': [{'op_name': PromptAction.ASSIST.value, 'prompt_agent': PHOENIX}],
+            },
+            {
+                'debug_name': 'Accept a stocked Remielle entry assist',
+                'states': (
+                    f'{common} & [快速支援-{REMIELLE}, 0, 0.45] & [后台-{REMIELLE}, 0, 0.45]'
+                    f' & [自定义-Phoenix revisited, 0, 999999] & {_READY_ENTRY} & !{_RECENT_FAN}'
+                ),
+                'operations': [{'op_name': PromptAction.ASSIST.value, 'prompt_agent': REMIELLE}],
+            },
+        ],
+    }
+
+
+def _chain_scene() -> dict[str, Any]:
+    # Prefer Phoenix from Velina. On Phoenix, choose between a stocked
+    # Remielle and Velina using the current meter, with the other as backup.
+    ready_velina = '([维琳娜-特殊技可用, 0, 0.45] | [维琳娜-风华, 0, 0.45]{90, 135})'
+    stock = '[蕾米埃尔-虚曜, 0, 0.45]{1, 3}'
+    contexts = (
+        (VELINA, PHOENIX, ''), (VELINA, REMIELLE, ''),
+        (PHOENIX, REMIELLE, stock), (PHOENIX, VELINA, ''), (PHOENIX, REMIELLE, ''),
+        (REMIELLE, VELINA, ready_velina), (REMIELLE, PHOENIX, ''), (REMIELLE, VELINA, ''),
+    )
+    return {
+        'triggers': [Battle.STATUS_CHAIN_READY.value],
+        'priority': 100,
+        'interval': 0.2,
+        'handlers': [
+            {
+                'debug_name': f'Chain from {front} to {target} on {side}',
+                'states': (
+                    f'[前台-{front}, 0, 0.8] & [{action.observation_prefix}-{target}, 0, 0.45]'
+                    + (f' & {condition}' if condition else '')
+                ),
+                'operations': [{'op_name': action.value, 'prompt_agent': target}],
+            }
+            for front, target, condition in contexts
+            for side, action in (('left', PromptAction.CHAIN_LEFT), ('right', PromptAction.CHAIN_RIGHT))
+        ],
+    }
+
+
+def derive_automatic_rotation(guide: dict[str, Any]) -> dict[str, Any]:
+    """Copy the Guide, retain its opener, and add observation-based handoffs."""
+    result = deepcopy(dict(guide))
+    result['introduction'] = (
+        'Remielle M2, Phoenix and Velina. Use the observed reverse Assist after the fan, '
+        'choose Chain targets by side and available resources, then repeat on fresh HUD evidence.'
+    )
+    handlers = result['scenes'][0]['handlers']
+    remielle = _find(handlers, 'Remielle')['sub_handlers']
+    phoenix = _find(handlers, 'Phoenix')['sub_handlers']
+    velina = _find(handlers, 'Velina')['sub_handlers']
+    phoenix_retry = '自定义-Phoenix handoff retried'
+    remielle.insert(remielle.index(_find(remielle, 'Request Phoenix')) + 1, {
+        'debug_name': 'Retry one missed Phoenix handoff from fresh Remielle',
+        'states': (
+            f'[自定义-Phoenix requested, 3, 7] & ![{phoenix_retry}, 0, 999999]'
+            ' & [自定义-Shift input returned, 0, 8] & [蕾米埃尔-虚曜, 0, 0.45]{0, 0}'
+            ' & [蕾米埃尔-浮晖, 0, 0.45]{90, 100} & ![按键可用-快速支援, 0, 0.45]'
+        ),
+        'operations': [
+            _flag(phoenix_retry),
+            {'op_name': Battle.BTN_SWITCH_NEXT.value, 'post_delay': 0.8},
+        ],
+    })
+    _find(phoenix, 'Observe Phoenix')['operations'].insert(1, _flag(phoenix_retry, clear=True))
+    # Keep the fan's original duration and require its release before accepting a reverse Assist.
+    _find(velina, 'Eye of the Storm')['operations'].append(_flag(_FAN_RETURN))
+    _find(velina, 'Observe Velina')['operations'].insert(0, _flag(_FAN_RETURN, clear=True))
+
+    # A Chain may interrupt the action before it writes Fan input returned.
+    # Phoenix plus two fresh low readings still establishes that the gauge fell.
+    return_guard = f'[自定义-Fan attempted, 0, 999999] & {_LOW_WIND}'
+    reserve_drop = '[自定义-Reserve Windbloom drop'
+    _find(phoenix, 'Check Reserve Windbloom drop')['states'] = f'!{reserve_drop}, 0, 1.6] & {return_guard}'
+    returned = _find(phoenix, 'Observe manual return after fan')
+    returned['debug_name'] = 'Confirm Phoenix return after fan'
+    returned['states'] = f'{reserve_drop}, 0.5, 1.6] & {return_guard}'
+    returned['operations'].insert(0, _flag(_FAN_RETURN, clear=True))
+    _find(phoenix, 'Discard Reserve Windbloom drop')['states'] = (
+        f'{reserve_drop}, 0, 1.6] & !({return_guard})'
+    )
+    phoenix.insert(4, {
+        'debug_name': 'Return to Velina after an interrupted fan without gauge spend',
+        'states': (
+            f'[自定义-Fan attempted, 3, 999999] & ![{_FAN_RETURN}, 0, 999999]'
+            ' & [维琳娜-风华, 0, 0.45]{90, 135} & ![自定义-Velina requested, 0, 3]'
+            ' & ![按键可用-快速支援, 0, 0.45]'
+        ),
+        'operations': [
+            _flag('自定义-Fan attempted', clear=True),
+            _flag('自定义-First fan attempted', clear=True),
+            _flag('自定义-Velina requested'),
+            {'op_name': Battle.BTN_SWITCH_NEXT.value, 'post_delay': 0.8},
+        ],
+    })
+
+    for name in ('Request Remielle on observed stock', 'Request Remielle after depletion',
+                 'Check Low Windbloom', 'Rearm after Windbloom falls'):
+        _find(velina, name)['states'] += f' & !{_RECENT_FAN}'
+
+    # If no reverse Assist arrives, take the legal Next route only when a fresh
+    # reserve observation shows Remielle qualifies for the entry. Her own HUD
+    # must confirm before the normal Remielle branch can issue a later Next.
+    velina.insert(1, {
+        'debug_name': 'Recover via eligible Remielle after the fan',
+        'states': (
+            f'{_HAS_FANNED} & [{_FAN_RETURN}, 3, 999999] & {_LOW_WIND} & {_READY_ENTRY}'
+            f' & ![{Battle.STATUS_QUICK_ASSIST_READY.value}, 0, 0.45]'
+        ),
+        'operations': [
+            _flag(_FAN_RETURN, clear=True), _flag('自定义-Remielle requested'),
+            {'op_name': Battle.BTN_SWITCH_NEXT.value, 'post_delay': 0.8},
+        ],
+    })
+
+    # Return from a failed switch to the observed actor after a bounded wait.
+    # The ordinary predicates still decide whether the route is legal again.
+    next_retries = (
+        (remielle, 'Request Phoenix', 'Phoenix requested'),
+        (phoenix, 'Request Velina', 'Velina requested'),
+        (velina, 'Request Remielle', 'Remielle requested'),
+    )
+    for group, prefix, flag in next_retries:
+        prior = f'[自定义-{flag}, 0, 999999]'
+        retry_after = f'[自定义-{flag}, 0, 3]'
+        for handler in group:
+            if handler['debug_name'].startswith(prefix):
+                handler['states'] = handler['states'].replace(f'!{prior}', f'!{retry_after}')
+    # A recognized wrong front or failed input expires the Remielle-request
+    # suppression, so the current actor can resume without a predicted swap.
+    for name in ('Phoenix', 'Velina'):
+        parent = _find(handlers, name)
+        parent['states'] = parent['states'].replace(
+            '![自定义-Remielle requested, 0, 999999]', '![自定义-Remielle requested, 0, 3]',
+        )
+    result['scenes'].extend((_chain_scene(), _assist_scene()))
+    return result
+
+
+def publish() -> str:
+    guide = load_draft(GUIDE_NAME, use_merged_file=False, choice='source')
+    if hashlib.sha256(guide.original).hexdigest() != GUIDE_SHA256:
+        raise ValueError('The source Guide changed. Use the verified Guide to derive this preset.')
+    result = derive_automatic_rotation(guide)
+    validate_touch_preset(result)
+    return save_new(PRESET_NAME, result)
+
+
+if __name__ == '__main__':
+    print(publish())

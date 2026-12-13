@@ -12,6 +12,7 @@ import cv2
 import numpy as np
 import pytest
 
+from one_dragon.base.geometry.rectangle import Rect
 from one_dragon.base.screen.template_loader import TemplateLoader
 from one_dragon.utils import os_utils
 from zzz_od.auto_battle import auto_battle_agent_context as agents
@@ -399,11 +400,19 @@ def test_special_trace_follows_the_published_front_and_bounds_crop_capture(
 ) -> None:
     context = battle.agent_context
     controller = zzz_pc_controller.ZPcController.__new__(zzz_pc_controller.ZPcController)
+    controller.touch_ui_enabled = True
+    viewport = Rect(100, 128, 1271, 717)
+    controller.game_win = SimpleNamespace(
+        is_win_active=True, win_rect=viewport,
+        get_win=lambda: SimpleNamespace(window_id=42, owner_pid=99),
+    )
     controller.screenshot_controller = SimpleNamespace(
         take_mac_capture_trace=lambda: {'backend': 'screen_capture_kit', 'source_size_px': (2342, 1234)},
+        take_mac_capture_viewport=lambda: (42, viewport),
     )
     controller.screenshot_method = 'auto'
     controller._special_capture_traces = deque(maxlen=8)
+    controller._combat_capture_viewports = deque(maxlen=8)
     battle.ctx.controller = controller
     monkeypatch.setattr(zzz_pc_controller, 'sys', SimpleNamespace(platform='darwin'))
     monkeypatch.setattr(context, '_check_agent_in_parallel', lambda _: [TEAM[1], TEAM[0], TEAM[2]])
@@ -421,6 +430,11 @@ def test_special_trace_follows_the_published_front_and_bounds_crop_capture(
     monkeypatch.delenv('OD_PLAYCOVER_SPECIAL_CROPS')
     frame = controller.fill_uid_black(touch_special_screen)
     assert controller.special_capture_trace(frame.copy()) is None
+    assert controller.combat_prompt_viewport(frame) == (42, 99, viewport)
+    assert controller.combat_prompt_viewport(frame.copy()) is None
+    controller.game_win.win_rect = Rect(101, 128, 1272, 717)
+    assert controller.combat_prompt_viewport(frame) is None
+    controller.game_win.win_rect = viewport
     context.check_agent_related(frame, 101.0)
     context.check_agent_related(frame, 101.25)
     messages = [message for message in caplog.messages if 'special_evaluation' in message]

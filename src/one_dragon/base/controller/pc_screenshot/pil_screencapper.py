@@ -79,6 +79,7 @@ class PilScreencapper(ScreencapperBase):
     def _capture_mac_window(self, rect: Rect) -> MatLike | None:
         """Capture the content area, converting screen points to Retina pixels."""
         trace = os.environ.get('OD_PLAYCOVER_TRACE') == '1'
+        self._mac_capture_trace.viewport = None
         if trace:
             self._mac_capture_trace.details = None
         window_id = self.game_win.get_hwnd()
@@ -109,6 +110,7 @@ class PilScreencapper(ScreencapperBase):
         if not self._mac_window_matches(window_id, outer, rect):
             return None
         if screenshot is not None:
+            self._mac_capture_trace.viewport = (window_id, rect)
             if trace:
                 self._record_mac_capture('screen_capture_kit', outer, rect, image_ref=image_ref)
             return screenshot
@@ -143,6 +145,7 @@ class PilScreencapper(ScreencapperBase):
         if not self._mac_window_matches(window_id, outer, rect):
             return None
         if screenshot is not None:
+            self._mac_capture_trace.viewport = (window_id, rect)
             if trace:
                 self._record_mac_capture('screencapture_png', outer, rect, size=cli_size)
             return screenshot
@@ -158,8 +161,10 @@ class PilScreencapper(ScreencapperBase):
         screenshot = self._mac_image_to_rgb(image_ref, rect, outer)
         if not self._mac_window_matches(window_id, outer, rect):
             return None
-        if trace and screenshot is not None:
-            self._record_mac_capture('quartz', outer, rect, image_ref=image_ref)
+        if screenshot is not None:
+            self._mac_capture_trace.viewport = (window_id, rect)
+            if trace:
+                self._record_mac_capture('quartz', outer, rect, image_ref=image_ref)
         return screenshot
 
     def _record_mac_capture(
@@ -196,6 +201,12 @@ class PilScreencapper(ScreencapperBase):
         details = getattr(self._mac_capture_trace, 'details', None)
         self._mac_capture_trace.details = None
         return details
+
+    def take_mac_capture_viewport(self) -> tuple[int, Rect] | None:
+        """Consume the window and viewport validated for this capture."""
+        viewport = getattr(self._mac_capture_trace, 'viewport', None)
+        self._mac_capture_trace.viewport = None
+        return viewport
 
     def _mac_window_matches(self, window_id: int, outer: Rect, viewport: Rect) -> bool:
         # Accessibility can report a new content viewport within unchanged Quartz bounds.

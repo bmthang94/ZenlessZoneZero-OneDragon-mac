@@ -16,6 +16,7 @@ from zzz_od.application.battle_assistant.combo_editor.capabilities import (
     BUTTONS,
     check_operations,
 )
+from zzz_od.auto_battle.playcover_prompts import TARGETED_PROMPT_ACTIONS
 from zzz_od.gui.view.battle_assistant.combo_editor.controls import (
     button,
     choice,
@@ -281,10 +282,10 @@ class OperationDialog(EditDialog[Preset]):
         self.repeat = integer(operation.get('repeat', 1), 1)
         field(self.form, 'Repeat count', self.repeat)
         self.target = choice(
-            [(agent_label(agent), agent) for agent in team_names],
-            operation.get('agent_name'),
+            [(gt('No explicit target'), None), *((agent_label(agent), agent) for agent in team_names)],
+            operation.get('prompt_agent', operation.get('agent_name')),
         )
-        field(self.form, 'Switch target', self.target)
+        field(self.form, 'Target agent', self.target)
         self.flag = LineEdit()
         state_name = operation.get('state', '')
         self.flag.setText(state_name.removeprefix('自定义-'))
@@ -295,6 +296,7 @@ class OperationDialog(EditDialog[Preset]):
         self.delay = number(operation.get('post_delay', 0.1))
         field(self.form, 'Delay after input (seconds)', self.delay)
         self.action.currentIndexChanged.connect(self._update)
+        self.target.currentIndexChanged.connect(self._update)
         self.hold.toggled.connect(self._update)
         self._update()
         self.action.setFocus()
@@ -305,8 +307,9 @@ class OperationDialog(EditDialog[Preset]):
         self.duration.setEnabled(
             name == '等待秒数' or (name in ATTACKS and self.hold.isChecked())
         )
-        self.repeat.setEnabled(name in BUTTONS)
-        self.target.setEnabled(name == '按键-切换角色')
+        named_prompt = name in TARGETED_PROMPT_ACTIONS and self.target.currentData() is not None
+        self.repeat.setEnabled(name in BUTTONS and not named_prompt)
+        self.target.setEnabled(name == '按键-切换角色' or name in TARGETED_PROMPT_ACTIONS)
         self.flag.setEnabled(name in ('设置状态', '清除状态'))
         self.delay.setEnabled(name.startswith('按键-'))
 
@@ -315,7 +318,7 @@ class OperationDialog(EditDialog[Preset]):
         if self.duration.isEnabled() and self.duration.value() <= 0:
             self.duration.setFocus()
             raise ValueError(gt('Enter a duration greater than zero.'))
-        if self.target.isEnabled() and self.target.currentIndex() < 0:
+        if name == '按键-切换角色' and self.target.currentData() is None:
             self.target.setFocus()
             raise ValueError(gt('Choose an agent on this team.'))
         if self.flag.isEnabled() and not self.flag.text().strip():
@@ -338,7 +341,14 @@ class OperationDialog(EditDialog[Preset]):
             if self.delay.value() or 'post_delay' in result:
                 result['post_delay'] = self.delay.value()
         if self.target.isEnabled():
-            result['agent_name'] = self.target.currentData()
+            target = self.target.currentData()
+            key = 'prompt_agent' if name in TARGETED_PROMPT_ACTIONS else 'agent_name'
+            if target is None:
+                result.pop(key, None)
+            else:
+                result[key] = target
+                if name in TARGETED_PROMPT_ACTIONS:
+                    result.pop('repeat', None)
         if self.flag.isEnabled():
             result['state'] = f'自定义-{self.flag.text().strip()}'
         return result

@@ -1,0 +1,215 @@
+"""Recognize PlayCover combat prompts and bind one click to a fresh offer."""
+
+from __future__ import annotations
+
+import threading
+from dataclasses import dataclass
+from enum import StrEnum
+from typing import TYPE_CHECKING
+
+import cv2
+import numpy as np
+
+from one_dragon.base.geometry.point import Point
+from one_dragon.base.geometry.rectangle import Rect
+from one_dragon.utils import cv2_utils
+from zzz_od.auto_battle.auto_battle_state import BattleStateEnum as Battle
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+
+    from cv2.typing import MatLike
+
+    from one_dragon.base.screen.template_loader import TemplateLoader
+    from zzz_od.game_data.agent import Agent
+
+
+class PromptAction(StrEnum):
+    ASSIST = '按键-快速支援'
+    CHAIN_LEFT = Battle.BTN_CHAIN_LEFT.value
+    CHAIN_RIGHT = Battle.BTN_CHAIN_RIGHT.value
+
+    @property
+    def observation_prefix(self) -> str:
+        if self == PromptAction.ASSIST:
+            return '快速支援'
+        return '连携技-1' if self == PromptAction.CHAIN_LEFT else '连携技-2'
+
+
+TARGETED_PROMPT_ACTIONS = frozenset(action.value for action in PromptAction)
+PROMPT_MAX_AGE = 0.65
+PROMPT_CONFIRM_SECONDS = 1.6
+_PROMPT_REARM_SECONDS = 0.15
+_QUICK_RECT = Rect(1638, 632, 1810, 792)
+_QUICK_CENTER = Point(1720, 709)
+_QUICK_SIZE = (106, 125)
+# Measured on the recorded mobile Chain selection cards at 1920 x 1080.
+_CHAIN_CENTERS = (Point(421, 900), Point(1501, 900))
+_CHAIN_SEARCH = tuple(Rect(p.x - 80, p.y - 95, p.x + 80, p.y + 95) for p in _CHAIN_CENTERS)
+_PORTRAIT_THRESHOLD = 0.8
+_PORTRAIT_MARGIN = 0.04
+
+
+@dataclass(frozen=True, slots=True)
+class PromptTarget:
+    name: str
+    point: Point
+
+
+@dataclass(frozen=True, slots=True)
+class PromptSample:
+    captured_at: float
+    session: float
+    targets: tuple[tuple[PromptAction, PromptTarget], ...] = ()
+    viewport: tuple[int, int, Rect] | None = None
+
+    def target(self, action: PromptAction) -> PromptTarget | None:
+        return next((target for kind, target in self.targets if kind == action), None)
+
+
+class PromptExpired(Exception):
+    """The queued click no longer agrees with the latest game observation."""
+
+
+class PlayCoverPrompts:
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.sample: PromptSample | None = None
+        self.consumed: bool = False
+        self.absent_since: float | None = None
+        self.offer: tuple[tuple[PromptAction, str], ...] = ()
+        self.pending: tuple[str, float] | None = None
+
+    def observe(self, sample: PromptSample) -> bool:
+        """Keep duplicate protection through a short recognition dropout."""
+        with self.lock:
+            prev = self.sample
+            if prev is not None and sample.captured_at <= prev.captured_at:
+                return False
+            if prev is None or sample.session != prev.session:
+                self.consumed = False
+                self.absent_since = None
+                self.offer = ()
+                self.pending = None
+            if not sample.targets:
+                if self.absent_since is None:
+                    self.absent_since = sample.captured_at
+                elif sample.captured_at - self.absent_since >= _PROMPT_REARM_SECONDS:
+                    self.consumed = False
+                    self.offer = ()
+            else:
+                identity = tuple((action, target.name) for action, target in sample.targets)
+                if self.pending is None:
+                    if self.offer and identity != self.offer:
+                        self.consumed = False
+                    self.offer = identity
+                self.absent_since = None
+            self.sample = sample
+            return True
+
+    def eligible(self, action: PromptAction, name: str, now: float, session: float) -> PromptTarget | None:
+        sample = self.sample
+        if (sample is None or sample.session != session or sample.captured_at < session
+                or not 0 <= now - sample.captured_at <= PROMPT_MAX_AGE or self.consumed
+                or self.pending is not None):
+            return None
+        target = sample.target(action)
+        return target if target is not None and target.name == name else None
+
+    def confirm(self, front: str, captured_at: float) -> tuple[str, str] | None:
+        with self.lock:
+            if self.pending is None:
+                return None
+            expected, sent_at = self.pending
+            if captured_at <= sent_at:
+                return None
+            if front == expected and captured_at - sent_at <= PROMPT_CONFIRM_SECONDS:
+                self.pending = None
+                return expected, 'confirmed'
+            if captured_at - sent_at >= PROMPT_CONFIRM_SECONDS:
+                self.pending = None
+                return expected, 'unconfirmed'
+            return None
+
+
+def _match_portrait(
+    crop: MatLike, loader: TemplateLoader, agents: Sequence[tuple[Agent, str | None]],
+    prefix: str, size: tuple[int, int] | None = None,
+) -> tuple[str, Point] | None:
+    scores: list[tuple[float, str, Point]] = []
+    for agent, _ in agents:
+        best = None
+        for variant in agent.template_id_list:
+            template = loader.get_template('battle', prefix + variant)
+            if template is None or template.raw is None or template.mask is None:
+                continue
+            raw, mask = template.raw, template.mask
+            if size is not None:
+                raw = cv2.resize(raw, size)
+                mask = cv2.resize(mask, size, interpolation=cv2.INTER_NEAREST)
+            result = cv2_utils.match_template(
+                crop, raw, _PORTRAIT_THRESHOLD - _PORTRAIT_MARGIN, mask=mask, ignore_inf=True,
+            ).max
+            if result is not None and (best is None or result.confidence > best[0]):
+                best = (result.confidence, agent.agent_name, result.center)
+        if best is not None:
+            scores.append(best)
+    scores.sort(key=lambda item: item[0], reverse=True)
+    if not scores or scores[0][0] < _PORTRAIT_THRESHOLD:
+        return None
+    if len(scores) > 1 and scores[0][0] - scores[1][0] < _PORTRAIT_MARGIN:
+        return None
+    return scores[0][1], scores[0][2]
+
+
+def _assist_rim(crop: MatLike, center: Point) -> bool:
+    """A ready mobile portrait has a warm rim around all four quadrants."""
+    hsv = cv2.cvtColor(crop, cv2.COLOR_RGB2HSV)
+    y, x = np.ogrid[:crop.shape[0], :crop.shape[1]]
+    dx, dy = (x - center.x) / 62, (y - center.y) / 69
+    distance = dx ** 2 + dy ** 2
+    ring = (distance >= 1.2) & (distance <= 2)
+    hue, saturation, brightness = np.moveaxis(hsv, -1, 0)
+    warm = ((hue <= 25) | (hue >= 160)) & (saturation >= 65) & (brightness >= 150)
+    rim_coverage: list[float] = []
+    for right in (False, True):
+        for bottom in (False, True):
+            quarter = ring & ((dx >= 0) == right) & ((dy >= 0) == bottom)
+            if not quarter.any():
+                return False
+            rim_coverage.append(float(warm[quarter].mean()))
+    return min(rim_coverage) >= 0.03 and sum(coverage >= 0.08 for coverage in rim_coverage) >= 2
+
+
+def recognize_playcover_assist(
+    screen: MatLike, loader: TemplateLoader, agents: Sequence[tuple[Agent, str | None]],
+) -> tuple[tuple[PromptAction, PromptTarget], ...]:
+    if screen.shape != (1080, 1920, 3):
+        return ()
+    crop = cv2_utils.crop_image_only(screen, _QUICK_RECT)
+    if not _assist_rim(crop, _QUICK_CENTER - _QUICK_RECT.left_top):
+        return ()
+    match = _match_portrait(crop, loader, agents, 'avatar_quick_', _QUICK_SIZE)
+    if match is None or not _assist_rim(crop, match[1]):
+        return ()
+    name, center = match
+    return ((PromptAction.ASSIST, PromptTarget(name, center + _QUICK_RECT.left_top)),)
+
+
+def recognize_playcover_chain(
+    screen: MatLike, loader: TemplateLoader, agents: Sequence[tuple[Agent, str | None]],
+) -> tuple[tuple[PromptAction, PromptTarget], ...]:
+    if screen.shape != (1080, 1920, 3):
+        return ()
+    names: list[str] = []
+    for rect in _CHAIN_SEARCH:
+        match = _match_portrait(cv2_utils.crop_image_only(screen, rect), loader, agents, 'avatar_chain_')
+        if match is None:
+            return ()
+        names.append(match[0])
+    if names[0] == names[1]:
+        return ()
+    return (
+        (PromptAction.CHAIN_LEFT, PromptTarget(names[0], _CHAIN_CENTERS[0])),
+        (PromptAction.CHAIN_RIGHT, PromptTarget(names[1], _CHAIN_CENTERS[1])),
+    )

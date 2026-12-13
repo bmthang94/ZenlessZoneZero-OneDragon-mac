@@ -30,6 +30,7 @@ from zzz_od.auto_battle.atomic_op.state_clear import AtomicClearState
 from zzz_od.auto_battle.atomic_op.state_set import AtomicSetState
 from zzz_od.auto_battle.atomic_op.wait import AtomicWait
 from zzz_od.auto_battle.auto_battle_state import BattleStateEnum
+from zzz_od.auto_battle.playcover_prompts import TARGETED_PROMPT_ACTIONS
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -68,7 +69,9 @@ class AtomicOpFactory:
         if op_name == AtomicBtnSwitchAgent.OP_NAME or op_name == '切换角色':
             # 切换角色 只是一个兼容 后续删掉
             return AtomicBtnSwitchAgent(self.auto_battle_context, op_def)
-        elif op_name == AtomicBtnQuickAssist.OP_NAME:
+        elif op_name == AtomicBtnQuickAssist.OP_NAME or (
+            op_name in TARGETED_PROMPT_ACTIONS and 'prompt_agent' in op_def.original_data
+        ):
             return AtomicBtnQuickAssist(self.auto_battle_context, op_def)
         elif op_name.startswith('按键') and not op_name.endswith('按下') and not op_name.endswith('松开'):
             return AtomicBtnCommon(self.auto_battle_context, op_def)

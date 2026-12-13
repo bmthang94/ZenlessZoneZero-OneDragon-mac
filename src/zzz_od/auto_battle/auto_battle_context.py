@@ -33,9 +33,19 @@ from zzz_od.auto_battle.auto_battle_state_record_service import (
     AutoBattleStateRecordService,
 )
 from zzz_od.auto_battle.auto_battle_target_context import AutoBattleTargetContext
+from zzz_od.auto_battle.playcover_prompts import (
+    PROMPT_CONFIRM_SECONDS,
+    PlayCoverPrompts,
+    PromptAction,
+    PromptExpired,
+    PromptSample,
+    recognize_playcover_assist,
+    recognize_playcover_chain,
+)
 from zzz_od.controller.button_dispatch import (
     check_dispatch,
     current_input_trace_id,
+    playcover_trace_enabled,
     trace_playcover,
 )
 from zzz_od.game_data.agent import Agent, AgentEnum
@@ -149,6 +159,7 @@ class AutoBattleContext:
         self._last_check_end_time: float = 0
         self._last_check_distance_time: float = 0
         self._last_chain_front_correction_time: float = 0  # 上一次连携前台角色修正的时间
+        self._playcover_prompts = PlayCoverPrompts()
 
         # 识别结果
         self.last_check_in_battle: bool = False  # 是否在战斗画面
@@ -265,6 +276,7 @@ class AutoBattleContext:
                 self.auto_ultimate_enabled = True
                 self.init_battle_context()
             service.started_at = time.time()
+            self._playcover_prompts = PlayCoverPrompts()
             self.clear_all_states()
             with self._lifecycle_lock:
                 if generation != self._stop_generation or op is not self.auto_op:
@@ -700,6 +712,153 @@ class AutoBattleContext:
     def quick_assist(self) -> None:
         self._switch_to_position(self.agent_context.quick_assist_position(), check_agent=False)
 
+    def targeted_prompt(self, action: PromptAction, agent_name: str) -> None:
+        """Route an explicitly targeted prompt without predicting success."""
+        if not getattr(self.ctx, 'is_playcover_touch_ui', False):
+            record = self.state_record_service.latest_trace_record(f'{action.observation_prefix}-{agent_name}')
+            if record is not None and not record.is_clear and 0 <= time.time() - record.trigger_time <= 0.45:
+                match action:
+                    case PromptAction.ASSIST:
+                        self._switch_to_position(self.agent_context.team_info.get_agent_pos_by_name(agent_name), check_agent=False)
+                    case PromptAction.CHAIN_LEFT:
+                        self.chain_left()
+                    case PromptAction.CHAIN_RIGHT:
+                        self.chain_right()
+            return
+
+        service = self.state_record_service
+        tracker = self._playcover_prompts
+        team = self.agent_context.team_info
+        session = service.started_at
+        with tracker.lock:
+            target = tracker.eligible(action, agent_name, time.time(), session)
+            sample = tracker.sample
+        if target is None or sample is None or sample.viewport is None:
+            if playcover_trace_enabled():
+                trace_playcover('prompt_rejected', action=action.value, target=agent_name, reason='no_fresh_offer')
+            return
+        with team.update_agent_lock:
+            if team.observed_at <= team.last_touch_at or not 0 <= time.time() - team.observed_at <= 0.8:
+                return
+            order = team.agent_list.copy()
+        index = next((i for i, info in enumerate(order)
+                      if info.agent is not None and info.agent.agent_name == agent_name), 0)
+        if not index:
+            return
+
+        controller = self.ctx.controller
+        attempted_at = None
+
+        def before_write() -> None:
+            nonlocal attempted_at
+            if controller.combat_prompt_viewport() != sample.viewport:
+                raise PromptExpired
+            check_dispatch()
+            with tracker.lock, team.update_agent_lock:
+                current = tracker.eligible(action, agent_name, time.time(), session)
+                if (tracker is not self._playcover_prompts or session != service.started_at
+                        or self._stopping or team is not self.agent_context.team_info
+                        or team.observed_at <= team.last_touch_at
+                        or tracker.sample is None or tracker.sample.viewport != sample.viewport
+                        or current is None or abs(current.point.x - target.point.x) > 4
+                        or abs(current.point.y - target.point.y) > 4
+                        or [info.agent for info in team.agent_list] != [info.agent for info in order]):
+                    raise PromptExpired
+                tracker.consumed = True
+                attempted_at = time.time()
+                tracker.pending = agent_name, attempted_at
+
+        result = False
+        try:
+            with observe_mouse_input(before_write) as submission:
+                result = controller.click_combat_prompt(target.point)
+        except PromptExpired:
+            if playcover_trace_enabled():
+                trace_playcover('prompt_rejected', action=action.value, target=agent_name, reason='changed_before_write')
+            return
+        finally:
+            if attempted_at is not None:
+                cutoff = submission.submitted_at or attempted_at
+                with service.session_lock:
+                    if tracker is self._playcover_prompts and session == service.started_at:
+                        records = self.agent_context.finish_next_input(
+                            cutoff, order[index:] + order[:index], touch=True, check_agent=True,
+                        )
+                        service.batch_update_states(records)
+                        service.last_touch_at = max(service.last_touch_at, cutoff)
+                if playcover_trace_enabled():
+                    trace_playcover(
+                        'prompt_input', action=action.value, target=agent_name,
+                        captured_at=sample.captured_at, attempted_at=attempted_at,
+                        submitted_at=submission.submitted_at, acknowledged=result is True,
+                    )
+
+    def playcover_prompt_pending(self, now: float) -> bool:
+        tracker = self._playcover_prompts
+        with tracker.lock:
+            return tracker.pending is not None and now - tracker.pending[1] <= PROMPT_CONFIRM_SECONDS
+
+    def confirm_playcover_prompt(self, front: str, captured_at: float) -> None:
+        result = self._playcover_prompts.confirm(front, captured_at)
+        if result is not None and playcover_trace_enabled():
+            expected, outcome = result
+            trace_playcover('prompt_hud', target=expected, front=front, outcome=outcome, captured_at=captured_at)
+
+    def _observe_playcover_prompts(self, screen: MatLike, captured_at: float, in_battle: bool) -> None:
+        service = self.state_record_service
+        session = service.started_at
+        tracker = self._playcover_prompts
+        # A recognized team's portraits constrain the target and keep a full-roster
+        # template sweep out of the combat loop.
+        team = self.agent_context.team_info
+        with team.update_agent_lock:
+            candidates = [(info.agent, info.matched_template_id) for info in team.agent_list if info.agent is not None]
+            reserves = {info.agent.agent_name for info in team.agent_list[1:] if info.agent is not None}
+        targets = ()
+        if reserves and candidates:
+            if in_battle:
+                targets = recognize_playcover_assist(screen, self.ctx.template_loader, candidates)
+            else:
+                targets = recognize_playcover_chain(screen, self.ctx.template_loader, candidates)
+                if targets and not self._check_chain_bar(screen, captured_at, publish=False):
+                    targets = ()
+            targets = tuple((action, target) for action, target in targets if target.name in reserves)
+        viewport = self.ctx.controller.combat_prompt_viewport(screen) if targets else None
+        sample = PromptSample(captured_at, session, targets if viewport is not None else (), viewport)
+        if session != service.started_at or not tracker.observe(sample):
+            return
+        with tracker.lock:
+            offered = dict(sample.targets) if not tracker.consumed and tracker.pending is None else {}
+        if offered and playcover_trace_enabled():
+            trace_playcover(
+                'prompt_observed', captured_at=captured_at,
+                targets={action.value: (target.name, target.point.tuple()) for action, target in offered.items()},
+            )
+        updates = []
+        for action in PromptAction:
+            target = offered.get(action)
+            prefix = action.observation_prefix
+            for agent, _ in candidates:
+                updates.append(StateRecord(
+                    f'{prefix}-{agent.agent_name}', captured_at,
+                    is_clear=target is None or target.name != agent.agent_name,
+                ))
+        updates.extend((
+            StateRecord(BattleStateEnum.STATUS_CHAIN_READY.value, captured_at, is_clear=not any(
+                action != PromptAction.ASSIST for action in offered
+            )),
+            StateRecord(
+                BattleStateEnum.STATUS_QUICK_ASSIST_READY.value, captured_at,
+                is_clear=PromptAction.ASSIST not in offered,
+            ),
+        ))
+        service.batch_update_states(updates)
+
+    def _check_playcover_agent_and_assist(self, screen: MatLike, captured_at: float) -> None:
+        # Publish the same frame's front and gauges before an Assist can trigger.
+        self.agent_context.check_agent_related(screen, captured_at)
+        self._observe_playcover_prompts(screen, captured_at, in_battle=True)
+
     def switch_by_name(self, agent_name: str) -> None:
         pos = self.agent_context.team_info.get_agent_pos_by_name(agent_name)
         self._switch_to_position(pos, check_agent=True)
@@ -746,6 +905,12 @@ class AutoBattleContext:
         was_in_battle: bool = self.last_check_in_battle
 
         self.last_check_in_battle = in_battle
+        targeted_playcover = (
+            getattr(self.ctx, 'is_playcover_touch_ui', False)
+            and getattr(self.auto_op, 'has_targeted_prompts', False)
+        )
+        if targeted_playcover and not in_battle:
+            self._observe_playcover_prompts(screen, screenshot_time, in_battle=False)
         if not in_battle and was_in_battle:
             # 刚离开战斗画面（如进入战斗结算或连携），重置战斗结束检测冷却以便立即识别结算按钮
             self._last_check_end_time = 0
@@ -768,6 +933,8 @@ class AutoBattleContext:
         # 期间角色无法攻击 其他识别都没有意义 继续跑只会占住线程池和 GPU 把下一帧的普攻禁用检测推后
         # 所以只保留普攻可用和两个禁用状态的识别与写回 战斗结束检测在 else 分支 不受这里影响
         if in_battle and ban_result.get(BattleStateEnum.STATUS_ULTIMATE_BAN.value, False):
+            if targeted_playcover:
+                self._observe_playcover_prompts(screen[:0], screenshot_time, in_battle=True)
             return in_battle
 
         # 统一提交检测任务
@@ -781,13 +948,15 @@ class AutoBattleContext:
                 future_list.append(_battle_state_check_executor.submit(self.dodge_context.check_dodge_flash, screen, screenshot_time, audio_future))
 
             # 角色状态
-            future_list.append(_battle_state_check_executor.submit(self.agent_context.check_agent_related, screen, screenshot_time))
+            check_agent = self._check_playcover_agent_and_assist if targeted_playcover else self.agent_context.check_agent_related
+            future_list.append(_battle_state_check_executor.submit(check_agent, screen, screenshot_time))
 
             # 目标状态
             future_list.append(_battle_state_check_executor.submit(self.target_context.run_all_checks, screen, screenshot_time))
 
             # 快速支援
-            future_list.append(_battle_state_check_executor.submit(self.check_quick_assist, screen, screenshot_time))
+            if not targeted_playcover:
+                future_list.append(_battle_state_check_executor.submit(self.check_quick_assist, screen, screenshot_time))
             future_list.append(_battle_state_check_executor.submit(self.check_switch_backup, screen, screenshot_time))
 
             # 距离
@@ -798,7 +967,8 @@ class AutoBattleContext:
                     future_list.append(_battle_state_check_executor.submit(self._check_distance_with_lock, screen, screenshot_time))
         else:
             # 连携
-            future_list.append(_battle_state_check_executor.submit(self.check_chain_attack, screen, screenshot_time))
+            if not targeted_playcover:
+                future_list.append(_battle_state_check_executor.submit(self.check_chain_attack, screen, screenshot_time))
 
             # 战斗结束
             check_battle_end = check_battle_end_normal_result or check_battle_end_hollow_result or check_battle_end_defense_result
@@ -951,7 +1121,7 @@ class AutoBattleContext:
 
         return None
 
-    def _check_chain_bar(self, screen: MatLike, screenshot_time: float) -> bool:
+    def _check_chain_bar(self, screen: MatLike, screenshot_time: float, *, publish: bool = True) -> bool:
         """
         检测连携条的轮廓
         :return: 是否检测到轮廓
@@ -969,9 +1139,10 @@ class AutoBattleContext:
             # 检查是否有轮廓
             if cv_result is not None and cv_result.is_success and len(cv_result.contours) > 0:
                 # 更新状态"连携技-准备"
-                self.state_record_service.update_state(
-                    StateRecord('连携技-准备', screenshot_time)
-                )
+                if publish:
+                    self.state_record_service.update_state(
+                        StateRecord('连携技-准备', screenshot_time)
+                    )
                 return True
             else:
                 # 没有检测到轮廓，不更新状态
