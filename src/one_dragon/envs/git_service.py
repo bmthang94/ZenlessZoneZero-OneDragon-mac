@@ -1836,22 +1836,19 @@ class GitService:
             return '', ''
 
         heads = None
-        try:
-            for repository, repository_url in self._get_repository_candidates():
-                repository_name = self._get_repository_item(repository).ui_text
-                try:
-                    remote = self._ensure_remote(repository_url)
-                    callbacks = self._create_fetch_callbacks(None, 0.0, 1.0)
-                    with self._temporary_fetch_timeout():
-                        heads = remote.list_heads(callbacks=callbacks, proxy=self._get_proxy_address())
-                    log.info(gt('标签查询使用代码源: {repository_name}', model='log').format(repository_name=repository_name))
-                    break
-                except Exception:
-                    log.warning(gt('代码源 {repository_name} 获取标签失败，尝试下一个代码源', model='log').format(repository_name=repository_name), exc_info=True)
-        finally:
-            restored = self._restore_origin()
+        for repository, repository_url in self._get_repository_candidates():
+            repository_name = self._get_repository_item(repository).ui_text
+            try:
+                remote = self._open_repo().remotes.create_anonymous(repository_url)
+                callbacks = self._create_fetch_callbacks(None, 0.0, 1.0)
+                with self._temporary_fetch_timeout():
+                    heads = remote.list_heads(callbacks=callbacks, proxy=self._get_proxy_address())
+                log.info(gt('标签查询使用代码源: {repository_name}', model='log').format(repository_name=repository_name))
+                break
+            except Exception:
+                log.warning(gt('代码源 {repository_name} 获取标签失败，尝试下一个代码源', model='log').format(repository_name=repository_name), exc_info=True)
 
-        if heads is None or not restored:
+        if heads is None:
             log.error(gt('获取最新标签失败', model='log'))
             return '', ''
 

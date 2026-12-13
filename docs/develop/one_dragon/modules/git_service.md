@@ -22,6 +22,8 @@
 
 候选源失败或超时后仍继续回退。只有候选源 fetch 成功后才更新 `last_repository_url`；记录的是 YAML 中的原始 URL，不是拼接 GitHub 代理后的临时请求 URL。自动模式的状态属于运行环境配置，具体代码源标题、URL、代理能力和 YAML 顺序仍由项目级 `repository.yml` 提供，框架不硬编码具体托管平台。
 
+Launcher tag lookup queries each candidate using a temporary remote held in memory. The lookup preserves configured fetch and push URLs.
+
 ## fetch 线程隔离与作废式超时
 
 Git 网络拉取不直接写正式仓库。每个候选代码源由一个 daemon 线程在独立 bare 仓库中执行 fetch，临时目录位于工作目录的 `.install/git_fetch_tmp/fetch_<进程ID>_*`。临时仓库会通过 `objects/info/alternates` 只读复用正式仓库对象，并继承正式仓库的完整 shallow 快照；需要增量协商时，还会建立已有目标分支或完整项目主分支的基线引用。项目主分支名称取自 `repository.yml` 的 `repositories.primary_branch`，不假定为 `main`。shallow 和引用设置完成后重新打开临时 `Repository`，再创建 remote。普通网络 fetch 和正式仓库从临时仓库导入时都设置 `tagopt=--no-tags`，并在写入配置后重新取得 Remote 句柄，避免自动跟随指向已取得对象的 tag；显式指定的内置 tag 仍由目标 tag refspec 获取。

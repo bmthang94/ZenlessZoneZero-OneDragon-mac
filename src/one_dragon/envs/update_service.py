@@ -62,6 +62,10 @@ class UpdateService:
 
     def get_launcher_version_info(self, launcher_type: LauncherType) -> tuple[str, str, str]:
         """获取当前启动器版本、最新稳定版和最新测试版（带缓存，重复调用不重新请求网络）。"""
+        if sys.platform == 'darwin':
+            # The macOS command script is shipped with the code.
+            return '', '', ''
+
         cached = self._launcher_version_cache.get(launcher_type)
         if cached is not None:
             return cached

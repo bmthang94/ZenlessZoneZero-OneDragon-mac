@@ -33,6 +33,8 @@ macOS 本机开发使用 Python 3.11 和 `uv`，源码根目录为 `src/`。平�
 
 在仓库根目录双击 `启动一条龙.command`，以当前登录用户构建并运行 GUI；不要使用 `sudo` 启动整套程序。启动时会请求一次管理员授权，仅供独立的 Karabiner 虚拟 HID 点击客户端连接驱动使用；GUI 和截图仍由当前用户运行。macOS 的屏幕录制和辅助功能授权按实际进程身份管理，授权给 GitHub Copilot 不会授权给一条龙；首次运行时，应按系统提示为实际运行一条龙的程序授予权限。首次构建需要 Git、Xcode Command Line Tools 和网络连接，以获取官方 v8.7.0 客户端头文件；之后会复用 `.install/macos-vhid/` 下的构建结果。脚本沿用当前用户的 HOME 和项目虚拟环境；如果根目录存在 `.env`，启动时会加载其中的环境变量。
 
+The macOS command launcher ships with the repository. Startup skips the Windows launcher release check. Changes to the macOS launcher arrive with code updates.
+
 如果 MCP 能截图，但发送输入时提示虚拟 HID 客户端需要管理员授权，请在上述启动脚本完成验证后，从同一 GUI 的「开发工具 → MCP 服务」启动服务。如果服务已在另一个终端运行，请在该页面点「重启」，让 MCP 使用已验证的终端会话。
 
 鼠标和键盘都要求已安装并启动 Karabiner-DriverKit-VirtualHIDDevice 8.7.0。控制器使用官方客户端协议，在自动化初始化或首次输入时启动并复用客户端，客户端退出后会重新创建。键盘初始化失败不会让这个客户端退出，鼠标仍可用。仅 `pc_alt=True` 的点击会额外按住 Option；普通点击不按 Option。
