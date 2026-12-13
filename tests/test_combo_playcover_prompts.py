@@ -306,6 +306,14 @@ def test_chain_trace_disabled_does_not_log_or_change_input(
 ) -> None:
     monkeypatch.delenv('OD_PLAYCOVER_TRACE', raising=False)
     trace, pipe = replay
+    position = pc_controller_base.pyautogui.position
+    reads = []
+
+    def record_position() -> Point:
+        reads.append(True)
+        return position()
+
+    monkeypatch.setattr(pc_controller_base.pyautogui, 'position', record_position)
     captured_at = frame(trace, 2)
     tracker = trace.battle._playcover_prompts
     assert tracker.observe(PromptSample(
@@ -313,6 +321,7 @@ def test_chain_trace_disabled_does_not_log_or_change_input(
     ))
     assert prompt_run(trace, PromptAction.CHAIN_RIGHT).run_async().result(timeout=3)
     assert pipe.writes == ['click 1 100']
+    assert len(reads) == 2  # Final validation and the fake pipe's write record.
     assert not any(line.startswith('PlayCover trace ') for line in caplog.messages)
 
 
@@ -338,6 +347,111 @@ def test_chain_checks_cursor_after_waiting_for_hid(
     assert pauses == []
     assert pipe.writes == ([] if cursor_moved else ['click 1 100'])
     assert tracker.consumed is not cursor_moved
+
+
+@pytest.mark.parametrize(('action', 'point'), [
+    (PromptAction.ASSIST, ASSIST_POINT), (PromptAction.CHAIN_LEFT, CHAIN_LEFT),
+])
+@pytest.mark.parametrize(('condition', 'reason'), [
+    ('delivered', None), ('pending', 'cursor_mismatch'), ('moved', 'cursor_mismatch'),
+    ('unreadable', 'cursor_unreadable'), ('expired', 'expired'),
+])
+def test_prompt_traces_nudge_delivery_before_final_check(
+    replay: tuple[Trace, Pipe], monkeypatch: pytest.MonkeyPatch, action: PromptAction,
+    point: Point, condition: str, reason: str | None,
+) -> None:
+    trace, pipe = replay
+    tracker = trace.battle._playcover_prompts
+    desktop = Point(100 + int(point.x * 1171 / 1920), 100 + int(point.y * 589 / 1080))
+    team_at = frame(trace, 2)
+    assist = action is PromptAction.ASSIST
+    captured_at = team_at if assist else team_at + .453
+    clock = SimpleNamespace(now=team_at + (.338 if assist else .724))
+    if condition == 'expired':
+        reason = 'offer_changed_or_expired' if assist else 'stale_team'
+        viewport_delay = .313 if assist else .085
+    else:
+        viewport_delay = .146 if assist else .018
+    elapsed = SimpleNamespace(time=lambda: clock.now)
+    monkeypatch.setattr(auto_battle_context, 'time', elapsed)
+    monkeypatch.setattr(macos_vhid, 'time', elapsed)
+    monkeypatch.setattr(macos_vhid, 'monotonic', lambda: clock.now)
+    monkeypatch.setenv('OD_PLAYCOVER_TRACE', '1')
+    monkeypatch.setattr(trace.controller.game_win, 'game2win_pos', lambda _pos: desktop)
+    monkeypatch.setattr(pipe.mouse, 'nudge_cursor', macos_vhid.MacVirtualHIDMouse.nudge_cursor.__get__(pipe.mouse))
+    assert tracker.observe(PromptSample(
+        captured_at, 0, ((action, PromptTarget(TEAM[1], point)),), WINDOW,
+    ))
+    logs = []
+
+    def record(event: str, **fields: object) -> None:
+        assert not pipe.mouse._lock.locked()
+        logs.append((event, fields))
+
+    monkeypatch.setattr(auto_battle_context, 'trace_playcover', record)
+    applied = pc_controller_base.pyautogui.moveTo
+    original_position = pc_controller_base.pyautogui.position
+    lines = []
+    original_write = pipe.write
+    checked_viewport = False
+
+    def read_cursor() -> Point:
+        if checked_viewport and condition == 'unreadable':
+            raise OSError('cursor is unavailable')
+        return original_position()
+
+    def write(line: str) -> None:
+        command = line.strip()
+        lines.append(command)
+        if command == 'move -1 0':
+            applied(desktop.x - 1, desktop.y)
+        elif command != 'move 1 0':
+            original_write(line)
+
+    def viewport() -> tuple[int, int, Rect]:
+        nonlocal checked_viewport
+        checked_viewport = True
+        clock.now += viewport_delay
+        if condition in ('delivered', 'expired'):
+            applied(*desktop.tuple())
+        elif condition == 'moved':
+            applied(70, 50)
+        return WINDOW
+
+    monkeypatch.setattr(pc_controller_base.pyautogui, 'position', read_cursor)
+    monkeypatch.setattr(pipe, 'write', write)
+    monkeypatch.setattr(trace.controller, 'combat_prompt_viewport', viewport)
+
+    assert prompt_run(trace, action).run_async().result(timeout=3)
+    assert lines == ['move -1 0', 'move 1 0'] + ([] if reason else ['click 1 100'])
+    assert tracker.consumed == (reason is None)
+    assert (tracker.pending is not None) == (reason is None)
+    event, fields = logs[-1]
+    details = fields['cursor']
+    assert fields['live_viewport_matches']
+    assert details['units'] == 'desktop_points'
+    assert details['expected'] == desktop.tuple()
+    final_position = {
+        'pending': (desktop.x - 1, desktop.y), 'moved': (70, 50), 'unreadable': None,
+    }.get(condition, desktop.tuple())
+    assert details['observed'] == {
+        'after_move': desktop.tuple(), 'after_nudge': (desktop.x - 1, desktop.y),
+        'cursor_guard': final_position,
+    }
+    times = details['elapsed_ms']
+    assert times['after_move'] <= times['nudge_left_ack'] <= times['nudge_right_ack'] <= times['after_nudge']
+    assert times['after_nudge'] <= times['hid_locked'] <= times['viewport_guard'] <= times['cursor_guard']
+    assert times['cursor_guard'] - times['viewport_guard'] == pytest.approx(viewport_delay * 1000)
+    if reason is None:
+        assert event == 'prompt_input'
+        assert pipe.writes == ['click 1 100']
+        assert times['cursor_guard'] <= times['observation_guard'] <= times['write_attempt'] <= times['click_ack']
+        assert prompt_run(trace, action).run_async().result(timeout=3)
+        assert pipe.writes == ['click 1 100']
+    else:
+        assert event == 'prompt_rejected'
+        assert fields['reason'] == reason
+        assert 'write_attempt' not in times
 
 
 class ObservedLock:

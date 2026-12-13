@@ -7,9 +7,38 @@ import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
+from time import monotonic
 from typing import Literal
+
+
+@dataclass
+class MouseCursorTrace:
+    """Collect timed prompt observations for logging after the HID lock is released."""
+
+    started_at: float = field(default_factory=lambda: time.time())
+    started: float = field(default_factory=lambda: monotonic())
+    stage: str | None = None
+    elapsed_ms: dict[str, float] = field(default_factory=dict)
+    positions: dict[str, tuple[int, int] | None] = field(default_factory=dict)
+    expected: tuple[int, int] | None = None
+    reason: str | None = None
+
+    def mark(self, stage: str) -> None:
+        self.stage = stage
+        self.elapsed_ms[stage] = round((monotonic() - self.started) * 1000, 3)
+
+    def record_position(self, stage: str, point: tuple[int, int] | None) -> None:
+        self.mark(stage)
+        self.positions[stage] = point
+
+    def fields(self) -> dict[str, object]:
+        return {
+            'started_at': self.started_at, 'stage': self.stage,
+            'elapsed_ms': self.elapsed_ms, 'units': 'desktop_points',
+            'expected': self.expected, 'observed': self.positions, 'reason': self.reason,
+        }
 
 
 @dataclass
@@ -20,6 +49,7 @@ class MouseSubmission:
     submitted_at: float | None = None
     prepare: Callable[[], None] | None = None
     unconfirmed_press_mouse: MacVirtualHIDMouse | None = None
+    cursor_trace: MouseCursorTrace | None = None
 
 
 _submission: ContextVar[MouseSubmission | None] = ContextVar('mouse_submission', default=None)
@@ -28,13 +58,19 @@ _submission: ContextVar[MouseSubmission | None] = ContextVar('mouse_submission',
 @contextmanager
 def observe_mouse_input(
     check: Callable[[], object], *, prepare: Callable[[], None] | None = None,
+    cursor_trace: MouseCursorTrace | None = None,
 ) -> Iterator[MouseSubmission]:
-    submission = MouseSubmission(check, prepare=prepare)
+    submission = MouseSubmission(check, prepare=prepare, cursor_trace=cursor_trace)
     token = _submission.set(submission)
     try:
         yield submission
     finally:
         _submission.reset(token)
+
+
+def current_mouse_cursor_trace() -> MouseCursorTrace | None:
+    submission = _submission.get()
+    return submission.cursor_trace if submission is not None else None
 
 
 @contextmanager
@@ -239,8 +275,13 @@ class MacVirtualHIDMouse:
 
     def nudge_cursor(self) -> None:
         """在当前光标位置发送微小 HID 相对位移并归位，使 PlayCover 同步当前光标位置。"""
+        trace = current_mouse_cursor_trace()
         self.move_relative(-1, 0)
+        if trace is not None:
+            trace.mark('nudge_left_ack')
         self.move_relative(1, 0)
+        if trace is not None:
+            trace.mark('nudge_right_ack')
 
     def key_down(self, usage: int) -> None:
         """按住一个普通键。usage 是 HID 键盘用法，不是修饰键位。"""
@@ -289,12 +330,17 @@ class MacVirtualHIDMouse:
         if button_id is None:
             raise ValueError(f'不支持的 macOS 虚拟鼠标按键：{button}')
 
+        submission = _submission.get() if command in ('click', 'press') else None
+        trace = submission.cursor_trace if submission is not None else None
+        if trace is not None:
+            trace.mark('waiting_for_hid')
         with self._lock:
+            if trace is not None:
+                trace.mark('hid_locked')
             if self._process.poll() is not None:
                 raise RuntimeError('虚拟 HID 点击客户端已退出')
             if self._process.stdin is None:
                 raise RuntimeError('虚拟 HID 点击客户端输入通道不可用')
-            submission = _submission.get() if command in ('click', 'press') else None
             if submission is not None:
                 # Preparation and lock contention can both outlast the action.
                 submission.submitted_at = None
@@ -303,6 +349,8 @@ class MacVirtualHIDMouse:
                 submission.check()
                 submitted_at = time.time()
                 submission.unconfirmed_press_mouse = self if command == 'press' else None
+            if trace is not None:
+                trace.mark('write_attempt')
             self._process.stdin.write(
                 f'{command} {button_id} {duration_ms}\n'
             )
@@ -316,6 +364,8 @@ class MacVirtualHIDMouse:
                                    '虚拟 HID 鼠标操作失败')
             if submission is not None:
                 submission.submitted_at = submitted_at
+            if trace is not None:
+                trace.mark('click_ack')
 
     def close(self) -> None:
         """释放鼠标按键并关闭客户端进程。"""

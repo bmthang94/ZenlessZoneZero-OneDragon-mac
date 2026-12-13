@@ -13,6 +13,7 @@ from pynput import keyboard
 from one_dragon.base.controller.controller_base import ControllerBase
 from one_dragon.base.controller.macos_vhid import (
     MacVirtualHIDMouse,
+    current_mouse_cursor_trace,
     mouse_click_boundary,
     resolve_macos_hid_key,
 )
@@ -256,6 +257,14 @@ class PcControllerBase(ControllerBase):
         """
         return self._foreground_click(pos, press_time, pc_alt, raise_on_input_error=raise_on_input_error)
 
+    @staticmethod
+    def _read_prompt_cursor() -> tuple[int, int] | None:
+        try:
+            cursor = pyautogui.position()
+            return (cursor.x, cursor.y) if cursor is not None else None
+        except (OSError, RuntimeError, TimeoutError):
+            return None
+
     def _foreground_click(self, pos: Point | None, press_time: float = 0.1, pc_alt: bool = False,
                           *, raise_on_input_error: bool = False, verify_cursor: bool = False) -> bool:
         """前台点击，可选按住 ALT 解锁光标。
@@ -268,23 +277,34 @@ class PcControllerBase(ControllerBase):
         Returns:
             是否成功
         """
+        cursor_trace = current_mouse_cursor_trace() if verify_cursor else None
+        if cursor_trace is not None:
+            cursor_trace.mark('map_destination')
         click_pos: Point
         if pos is not None:
             click_pos: Point = self.game_win.game2win_pos(pos)
             if click_pos is None:
+                if cursor_trace is not None:
+                    cursor_trace.reason = 'destination_unavailable'
                 log.error(gt('点击非游戏窗口区域 (%(v)s)', model='log'), {'v': pos})
                 return False
         else:
             click_pos = get_current_mouse_pos()
 
+        if cursor_trace is not None:
+            cursor_trace.expected = click_pos.tuple()
         alt_pressed = False
         mac_alt_bit: int | None = None
         try:
             if sys.platform == 'darwin':
                 mouse = self._get_mac_virtual_hid_mouse()
                 # 先激活游戏窗口再按 Alt：切换焦点会让 WindowServer 重置修饰键状态
+                if cursor_trace is not None:
+                    cursor_trace.mark('initial_focus')
                 if not self.game_win.is_win_active:
                     if verify_cursor:
+                        if cursor_trace is not None:
+                            cursor_trace.reason = 'window_not_active'
                         return False
                     self.game_win.active()
                     time.sleep(self.MAC_ACTIVE_SETTLE)
@@ -294,11 +314,26 @@ class PcControllerBase(ControllerBase):
                     mouse.modifier_down(mac_alt_bit)
                     alt_pressed = True
                     time.sleep(0.15)
+                if cursor_trace is not None:
+                    cursor_trace.mark('move_requested')
                 pyautogui.moveTo(click_pos.x, click_pos.y)
+                if cursor_trace is not None:
+                    cursor_trace.record_position('after_move', self._read_prompt_cursor())
                 mouse.nudge_cursor()
+                if cursor_trace is not None:
+                    cursor_trace.record_position('after_nudge', self._read_prompt_cursor())
+
                 def cursor_at_destination() -> None:
-                    cursor = pyautogui.position()
-                    if cursor.x != click_pos.x or cursor.y != click_pos.y:
+                    observed = self._read_prompt_cursor()
+                    if cursor_trace is not None:
+                        cursor_trace.record_position('cursor_guard', observed)
+                    if observed is None:
+                        if cursor_trace is not None:
+                            cursor_trace.reason = 'cursor_unreadable'
+                        raise RuntimeError('Cannot read the prepared click destination')
+                    if observed != click_pos.tuple():
+                        if cursor_trace is not None:
+                            cursor_trace.reason = 'cursor_mismatch'
                         raise RuntimeError('Mouse moved away from the prepared click destination')
 
                 if not verify_cursor:

@@ -12,7 +12,7 @@ import numpy as np
 from cv2.typing import MatLike
 
 from one_dragon.base.conditional_operation.state_recorder import StateRecord
-from one_dragon.base.controller.macos_vhid import observe_mouse_input
+from one_dragon.base.controller.macos_vhid import MouseCursorTrace, observe_mouse_input
 from one_dragon.base.debug.debug_trace_bus import TimelineTraceItem
 from one_dragon.base.matcher.match_result import MatchResult
 from one_dragon.base.screen import screen_utils
@@ -778,18 +778,28 @@ class AutoBattleContext:
         guard_consumed = None
         guard_pending = None
         reason = 'guard_not_reached'
+        cursor_trace = MouseCursorTrace() if tracing else None
+        viewport_checked = False
+        live_viewport = None
 
         def prepare_write() -> None:
+            nonlocal viewport_checked, live_viewport
             # Wait for observation writers before querying the active window and cursor.
             with tracker.lock, team.update_agent_lock:
                 check_dispatch()
-            if controller.combat_prompt_viewport() != sample.viewport:
+            if cursor_trace is not None:
+                cursor_trace.mark('viewport_guard')
+            live_viewport = controller.combat_prompt_viewport()
+            viewport_checked = True
+            if live_viewport != sample.viewport:
                 raise PromptExpired('viewport_changed')
 
         def before_write() -> None:
             nonlocal attempted_at, guard, guard_sample, guard_eligible, guard_consumed, guard_pending
             # Window and cursor checks have run. Another observation writer must
             # not make the destination checks stale by blocking this commit.
+            if cursor_trace is not None:
+                cursor_trace.mark('observation_guard')
             with ExitStack() as held_locks:
                 for lock in (tracker.lock, team.update_agent_lock):
                     if not lock.acquire(blocking=False):
@@ -823,12 +833,20 @@ class AutoBattleContext:
 
         result = False
         try:
-            with observe_mouse_input(before_write, prepare=prepare_write) as submission:
+            with observe_mouse_input(before_write, prepare=prepare_write, cursor_trace=cursor_trace) as submission:
                 result = controller.click_combat_prompt(target.point)
         except PromptExpired as exc:
             reason = str(exc)
             return
         finally:
+            cursor_fields = {}
+            if cursor_trace is not None:
+                cursor_fields = {
+                    'cursor': cursor_trace.fields(),
+                    'live_viewport_matches': live_viewport == sample.viewport if viewport_checked else None,
+                    'expected_viewport': sample.viewport[2],
+                    'live_viewport': live_viewport[2] if live_viewport is not None else None,
+                }
             if attempted_at is not None:
                 cutoff = submission.submitted_at or attempted_at
                 with service.session_lock:
@@ -845,12 +863,16 @@ class AutoBattleContext:
                         submitted_at=submission.submitted_at, acknowledged=result is True,
                         offer_checked_at=offer_checked_at, preflight=preflight.fields(),
                         guard=guard.fields() if guard is not None else None,
+                        **cursor_fields,
                     )
             elif preflight is not None:
                 candidate = guard_sample.target(action) if guard_sample is not None else None
+                phase = 'controller' if reason == 'guard_not_reached' else 'hid_guard'
+                if cursor_trace is not None and cursor_trace.reason in ('cursor_mismatch', 'cursor_unreadable'):
+                    phase, reason = 'cursor_guard', cursor_trace.reason
                 trace_playcover(
                     'prompt_rejected', action=action.value, target=agent_name,
-                    phase='controller' if reason == 'guard_not_reached' else 'hid_guard', reason=reason,
+                    phase=phase, reason=reason,
                     captured_at=sample.captured_at, offer_checked_at=offer_checked_at,
                     preflight=preflight.fields(), guard=guard.fields() if guard is not None else None,
                     expected_point=target.point.tuple(), current_target=candidate.name if candidate is not None else None,
@@ -859,6 +881,7 @@ class AutoBattleContext:
                     candidate_eligible=guard_eligible, consumed=guard_consumed, pending=guard_pending,
                     viewport_matches=guard_sample.viewport == sample.viewport if guard_sample is not None else None,
                     offer_session_matches=guard_sample.session == session if guard_sample is not None else None,
+                    **cursor_fields,
                 )
 
     def playcover_prompt_pending(self, now: float) -> bool:
