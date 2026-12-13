@@ -222,6 +222,56 @@ def test_missing_playcover_reserve_voidflare_template_publishes_no_reading(battl
     assert reading is None
 
 
+@pytest.mark.parametrize('palette', [(150, 53, 247), (143, 45, 244)])
+@pytest.mark.parametrize(('columns', 'expected'), [(0, 0), (4, 9), (16, 39), (30, 73), (31, 75), (39, 95)])
+def test_playcover_reserve_radiance_measures_empty_and_partial_fill(
+    battle: AutoBattleContext, templates: TemplateLoader, palette: tuple[int, int, int], columns: int, expected: int,
+) -> None:
+    battle.ctx.is_playcover_touch_ui = True
+    state = next(state for state in AgentEnum.REMIELLE.value.state_list if state.template_id == 'remielle_floating_radiance')
+    rect = templates.get_template('agent_state', 'remielle_floating_radiance_3_3').get_template_rect_by_point()
+    screen = np.zeros((1080, 1920, 3), dtype=np.uint8)
+    hsv = np.full((1, rect.width, 3), (122, 53, 62), dtype=np.uint8)
+    hsv[:, :columns] = palette
+    hsv[:, -1] = (115, 29, 113)
+    screen[rect.y1:rect.y2, rect.x1:rect.x2] = cv2.cvtColor(hsv, cv2.COLOR_HSV2RGB)
+    reading = battle.agent_context._check_agent_state(screen, 100, agents.CheckAgentState(state, 3, 3))
+    assert reading is not None and not reading.is_clear and reading.value == expected
+
+
+@pytest.mark.parametrize('case', ['missing', 'occluded', 'misplaced', 'isolated_light', 'obscured_tail'])
+def test_ambiguous_playcover_radiance_does_not_keep_previous_depletion(
+    battle: AutoBattleContext, templates: TemplateLoader, case: str,
+) -> None:
+    battle.ctx.is_playcover_touch_ui = True
+    state = next(state for state in AgentEnum.REMIELLE.value.state_list if state.template_id == 'remielle_floating_radiance')
+    template = templates.get_template('agent_state', 'remielle_floating_radiance_3_3')
+    rect = template.get_template_rect_by_point()
+    screen = np.zeros((1080, 1920, 3), dtype=np.uint8)
+    hsv = np.full((1, rect.width, 3), (122, 53, 62), dtype=np.uint8)
+    hsv[:, -1] = (115, 29, 113)
+    if case == 'occluded':
+        hsv[:, :4] = 0
+    elif case == 'isolated_light':
+        hsv[:, 10] = (150, 53, 247)
+    elif case == 'obscured_tail':
+        hsv[:, :16] = (150, 53, 247)
+        hsv[:, 26:35] = (0, 30, 230)
+    if case == 'misplaced':
+        rect = templates.get_template('agent_state', 'remielle_floating_radiance_3_2').get_template_rect_by_point()
+        hsv = hsv[:, :rect.width]
+    if case != 'missing':
+        screen[rect.y1:rect.y2, rect.x1:rect.x1 + hsv.shape[1]] = cv2.cvtColor(hsv, cv2.COLOR_HSV2RGB)
+
+    service = battle.state_record_service
+    service.update_state(StateRecord(state.state_name, 99.9, 0))
+    assert service.get_state_recorder(state.state_name).last_record_time == 99.9
+    reading = battle.agent_context._check_agent_state(screen, 100, agents.CheckAgentState(state, 3, 3))
+    assert reading is not None and reading.is_clear and reading.trigger_time == 100
+    service.update_state(reading)
+    assert service.get_state_recorder(state.state_name).last_record_time == 0
+
+
 def test_phoenix_trace_includes_the_current_entry_resources_when_enabled(
     battle: AutoBattleContext, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
 ) -> None:

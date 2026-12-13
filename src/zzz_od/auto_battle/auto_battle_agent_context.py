@@ -826,6 +826,11 @@ class AutoBattleAgentContext:
         elif (self.ctx.is_playcover_touch_ui is True and state.template_id == 'remielle_voidflare'
               and to_check.total == 3 and to_check.pos == 3):
             value = agent_state_checker.check_playcover_reserve_voidflare(self.ctx, screen, state)
+        elif (self.ctx.is_playcover_touch_ui is True and state.template_id == 'remielle_floating_radiance'
+              and to_check.total == 3 and to_check.pos == 3):
+            value = agent_state_checker.check_playcover_reserve_radiance(self.ctx, screen, state)
+            if value < 0:
+                return StateRecord(state.state_name, screenshot_time, is_clear=True)
         else:
             if trace is not None:
                 trace.fields['route'] = 'desktop'

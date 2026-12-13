@@ -230,6 +230,42 @@ def check_playcover_reserve_voidflare(ctx: ZContext, screen: MatLike, state_def:
     return count
 
 
+def check_playcover_reserve_radiance(ctx: ZContext, screen: MatLike, state_def: AgentStateDef) -> int:
+    """Measure the third-slot Radiance fill, or require a visible empty trough."""
+    template = get_template(ctx, state_def, total=3, pos=3)
+    if template is None:
+        return -1
+    rect = template.get_template_rect_by_point()
+    height, width = screen.shape[:2]
+    if rect is None or not (0 <= rect.x1 < rect.x2 <= width and 0 <= rect.y1 < rect.y2 <= height):
+        return -1
+
+    bar = cv2_utils.crop_image_only(screen, rect)
+    hsv = cv2.cvtColor(bar, cv2.COLOR_RGB2HSV)
+    # The filled pixels are bright pink even when the sRGB and display-profile
+    # samples fall outside the desktop saturation and hue ranges.
+    pink = cv2.inRange(hsv, (137, 40, 180), (155, 177, 255))
+    filled = np.flatnonzero(pink.any(axis=0))
+    trough = cv2.inRange(hsv, (108, 12, 35), (130, 70, 92)).any(axis=0)
+    right_rim = cv2.inRange(hsv[:, -1:], (105, 8, 100), (135, 75, 180)).any()
+    if not right_rim:
+        return -1
+    if filled.size:
+        extent = int(filled[-1]) + 1
+        # Expect a left-aligned strip. Small gaps can occur at the separators.
+        if filled.size < 2 or filled[0] > 1 or extent - filled.size > 3:
+            return -1
+        if np.count_nonzero(~trough[extent + 2:-1]) > 3:
+            return -1
+        return extent * state_def.max_length // rect.width
+
+    # Absence of pink alone cannot distinguish depletion from a missing HUD.
+    # The empty blue-gray interior is dark, with a brighter rim on the right.
+    if trough[:4].all() and np.count_nonzero(trough) >= rect.width - 5:
+        return 0
+    return -1
+
+
 def check_exist_by_color_range(
         ctx: ZContext,
         screen: MatLike,
