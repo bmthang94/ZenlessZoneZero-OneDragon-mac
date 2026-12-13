@@ -2,6 +2,8 @@ import math
 import sys
 import threading
 import time
+from collections import deque
+from weakref import ref
 
 import pyautogui
 from cv2.typing import MatLike
@@ -19,6 +21,7 @@ from zzz_od.controller.button_dispatch import (
     ButtonDispatch,
     check_dispatch,
     check_release,
+    playcover_trace_enabled,
     trace_playcover,
 )
 from zzz_od.screen_area.screen_normal_world import ScreenNormalWorldEnum
@@ -78,6 +81,7 @@ class ZPcController(PcControllerBase):
         self._touch_lock: threading.RLock = threading.RLock()
         self._touch_generation: int = 0
         self._touch_move_tokens: dict[str, object] = {}
+        self._special_capture_traces: deque[tuple[ref[MatLike], dict[str, object]]] = deque(maxlen=8)
 
     def sync_game_config(self, game_config: GameConfig) -> None:
         """切换实例后同步控制器持有的账号级配置"""
@@ -96,11 +100,25 @@ class ZPcController(PcControllerBase):
         """
         rect = ScreenNormalWorldEnum.UID.value.rect
 
-        return cv2_utils.mark_area_as_color(
+        masked = cv2_utils.mark_area_as_color(
             screen,
             pos=[rect.x1, rect.y1, rect.width, rect.height],
             color=game_const.YOLO_DEFAULT_COLOR,
             new_image=True
+        )
+        if sys.platform == 'darwin' and playcover_trace_enabled():
+            capture = self.screenshot_controller.take_mac_capture_trace()
+            if capture is not None:
+                self._special_capture_traces.append((ref(masked), {
+                    **capture, 'configured_method': self.screenshot_method,
+                }))
+        return masked
+
+    def special_capture_trace(self, screen: MatLike) -> dict[str, object] | None:
+        """Associate backend metadata with the same UID-masked RGB frame."""
+        return next(
+            (details for frame, details in reversed(self._special_capture_traces.copy()) if frame() is screen),
+            None,
         )
 
     def enable_keyboard(self):

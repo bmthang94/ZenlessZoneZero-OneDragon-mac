@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import shutil
+from collections import deque
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, cast
@@ -15,9 +16,12 @@ from one_dragon.base.screen.template_loader import TemplateLoader
 from one_dragon.utils import os_utils
 from zzz_od.auto_battle import auto_battle_agent_context as agents
 from zzz_od.auto_battle.agent_state.agent_state_checker import (
+    PlayCoverSpecialTrace,
     check_length_by_foreground_gray,
+    check_playcover_front_special,
 )
 from zzz_od.auto_battle.auto_battle_context import AutoBattleContext
+from zzz_od.controller import zzz_pc_controller
 from zzz_od.game_data.agent import AgentEnum, CommonAgentStateEnum
 
 if TYPE_CHECKING:
@@ -325,3 +329,103 @@ def test_front_special_uses_playcover_icon_and_preserves_reserves(
         assert recorder('按键可用-特殊攻击').last_record_time == (timestamp if front_ready else 0)
         if team_size > 1:
             assert recorder('维琳娜-特殊技可用').last_record_time == timestamp
+
+
+@pytest.mark.parametrize('variant,decision,value', [
+    ('ready', 'ready', 1),
+    ('dim', 'color_below_threshold', 0),
+    ('empty', 'no_finite_shape_score', 0),
+    ('misplaced', 'shape_below_threshold', 0),
+    ('cropped_frame', 'roi_outside_frame', 0),
+    ('missing_template', 'template_unavailable', 0),
+])
+def test_special_trace_explains_the_existing_detector_result(
+    battle: AutoBattleContext, touch_special_screen: MatLike, monkeypatch: pytest.MonkeyPatch,
+    variant: str, decision: str, value: int,
+) -> None:
+    button = touch_special_screen[841:960, 1372:1478]
+    if variant == 'dim':
+        button[:] = (button * 0.90).astype(np.uint8)
+    elif variant == 'empty':
+        button[:] = 0
+    elif variant == 'misplaced':
+        touch_special_screen[841:960, 1397:1503] = button.copy()
+        touch_special_screen[841:960, 1372:1397] = 0
+    elif variant == 'cropped_frame':
+        touch_special_screen = touch_special_screen[:960]
+    elif variant == 'missing_template':
+        monkeypatch.setattr(battle.ctx.template_loader, 'get_template', lambda *_: None)
+
+    trace = PlayCoverSpecialTrace()
+    assert check_playcover_front_special(battle.ctx, touch_special_screen, trace) == value
+    assert check_playcover_front_special(battle.ctx, touch_special_screen) == value
+    assert trace.fields['decision'] == decision
+    assert trace.fields['roi'] == (1350, 833, 1498, 981)
+    assert trace.fields['thresholds'] == (0.95, 0.97, 0.95)
+    if variant in ('ready', 'dim'):
+        assert trace.fields['candidate'] == (1372, 841)
+        assert 'color_score' in trace.fields
+        assert 'glyph_score' in trace.fields
+    if variant == 'misplaced':
+        assert trace.fields['shape_score'] < 0.95
+    if variant == 'missing_template':
+        assert trace.fields['template_rgb'] is trace.fields['template_mask'] is None
+
+
+def test_special_trace_follows_the_published_front_and_bounds_crop_capture(
+    battle: AutoBattleContext, touch_special_screen: MatLike, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, caplog: pytest.LogCaptureFixture,
+) -> None:
+    context = battle.agent_context
+    controller = zzz_pc_controller.ZPcController.__new__(zzz_pc_controller.ZPcController)
+    controller.screenshot_controller = SimpleNamespace(
+        take_mac_capture_trace=lambda: {'backend': 'screen_capture_kit', 'source_size_px': (2342, 1234)},
+    )
+    controller.screenshot_method = 'auto'
+    controller._special_capture_traces = deque(maxlen=8)
+    battle.ctx.controller = controller
+    monkeypatch.setattr(zzz_pc_controller, 'sys', SimpleNamespace(platform='darwin'))
+    monkeypatch.setattr(context, '_check_agent_in_parallel', lambda _: [TEAM[1], TEAM[0], TEAM[2]])
+    monkeypatch.setattr(context, '_normalize_playcover_hud', lambda frame: frame.copy())
+    monkeypatch.setattr(context, '_check_agent_interval', 0)
+    monkeypatch.setattr(agents.tempfile, 'mkdtemp', lambda **_: str(tmp_path))
+    monkeypatch.delenv('OD_PLAYCOVER_TRACE', raising=False)
+    monkeypatch.setenv('OD_PLAYCOVER_SPECIAL_CROPS', '1')
+
+    battle.ctx.is_playcover_touch_ui = True
+    context.check_agent_related(controller.fill_uid_black(touch_special_screen), 100.0)
+    assert 'special_evaluation' not in caplog.text
+    assert not list(tmp_path.glob('special-*.png'))
+    monkeypatch.setenv('OD_PLAYCOVER_TRACE', '1')
+    monkeypatch.delenv('OD_PLAYCOVER_SPECIAL_CROPS')
+    frame = controller.fill_uid_black(touch_special_screen)
+    assert controller.special_capture_trace(frame.copy()) is None
+    context.check_agent_related(frame, 101.0)
+    context.check_agent_related(frame, 101.25)
+    messages = [message for message in caplog.messages if 'special_evaluation' in message]
+    assert len(messages) == 1
+    assert "captured_at=101.0" in messages[0]
+    assert "'backend': 'screen_capture_kit'" in messages[0]
+    assert "route='playcover'" in messages[0]
+    assert 'detected=1 published=True' in messages[0]
+    assert 'crop_path=None' in messages[0]
+    assert not list(tmp_path.glob('special-*.png'))
+
+    monkeypatch.setenv('OD_PLAYCOVER_SPECIAL_CROPS', '1')
+    for timestamp in range(102, 110):
+        context.check_agent_related(frame, float(timestamp))
+    paths = list(tmp_path.glob('special-*.png'))
+    assert len(paths) == 6
+    assert all(np.array_equal(
+        cv2.cvtColor(cv2.imread(str(path)), cv2.COLOR_BGR2RGB), frame[833:981, 1350:1498],
+    ) for path in paths)
+
+    blank = controller.fill_uid_black(np.zeros_like(touch_special_screen))
+    context.check_agent_related(blank, 110.0)
+    assert any(
+        'detected=0 published=False' in message and "decision='no_finite_shape_score'" in message
+        for message in caplog.messages if 'special_evaluation' in message
+    )
+    battle.ctx.is_playcover_touch_ui = False
+    context.check_agent_related(frame, 111.0)
+    assert any("route='desktop'" in message for message in caplog.messages if 'special_evaluation' in message)

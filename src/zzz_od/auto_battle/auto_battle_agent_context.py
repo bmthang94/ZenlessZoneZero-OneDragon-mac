@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+import os
+import tempfile
 import threading
 import time
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 import cv2
@@ -20,6 +23,7 @@ from one_dragon.utils import cal_utils, cv2_utils
 from one_dragon.utils.i18_utils import gt
 from one_dragon.utils.log_utils import log
 from zzz_od.auto_battle.agent_state import agent_state_checker
+from zzz_od.auto_battle.agent_state.agent_state_checker import PlayCoverSpecialTrace
 from zzz_od.auto_battle.auto_battle_state import BattleStateEnum
 from zzz_od.controller.button_dispatch import playcover_trace_enabled, trace_playcover
 from zzz_od.game_data.agent import (
@@ -40,6 +44,8 @@ _battle_agent_context_executor = ThreadPoolExecutor(thread_name_prefix='od_battl
 
 _AGENT_LIST_DIFF_SECONDS: float = 30.0  # 名单持续对不上这个时长就重新全量识别 太短会在换人换位的过渡期反复全量
 _VELINA_HUD_TRACE_INTERVAL: float = 2.0
+_SPECIAL_TRACE_INTERVAL: float = 1.0
+_SPECIAL_TRACE_CROP_LIMIT: int = 6
 
 _agent_state_check_method: dict[AgentStateCheckWay, Callable] = {
     AgentStateCheckWay.COLOR_RANGE_CONNECT: agent_state_checker.check_cnt_by_color_range,
@@ -307,10 +313,14 @@ class TeamInfo:
 
 class CheckAgentState:
 
-    def __init__(self, state: AgentStateDef, total: int | None = None, pos: int | None = None):
+    def __init__(
+        self, state: AgentStateDef, total: int | None = None, pos: int | None = None,
+        special_trace: PlayCoverSpecialTrace | None = None,
+    ) -> None:
         self.state: AgentStateDef = state
         self.total: int = total
         self.pos: int = pos
+        self.special_trace: PlayCoverSpecialTrace | None = special_trace
 
 
 @dataclass(frozen=True, slots=True)
@@ -342,6 +352,9 @@ class AutoBattleAgentContext:
         self.team_info: TeamInfo = TeamInfo()
         self._trace_hud_sample: _HudSample | None = None
         self._trace_hud_logged_at: float = 0.0
+        self._next_special_trace_at: float = 0.0
+        self._special_trace_dir: Path | None = None
+        self._special_trace_crop_index: int = 0
 
         # 识别锁 保证每种类型只有1实例在进行识别
         self._check_agent_lock = threading.Lock()
@@ -391,6 +404,7 @@ class AutoBattleAgentContext:
         self.team_info: TeamInfo = TeamInfo()
         self._trace_hud_sample = None
         self._trace_hud_logged_at = 0.0
+        self._next_special_trace_at = 0.0
         # 上一次识别的时间
         self._last_check_agent_time: float = 0
 
@@ -425,6 +439,7 @@ class AutoBattleAgentContext:
                 return
             self._last_check_agent_time = screenshot_time
 
+            capture_screen = screen
             if self.ctx.is_playcover_touch_ui is True:
                 screen = self._normalize_playcover_hud(screen)
 
@@ -433,7 +448,15 @@ class AutoBattleAgentContext:
                 self.team_info.request_check_all_agents()
                 self._last_check_agent_time = 0
 
-            energy_state_list, special_state_list, ultimate_state_list, other_state_list = self._check_all_agent_state(screen, screenshot_time, screen_agent_list)
+            trace = None
+            front = screen_agent_list[0][0] if screen_agent_list else None
+            if (front is not None and front.agent_id == 'velina'
+                    and screenshot_time >= self._next_special_trace_at and playcover_trace_enabled()):
+                self._next_special_trace_at = screenshot_time + _SPECIAL_TRACE_INTERVAL
+                trace = PlayCoverSpecialTrace({'route': 'not_evaluated', 'frame_shape': screen.shape})
+            energy_state_list, special_state_list, ultimate_state_list, other_state_list = self._check_all_agent_state(
+                screen, screenshot_time, screen_agent_list, trace,
+            )
 
             update_state_record_list = []
             # 尝试更新代理人列表 成功的话 更新状态记录
@@ -452,16 +475,54 @@ class AutoBattleAgentContext:
                 for i in other_state_list:
                     update_state_record_list.append(i)
 
-            self.ctx.auto_battle_context.state_record_service.batch_update_states(update_state_record_list)
-            if team_observed and playcover_trace_enabled() and self.ctx.is_playcover_touch_ui is True:
-                self._record_trace_hud(
-                    screen_agent_list, update_state_record_list, screenshot_time,
-                    special_state_list[0] if special_state_list else None,
+            service = self.ctx.auto_battle_context.state_record_service
+            service.batch_update_states(update_state_record_list)
+            special = special_state_list[0] if special_state_list else None
+            if trace is not None:
+                ready = service.latest_trace_record('维琳娜-特殊技可用')
+                published = (
+                    not ready.is_clear if ready is not None and ready.trigger_time == screenshot_time
+                    and ready in update_state_record_list else None
                 )
+                self._log_special_trace(trace, capture_screen, screenshot_time, special, published)
+            if team_observed and playcover_trace_enabled() and self.ctx.is_playcover_touch_ui is True:
+                self._record_trace_hud(screen_agent_list, update_state_record_list, screenshot_time, special)
         except Exception:
             log.error(gt('识别画面角色失败', model='log'), exc_info=True)
         finally:
             self._check_agent_lock.release()
+
+    def _log_special_trace(
+        self, trace: PlayCoverSpecialTrace, screen: MatLike, captured_at: float, special: StateRecord | None,
+        published: bool | None,
+    ) -> None:
+        lookup = getattr(getattr(self.ctx, 'controller', None), 'special_capture_trace', None)
+        crop_path = None
+        if trace.crop is not None and os.environ.get('OD_PLAYCOVER_SPECIAL_CROPS') == '1':
+            crop_path = self._save_special_trace_crop(trace.crop)
+        trace_playcover(
+            'special_evaluation', captured_at=captured_at,
+            age_ms=round((time.time() - captured_at) * 1000),
+            capture=lookup(screen) if lookup is not None else None,
+            detected=special.value if special is not None else None,
+            published=published, crop_path=crop_path, **trace.fields,
+        )
+
+    def _save_special_trace_crop(self, crop: MatLike) -> str | None:
+        """Write only the Special ROI to a private, bounded local directory."""
+        try:
+            if self._special_trace_dir is None:
+                self._special_trace_dir = Path(tempfile.mkdtemp(prefix='od-playcover-special-'))
+            index = self._special_trace_crop_index
+            self._special_trace_crop_index = (index + 1) % _SPECIAL_TRACE_CROP_LIMIT
+            path = self._special_trace_dir / f'special-{index}.png'
+            if not cv2.imwrite(str(path), cv2.cvtColor(crop, cv2.COLOR_RGB2BGR)):
+                log.warning('Could not write PlayCover Special trace crop')
+                return None
+            return str(path)
+        except (OSError, cv2.error) as exc:
+            log.warning('Could not write PlayCover Special trace crop (%s)', type(exc).__name__)
+            return None
 
     def _record_trace_hud(
         self, agents: list[tuple[Agent | None, str | None]], readings: list[StateRecord],
@@ -689,11 +750,16 @@ class AutoBattleAgentContext:
         :return:
         """
         state = to_check.state
+        trace = to_check.special_trace
         if self.ctx.is_playcover_touch_ui is True and state in (
             CommonAgentStateEnum.SPECIAL_31.value, CommonAgentStateEnum.SPECIAL_21.value,
         ):
-            value = agent_state_checker.check_playcover_front_special(self.ctx, screen)
+            if trace is not None:
+                trace.fields['route'] = 'playcover'
+            value = agent_state_checker.check_playcover_front_special(self.ctx, screen, trace)
         else:
+            if trace is not None:
+                trace.fields['route'] = 'desktop'
             check_method = _agent_state_check_method[state.check_way]
             value = check_method(ctx=self.ctx, screen=screen, state_def=state, total=to_check.total, pos=to_check.pos)
 
@@ -709,6 +775,7 @@ class AutoBattleAgentContext:
 
     def _check_all_agent_state(
         self, screen: MatLike, screenshot_time: float, screen_agent_list: list[tuple[Agent, str | None]],
+        special_trace: PlayCoverSpecialTrace | None = None,
     ) -> tuple[list[StateRecord | None], list[StateRecord | None], list[StateRecord | None], list[StateRecord]]:
         """Return energy, Special and Ultimate by slot, then the observed optional states."""
         if screen_agent_list is None or len(screen_agent_list) == 0:
@@ -755,8 +822,8 @@ class AutoBattleAgentContext:
         for energy_state in energy_state_list:
             to_check_list.append(CheckAgentState(energy_state))
 
-        for special_state in special_state_list:
-            to_check_list.append(CheckAgentState(special_state))
+        for idx, special_state in enumerate(special_state_list):
+            to_check_list.append(CheckAgentState(special_state, special_trace=special_trace if idx == 0 else None))
 
         for ultimate_state in ultimate_state_list:
             to_check_list.append(CheckAgentState(ultimate_state))

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 import cv2
@@ -18,27 +19,75 @@ if TYPE_CHECKING:
 _PLAYCOVER_SPECIAL_RECT = Rect(1350, 833, 1498, 981)
 _PLAYCOVER_SPECIAL_SIZE: tuple[int, int] = (106, 119)
 _PLAYCOVER_SPECIAL_SHAPE_THRESHOLD: float = 0.95
+_PLAYCOVER_SPECIAL_COLOR_THRESHOLD: float = 0.97
+_PLAYCOVER_SPECIAL_GLYPH_THRESHOLD: float = 0.95
+_PLAYCOVER_SPECIAL_COLOR_DELTA: int = 20
+_PLAYCOVER_SPECIAL_GLYPH_DELTA: int = 40
 
 
-def check_playcover_front_special(ctx: ZContext, screen: MatLike) -> int:
+@dataclass(slots=True)
+class PlayCoverSpecialTrace:
+    fields: dict[str, object] = field(default_factory=dict)
+    crop: MatLike | None = None
+
+
+def check_playcover_front_special(
+    ctx: ZContext, screen: MatLike, trace: PlayCoverSpecialTrace | None = None,
+) -> int:
     """Recognize the enabled Special artwork in the normalized touch layout."""
     rect = _PLAYCOVER_SPECIAL_RECT
+    if trace is not None:
+        trace.fields.update(
+            roi=(rect.x1, rect.y1, rect.x2, rect.y2),
+            template='battle/btn_special_attack_playcover',
+            thresholds=(_PLAYCOVER_SPECIAL_SHAPE_THRESHOLD, _PLAYCOVER_SPECIAL_COLOR_THRESHOLD,
+                        _PLAYCOVER_SPECIAL_GLYPH_THRESHOLD),
+            rgb_deltas=(_PLAYCOVER_SPECIAL_COLOR_DELTA, _PLAYCOVER_SPECIAL_GLYPH_DELTA),
+        )
     if screen.shape[0] < rect.y2 or screen.shape[1] < rect.x2:
+        if trace is not None:
+            trace.fields['decision'] = 'roi_outside_frame'
         return 0
+    image = cv2_utils.crop_image_only(screen, rect)
+    if trace is not None and screen.shape == (1080, 1920, 3):
+        trace.crop = image
     template = ctx.template_loader.get_template('battle', 'btn_special_attack_playcover')
+    if trace is not None:
+        trace.fields.update(
+            template_rgb=None if template is None or template.raw is None else template.raw.shape,
+            template_mask=None if template is None or template.mask is None else template.mask.shape,
+        )
     if template is None or template.raw is None or template.mask is None:
+        if trace is not None:
+            trace.fields['decision'] = 'template_unavailable'
         return 0
 
     # The normalized PlayCover viewport stretches the circular artwork.
     raw = cv2.resize(template.raw, _PLAYCOVER_SPECIAL_SIZE, interpolation=cv2.INTER_AREA)
     mask = cv2.resize(template.mask, _PLAYCOVER_SPECIAL_SIZE, interpolation=cv2.INTER_NEAREST)
-    image = cv2_utils.crop_image_only(screen, rect)
     match = cv2_utils.match_template(
         image, raw, _PLAYCOVER_SPECIAL_SHAPE_THRESHOLD, mask=mask, ignore_inf=True,
     ).max
     if match is None:
+        if trace is not None:
+            scores = cv2.matchTemplate(image, raw, cv2.TM_CCOEFF_NORMED, mask=mask)
+            finite = np.isfinite(scores)
+            if finite.any():
+                y, x = np.unravel_index(np.argmax(np.where(finite, scores, -np.inf)), scores.shape)
+                trace.fields.update(
+                    shape_score=round(float(scores[y, x]), 5),
+                    candidate=(rect.x1 + int(x), rect.y1 + int(y)),
+                    decision='shape_below_threshold',
+                )
+            else:
+                trace.fields['decision'] = 'no_finite_shape_score'
         return 0
 
+    if trace is not None:
+        trace.fields.update(
+            shape_score=round(float(match.confidence), 5),
+            candidate=(rect.x1 + match.x, rect.y1 + match.y),
+        )
     width, height = _PLAYCOVER_SPECIAL_SIZE
     button = image[match.y:match.y + height, match.x:match.x + width]
     brightness = raw.max(axis=2)
@@ -46,13 +95,24 @@ def check_playcover_front_special(ctx: ZContext, screen: MatLike) -> int:
     center = np.s_[height // 2 - 14:height // 2 + 15, width // 2 - 13:width // 2 + 14]
     dark_glyph = (mask[center] > 0) & (brightness[center] < 50)
     if not colored.any() or not dark_glyph.any():
+        if trace is not None:
+            trace.fields['decision'] = 'template_mask_empty'
         return 0
 
     # Check absolute color and the dark center to reject dimming and overlays.
     difference = np.abs(button.astype(np.int16) - raw).max(axis=2)
-    color_matches = (difference[colored] <= 20).mean()
-    glyph_matches = (difference[center][dark_glyph] <= 40).mean()
-    return int(color_matches >= 0.97 and glyph_matches >= 0.95)
+    color_matches = (difference[colored] <= _PLAYCOVER_SPECIAL_COLOR_DELTA).mean()
+    glyph_matches = (difference[center][dark_glyph] <= _PLAYCOVER_SPECIAL_GLYPH_DELTA).mean()
+    color_ok = color_matches >= _PLAYCOVER_SPECIAL_COLOR_THRESHOLD
+    glyph_ok = glyph_matches >= _PLAYCOVER_SPECIAL_GLYPH_THRESHOLD
+    if trace is not None:
+        trace.fields.update(
+            color_score=round(float(color_matches), 5),
+            glyph_score=round(float(glyph_matches), 5),
+            decision='color_below_threshold' if not color_ok else
+            'glyph_below_threshold' if not glyph_ok else 'ready',
+        )
+    return int(color_ok and glyph_ok)
 
 
 def get_template(ctx: ZContext, state_def: AgentStateDef,
