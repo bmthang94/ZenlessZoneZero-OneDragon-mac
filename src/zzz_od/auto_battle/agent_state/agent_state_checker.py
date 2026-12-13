@@ -209,9 +209,9 @@ def check_cnt_by_color_range(
     return count
 
 
-def check_playcover_reserve_voidflare(ctx: ZContext, screen: MatLike, state_def: AgentStateDef) -> int:
-    """Count the three Voidflare pips on Remielle's normalized third-slot HUD."""
-    template = get_template(ctx, state_def, total=3, pos=3)
+def check_playcover_reserve_voidflare(ctx: ZContext, screen: MatLike, state_def: AgentStateDef, pos: int) -> int:
+    """Count the three Voidflare pips in Remielle's normalized reserve HUD."""
+    template = get_template(ctx, state_def, total=3, pos=pos)
     if template is None or len(template.point_list) != 6:
         return -1
 
@@ -230,38 +230,59 @@ def check_playcover_reserve_voidflare(ctx: ZContext, screen: MatLike, state_def:
     return count
 
 
-def check_playcover_reserve_radiance(ctx: ZContext, screen: MatLike, state_def: AgentStateDef) -> int:
-    """Measure the third-slot Radiance fill, or require a visible empty trough."""
-    template = get_template(ctx, state_def, total=3, pos=3)
+def check_playcover_reserve_radiance(ctx: ZContext, screen: MatLike, state_def: AgentStateDef, pos: int) -> int:
+    """Measure the reserve Radiance fill, or require a visible empty trough."""
+    template = get_template(ctx, state_def, total=3, pos=pos)
     if template is None:
         return -1
     rect = template.get_template_rect_by_point()
+    if rect is None:
+        return -1
+    # In slot 2 both rims lie outside the configured strip. Slot 3 includes
+    # the right rim in its strip and has a different left-edge shape.
+    first_reserve = pos == 2
+    area = Rect(rect.x1 - 2, rect.y1, rect.x2 + 4, rect.y2) if first_reserve else rect
     height, width = screen.shape[:2]
-    if rect is None or not (0 <= rect.x1 < rect.x2 <= width and 0 <= rect.y1 < rect.y2 <= height):
+    if not (0 <= area.x1 < area.x2 <= width and 0 <= area.y1 < area.y2 <= height):
         return -1
 
-    bar = cv2_utils.crop_image_only(screen, rect)
-    hsv = cv2.cvtColor(bar, cv2.COLOR_RGB2HSV)
-    # The filled pixels are bright pink even when the sRGB and display-profile
-    # samples fall outside the desktop saturation and hue ranges.
-    pink = cv2.inRange(hsv, (137, 40, 180), (155, 177, 255))
+    hsv = cv2.cvtColor(cv2_utils.crop_image_only(screen, area), cv2.COLOR_RGB2HSV)
+    if first_reserve:
+        left_rim, right_edge = hsv[:, :2], hsv[:, -4:]
+        if not (left_rim[:, 0, 2] >= 195).any() or not (100 <= left_rim[0, 1, 2] <= 145):
+            return -1
+        if cv2.countNonZero(cv2.inRange(right_edge, (97, 6, 170), (118, 38, 255))) < 3:
+            return -1
+        hsv = hsv[:, 2:-4]
+        # This slot retains a pale pink highlight at low saturation, including
+        # in the display profile. The empty interior starts off nearly gray.
+        pink = cv2.inRange(hsv, (133, 4, 175), (155, 180, 255))
+        trough = cv2.inRange(hsv, (108, 10, 35), (132, 70, 92)).any(axis=0)
+        empty_start = ((hsv[:, :4, 2] >= 35) & (hsv[:, :4, 2] <= 92)).all()
+        tail_end = rect.width
+        left_limit = 2
+    else:
+        if not cv2.inRange(hsv[:, -1:], (105, 8, 100), (135, 75, 180)).any():
+            return -1
+        pink = cv2.inRange(hsv, (137, 40, 180), (155, 177, 255))
+        trough = cv2.inRange(hsv, (108, 12, 35), (130, 70, 92)).any(axis=0)
+        empty_start = trough[:4].all()
+        tail_end = rect.width - 1
+        left_limit = 1
+
     filled = np.flatnonzero(pink.any(axis=0))
-    trough = cv2.inRange(hsv, (108, 12, 35), (130, 70, 92)).any(axis=0)
-    right_rim = cv2.inRange(hsv[:, -1:], (105, 8, 100), (135, 75, 180)).any()
-    if not right_rim:
-        return -1
     if filled.size:
         extent = int(filled[-1]) + 1
         # Expect a left-aligned strip. Small gaps can occur at the separators.
-        if filled.size < 2 or filled[0] > 1 or extent - filled.size > 3:
+        if filled.size < 2 or filled[0] > left_limit or extent - filled.size > 3:
             return -1
-        if np.count_nonzero(~trough[extent + 2:-1]) > 3:
+        if np.count_nonzero(~trough[extent + 2:tail_end]) > 3:
             return -1
         return extent * state_def.max_length // rect.width
 
     # Absence of pink alone cannot distinguish depletion from a missing HUD.
     # The empty blue-gray interior is dark, with a brighter rim on the right.
-    if trough[:4].all() and np.count_nonzero(trough) >= rect.width - 5:
+    if empty_start and np.count_nonzero(trough) >= rect.width - 5:
         return 0
     return -1
 

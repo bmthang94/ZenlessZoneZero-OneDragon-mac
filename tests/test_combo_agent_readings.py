@@ -181,26 +181,28 @@ def templates(tmp_path: Path, battle: AutoBattleContext) -> TemplateLoader:
 
 @pytest.mark.parametrize('palette', [(152, 148, 246), (146, 119, 230), (150, 60, 252)])
 @pytest.mark.parametrize('lit_count', [0, 1, 2, 3])
+@pytest.mark.parametrize('slot', [2, 3])
 def test_playcover_reserve_voidflare_counts_only_filled_pips(
-    battle: AutoBattleContext, templates: TemplateLoader, palette: tuple[int, int, int], lit_count: int,
+    battle: AutoBattleContext, templates: TemplateLoader, palette: tuple[int, int, int], lit_count: int, slot: int,
 ) -> None:
     battle.ctx.is_playcover_touch_ui = True
     state = next(state for state in AgentEnum.REMIELLE.value.state_list if state.template_id == 'remielle_voidflare')
-    template = templates.get_template('agent_state', 'remielle_voidflare_3_3')
+    template = templates.get_template('agent_state', f'remielle_voidflare_3_{slot}')
     screen = np.zeros((1080, 1920, 3), dtype=np.uint8)
     bright = cv2.cvtColor(np.asarray([[palette]], dtype=np.uint8), cv2.COLOR_HSV2RGB)[0, 0]
     gray_blue = cv2.cvtColor(np.asarray([[(110, 26, 220)]], dtype=np.uint8), cv2.COLOR_HSV2RGB)[0, 0]
     for index, (start, end) in enumerate(zip(template.point_list[::2], template.point_list[1::2], strict=True)):
         screen[start.y:end.y + 1, start.x:end.x + 1] = bright if index < lit_count else gray_blue
         screen[end.y, end.x] = bright  # One matching pixel is insufficient on its own.
-    screen[103:107, 780:783] = bright  # Reflections between the configured pips do not count.
+    gap = template.point_list[1].x + 2
+    screen[103:107, gap:gap + 3] = bright  # Reflections between the configured pips do not count.
 
-    reading = battle.agent_context._check_agent_state(screen, 100, agents.CheckAgentState(state, 3, 3))
+    reading = battle.agent_context._check_agent_state(screen, 100, agents.CheckAgentState(state, 3, slot))
     assert reading is not None and reading.value == lit_count and reading.trigger_time == 100
 
 
-@pytest.mark.parametrize(('playcover', 'slot'), [(False, 3), (True, 1), (True, 2)])
-def test_reserve_voidflare_palette_is_scoped_to_playcover_third_slot(
+@pytest.mark.parametrize(('playcover', 'slot'), [(False, 3), (False, 2), (True, 1)])
+def test_reserve_voidflare_palette_is_scoped_to_playcover_reserves(
     battle: AutoBattleContext, templates: TemplateLoader, playcover: bool, slot: int,
 ) -> None:
     battle.ctx.is_playcover_touch_ui = playcover
@@ -220,6 +222,70 @@ def test_missing_playcover_reserve_voidflare_template_publishes_no_reading(battl
         np.zeros((1080, 1920, 3), dtype=np.uint8), 100, agents.CheckAgentState(state, 3, 3),
     )
     assert reading is None
+
+
+def test_unreadable_first_reserve_voidflare_clears_the_previous_slot_value(battle: AutoBattleContext) -> None:
+    battle.ctx.is_playcover_touch_ui = True
+    state = next(state for state in AgentEnum.REMIELLE.value.state_list if state.template_id == 'remielle_voidflare')
+    service = battle.state_record_service
+    service.update_state(StateRecord(state.state_name, 99.9, 1))
+    reading = battle.agent_context._check_agent_state(
+        np.zeros((1080, 1920, 3), dtype=np.uint8), 100, agents.CheckAgentState(state, 3, 2),
+    )
+    assert reading is not None and reading.is_clear and reading.trigger_time == 100
+    service.update_state(reading)
+    assert service.get_state_recorder(state.state_name).last_record_time == 0
+
+
+def first_reserve_radiance_hsv(columns: int, fill: tuple[int, int, int]) -> np.ndarray:
+    """Build the measured slot-2 strip and the two outer rims."""
+    hsv = np.full((1, 47, 3), (122, 53, 62), dtype=np.uint8)
+    hsv[:, 0], hsv[:, 1] = (106, 13, 212), (108, 11, 120)
+    hsv[:, 2] = (90, 5, 52)
+    hsv[:, 3:2 + columns] = fill
+    hsv[:, 43:47] = ((117, 38, 67), (110, 22, 177), (103, 17, 242), (104, 16, 237))
+    return hsv
+
+
+@pytest.mark.parametrize('color', [(150, 10, 247), (143, 18, 246)])
+@pytest.mark.parametrize(('columns', 'expected'), [(0, 0), (3, 7), (30, 73), (31, 75), (39, 95)])
+def test_playcover_first_reserve_radiance_uses_its_outer_rims(
+    battle: AutoBattleContext, templates: TemplateLoader, color: tuple[int, int, int], columns: int, expected: int,
+) -> None:
+    battle.ctx.is_playcover_touch_ui = True
+    state = next(state for state in AgentEnum.REMIELLE.value.state_list if state.template_id == 'remielle_floating_radiance')
+    rect = templates.get_template('agent_state', 'remielle_floating_radiance_3_2').get_template_rect_by_point()
+    hsv = first_reserve_radiance_hsv(columns, color)
+    screen = np.zeros((1080, 1920, 3), dtype=np.uint8)
+    screen[rect.y1:rect.y2, rect.x1 - 2:rect.x2 + 4] = cv2.cvtColor(hsv, cv2.COLOR_HSV2RGB)
+    reading = battle.agent_context._check_agent_state(screen, 100, agents.CheckAgentState(state, 3, 2))
+    assert reading is not None and not reading.is_clear and reading.value == expected
+
+
+@pytest.mark.parametrize('case', ['missing_left', 'missing_right', 'borderline', 'unfilled_wrong_slot'])
+def test_unreadable_first_reserve_radiance_clears_old_zero(
+    battle: AutoBattleContext, templates: TemplateLoader, case: str,
+) -> None:
+    battle.ctx.is_playcover_touch_ui = True
+    state = next(state for state in AgentEnum.REMIELLE.value.state_list if state.template_id == 'remielle_floating_radiance')
+    slot = 3 if case == 'unfilled_wrong_slot' else 2
+    rect = templates.get_template('agent_state', f'remielle_floating_radiance_3_{slot}').get_template_rect_by_point()
+    hsv = first_reserve_radiance_hsv(0, (150, 10, 247))
+    if case == 'missing_left':
+        hsv[:, :3] = 0
+    elif case == 'missing_right':
+        hsv[:, -4:] = 0
+    elif case == 'borderline':
+        hsv[0, 3] = (150, 15, 203)
+    screen = np.zeros((1080, 1920, 3), dtype=np.uint8)
+    screen[rect.y1:rect.y2, rect.x1 - 2:rect.x2 + 4] = cv2.cvtColor(hsv, cv2.COLOR_HSV2RGB)
+    recorder = battle.state_record_service.get_state_recorder(state.state_name)
+    battle.state_record_service.update_state(StateRecord(state.state_name, 99.9, 0))
+    assert recorder.last_record_time == 99.9
+    reading = battle.agent_context._check_agent_state(screen, 100, agents.CheckAgentState(state, 3, 2))
+    assert reading is not None and reading.is_clear and reading.trigger_time == 100
+    battle.state_record_service.update_state(reading)
+    assert recorder.last_record_time == 0
 
 
 @pytest.mark.parametrize('palette', [(150, 53, 247), (143, 45, 244)])
