@@ -257,7 +257,7 @@ class PcControllerBase(ControllerBase):
         return self._foreground_click(pos, press_time, pc_alt, raise_on_input_error=raise_on_input_error)
 
     def _foreground_click(self, pos: Point | None, press_time: float = 0.1, pc_alt: bool = False,
-                          *, raise_on_input_error: bool = False) -> bool:
+                          *, raise_on_input_error: bool = False, verify_cursor: bool = False) -> bool:
         """前台点击，可选按住 ALT 解锁光标。
 
         Args:
@@ -284,6 +284,8 @@ class PcControllerBase(ControllerBase):
                 mouse = self._get_mac_virtual_hid_mouse()
                 # 先激活游戏窗口再按 Alt：切换焦点会让 WindowServer 重置修饰键状态
                 if not self.game_win.is_win_active:
+                    if verify_cursor:
+                        return False
                     self.game_win.active()
                     time.sleep(self.MAC_ACTIVE_SETTLE)
                 if pc_alt:
@@ -294,14 +296,21 @@ class PcControllerBase(ControllerBase):
                     time.sleep(0.15)
                 pyautogui.moveTo(click_pos.x, click_pos.y)
                 mouse.nudge_cursor()
-                actual_pos = pyautogui.position()
-                log.info(
-                    gt('macOS 鼠标定位: 游戏坐标=%(v)s, 目标桌面坐标=(%(v_2)s, %(v_3)s), 实际桌面坐标=(%(v_4)s, %(v_5)s)', model='log'),
-                    {'v': pos, 'v_2': click_pos.x, 'v_3': click_pos.y, 'v_4': actual_pos.x, 'v_5': actual_pos.y},
-                )
-                time.sleep(self.MAC_MOUSE_MOVE_SETTLE)
+                def cursor_at_destination() -> None:
+                    cursor = pyautogui.position()
+                    if cursor.x != click_pos.x or cursor.y != click_pos.y:
+                        raise RuntimeError('Mouse moved away from the prepared click destination')
+
+                if not verify_cursor:
+                    actual_pos = pyautogui.position()
+                    log.info(
+                        gt('macOS 鼠标定位: 游戏坐标=%(v)s, 目标桌面坐标=(%(v_2)s, %(v_3)s), 实际桌面坐标=(%(v_4)s, %(v_5)s)', model='log'),
+                        {'v': pos, 'v_2': click_pos.x, 'v_3': click_pos.y, 'v_4': actual_pos.x, 'v_5': actual_pos.y},
+                    )
+                    time.sleep(self.MAC_MOUSE_MOVE_SETTLE)
                 self._before_hid_input()
-                with mouse_click_boundary():
+                # Timed prompts verify the cursor after the native queue wait.
+                with mouse_click_boundary(cursor_at_destination if verify_cursor else None):
                     mouse.click(press_time=press_time)
                 if pc_alt:
                     # Alt 多保持一小段，等游戏处理完 click 事件再松开

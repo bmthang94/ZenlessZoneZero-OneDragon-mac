@@ -34,15 +34,27 @@ def observe_mouse_input(check: Callable[[], object]) -> Iterator[MouseSubmission
 
 
 @contextmanager
-def mouse_click_boundary() -> Iterator[None]:
+def mouse_click_boundary(verify_destination: Callable[[], None] | None = None) -> Iterator[None]:
     """Use the call time only if a successful backend has no separate write queue."""
     submission = _submission.get()
     if submission is None:
+        if verify_destination is not None:
+            verify_destination()
         yield
         return
     submission.submitted_at = None
     started = time.time()
-    yield
+    original_check = submission.check
+    if verify_destination is not None:
+        def check() -> None:
+            verify_destination()
+            original_check()
+
+        submission.check = check
+    try:
+        yield
+    finally:
+        submission.check = original_check
     if submission.submitted_at is None:
         submission.submitted_at = started
 

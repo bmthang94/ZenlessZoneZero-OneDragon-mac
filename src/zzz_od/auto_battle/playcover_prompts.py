@@ -65,6 +65,7 @@ class PromptSample:
     targets: tuple[tuple[PromptAction, PromptTarget], ...] = ()
     viewport: tuple[int, int, Rect] | None = None
     team_observation: tuple[float, float] | None = None
+    observation_status: str | None = None
 
     def target(self, action: PromptAction) -> PromptTarget | None:
         return next((target for kind, target in self.targets if kind == action), None)

@@ -346,12 +346,12 @@ class ZPcController(PcControllerBase):
         return window.window_id, window.owner_pid, bounds
 
     def click_combat_prompt(self, point: Point) -> bool:
-        """Use the normal one-touch input path for a recognized mobile portrait."""
+        """Click a timed mobile prompt only if its prepared cursor stays in place."""
         with self._touch_lock:
             check_dispatch()
             if not self.touch_ui_enabled or self._touch_held:
                 return False
-            return self.click(point, press_time=0.1, pc_alt=False)
+            return self._foreground_click(point, press_time=0.1, verify_cursor=True)
 
     def switch_backup(self, press: bool = False, press_time: float | None = None, release: bool = False) -> None:
         """切换后援"""

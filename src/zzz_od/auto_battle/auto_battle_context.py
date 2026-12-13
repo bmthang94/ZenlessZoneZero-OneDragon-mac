@@ -770,10 +770,14 @@ class AutoBattleContext:
         controller = self.ctx.controller
         attempted_at = None
         guard = None
+        guard_sample = None
+        guard_eligible = None
+        guard_consumed = None
+        guard_pending = None
         reason = 'guard_not_reached'
 
         def before_write() -> None:
-            nonlocal attempted_at, guard
+            nonlocal attempted_at, guard, guard_sample, guard_eligible, guard_consumed, guard_pending
             if controller.combat_prompt_viewport() != sample.viewport:
                 raise PromptExpired('viewport_changed')
             check_dispatch()
@@ -781,6 +785,9 @@ class AutoBattleContext:
                 now = time.time()
                 current = tracker.eligible(action, agent_name, now, session)
                 if tracing:
+                    guard_sample = tracker.sample
+                    guard_eligible = current is not None
+                    guard_consumed, guard_pending = tracker.consumed, tracker.pending is not None
                     guard = PromptTiming(now, tracker.sample.captured_at if tracker.sample is not None else None,
                                          (team.observed_at, team.last_touch_at))
                 if (tracker is not self._playcover_prompts or session != service.started_at
@@ -788,7 +795,9 @@ class AutoBattleContext:
                     raise PromptExpired('session_changed')
                 if not team_is_fresh(now):
                     raise PromptExpired('stale_team')
-                if (tracker.sample is None or tracker.sample.viewport != sample.viewport
+                if tracker.sample is None or not tracker.sample.targets:
+                    raise PromptExpired('no_current_offer')
+                if (tracker.sample.viewport != sample.viewport
                         or current is None or abs(current.point.x - target.point.x) > 4
                         or abs(current.point.y - target.point.y) > 4):
                     raise PromptExpired('offer_changed_or_expired')
@@ -824,11 +833,18 @@ class AutoBattleContext:
                         guard=guard.fields() if guard is not None else None,
                     )
             elif preflight is not None:
+                candidate = guard_sample.target(action) if guard_sample is not None else None
                 trace_playcover(
                     'prompt_rejected', action=action.value, target=agent_name,
                     phase='controller' if reason == 'guard_not_reached' else 'hid_guard', reason=reason,
                     captured_at=sample.captured_at, offer_checked_at=offer_checked_at,
                     preflight=preflight.fields(), guard=guard.fields() if guard is not None else None,
+                    expected_point=target.point.tuple(), current_target=candidate.name if candidate is not None else None,
+                    current_point=candidate.point.tuple() if candidate is not None else None,
+                    observation_status=guard_sample.observation_status if guard_sample is not None else None,
+                    candidate_eligible=guard_eligible, consumed=guard_consumed, pending=guard_pending,
+                    viewport_matches=guard_sample.viewport == sample.viewport if guard_sample is not None else None,
+                    offer_session_matches=guard_sample.session == session if guard_sample is not None else None,
                 )
 
     def playcover_prompt_pending(self, now: float) -> bool:
@@ -868,7 +884,10 @@ class AutoBattleContext:
                 targets = recognize_playcover_chain(screen, self.ctx.template_loader, candidates)
             targets = tuple((action, target) for action, target in targets if target.name in reserves)
         viewport = self.ctx.controller.combat_prompt_viewport(screen) if targets else None
-        sample = PromptSample(captured_at, session, targets if viewport is not None else (), viewport, team_observation)
+        status = None
+        if tracing:
+            status = 'recognized' if viewport is not None else 'viewport_unavailable' if targets else 'no_eligible_target'
+        sample = PromptSample(captured_at, session, targets if viewport is not None else (), viewport, team_observation, status)
         if session != service.started_at or not tracker.observe(sample):
             return
         with tracker.lock:

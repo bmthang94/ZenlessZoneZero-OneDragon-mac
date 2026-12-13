@@ -142,18 +142,16 @@ def test_invalid_assist_never_writes(
     if reason == 'changed_window':
         monkeypatch.setattr(trace.controller, 'combat_prompt_viewport', lambda: (42, 99, WINDOW[2]))
     if reason in ('cancelled', 'expired_at_write'):
-        pipe.gate.resume.clear()
+        entered = pipe.block_command(monkeypatch)
     run = prompt_run(trace)
-    result = run.run_async()
-    try:
+    with pipe.mouse._lock:
+        result = run.run_async()
         if reason == 'expired_at_write':
-            assert pipe.gate.entered.wait(2)
+            assert entered.wait(2)
             trace.battle._playcover_prompts.observe(PromptSample(time.time(), 0))
         elif reason == 'cancelled':
-            assert pipe.gate.entered.wait(2)
+            assert entered.wait(2)
             run.stop()
-    finally:
-        pipe.gate.resume.set()
     result.result(timeout=3)
     if reason == 'locked':
         trace.controller._touch_held = False
@@ -161,7 +159,7 @@ def test_invalid_assist_never_writes(
     expected = {
         'stale': 'no_fresh_offer', 'future': 'no_fresh_offer', 'wrong': 'no_fresh_offer',
         'locked': 'guard_not_reached', 'cancelled': 'guard_not_reached', 'changed_window': 'viewport_changed',
-        'expired_at_write': 'offer_changed_or_expired',
+        'expired_at_write': 'no_current_offer',
     }
     outcomes = [line for line in caplog.messages if line.startswith('PlayCover trace prompt_')]
     assert len(outcomes) == 1 and outcomes[0].startswith('PlayCover trace prompt_rejected ')
@@ -314,6 +312,32 @@ def test_chain_trace_disabled_does_not_log_or_change_input(
     assert prompt_run(trace, PromptAction.CHAIN_RIGHT).run_async().result(timeout=3)
     assert pipe.writes == ['click 1 100']
     assert not any(line.startswith('PlayCover trace ') for line in caplog.messages)
+
+
+@pytest.mark.parametrize('cursor_moved', [False, True])
+def test_chain_checks_cursor_after_waiting_for_hid(
+    replay: tuple[Trace, Pipe], monkeypatch: pytest.MonkeyPatch, cursor_moved: bool,
+) -> None:
+    from one_dragon.base.controller import pc_controller_base
+
+    trace, pipe = replay
+    captured_at = frame(trace, 2)
+    tracker = trace.battle._playcover_prompts
+    assert tracker.observe(PromptSample(
+        captured_at, 0, ((PromptAction.CHAIN_RIGHT, PromptTarget(TEAM[1], CHAIN_RIGHT)),), WINDOW,
+    ))
+    entered = pipe.block_command(monkeypatch)
+    pauses: list[float] = []
+    monkeypatch.setattr(pc_controller_base, 'time', SimpleNamespace(sleep=pauses.append))
+    with pipe.mouse._lock:
+        run = prompt_run(trace, PromptAction.CHAIN_RIGHT).run_async()
+        assert entered.wait(2)
+        if cursor_moved:
+            pc_controller_base.pyautogui.moveTo(CHAIN_RIGHT.x + 12, CHAIN_RIGHT.y)
+    run.result(timeout=3)
+    assert pauses == []
+    assert pipe.writes == ([] if cursor_moved else ['click 1 100'])
+    assert tracker.consumed is not cursor_moved
 
 
 @pytest.mark.parametrize(('action', 'key'), [(PromptAction.ASSIST, 'c'), (PromptAction.CHAIN_LEFT, 'q')])
