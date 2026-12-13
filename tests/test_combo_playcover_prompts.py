@@ -20,6 +20,7 @@ from test_combo_touch_cancel import prepare_mouse
 
 from one_dragon.base.conditional_operation.operation_def import OperationDef
 from one_dragon.base.conditional_operation.operation_executor import OperationExecutor
+from one_dragon.base.conditional_operation.operator import _QueuedTrigger
 from one_dragon.base.conditional_operation.state_recorder import StateRecord
 from one_dragon.base.controller import macos_vhid
 from one_dragon.base.geometry.point import Point
@@ -38,7 +39,7 @@ from zzz_od.application.battle_assistant.combo_editor.storage import (
     save_new,
 )
 from zzz_od.application.battle_assistant.combo_editor.touch import validate_touch_preset
-from zzz_od.auto_battle import auto_battle_context
+from zzz_od.auto_battle import auto_battle_context, auto_battle_operator
 from zzz_od.auto_battle.atomic_op import btn_common, btn_quick_assist
 from zzz_od.auto_battle.auto_battle_operator import AutoBattleOperator
 from zzz_od.auto_battle.auto_battle_state import BattleStateEnum as Battle
@@ -126,9 +127,10 @@ def prompt_run(trace: Trace, action: PromptAction = PromptAction.ASSIST) -> Oper
 
 @pytest.mark.parametrize('reason', ['stale', 'future', 'wrong', 'locked', 'cancelled', 'changed_window', 'expired_at_write'])
 def test_invalid_assist_never_writes(
-    replay: tuple[Trace, Pipe], monkeypatch: pytest.MonkeyPatch, reason: str,
+    replay: tuple[Trace, Pipe], monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, reason: str,
 ) -> None:
     trace, pipe = replay
+    monkeypatch.setenv('OD_PLAYCOVER_TRACE', '1')
     frame(trace, 2)
     observe_assist(
         trace,
@@ -156,6 +158,14 @@ def test_invalid_assist_never_writes(
     if reason == 'locked':
         trace.controller._touch_held = False
     assert pipe.writes == []
+    expected = {
+        'stale': 'no_fresh_offer', 'future': 'no_fresh_offer', 'wrong': 'no_fresh_offer',
+        'locked': 'guard_not_reached', 'cancelled': 'guard_not_reached', 'changed_window': 'viewport_changed',
+        'expired_at_write': 'offer_changed_or_expired',
+    }
+    outcomes = [line for line in caplog.messages if line.startswith('PlayCover trace prompt_')]
+    assert len(outcomes) == 1 and outcomes[0].startswith('PlayCover trace prompt_rejected ')
+    assert f'reason={expected[reason]!r}' in outcomes[0]
 
 
 @pytest.mark.parametrize(('action', 'point'), [
@@ -175,6 +185,16 @@ def test_prompt_rechecks_team_at_command_lock(
     trace, pipe = replay
     team = trace.battle.agent_context.team_info
     tracker = trace.battle._playcover_prompts
+    logged: list[tuple[str, dict[str, object]]] = []
+
+    def record(event: str, **fields: object) -> None:
+        assert not pipe.mouse._lock.locked()
+        assert not tracker.lock.locked()
+        assert not team.update_agent_lock.locked()
+        logged.append((event, fields))
+
+    monkeypatch.setenv('OD_PLAYCOVER_TRACE', '1')
+    monkeypatch.setattr(auto_battle_context, 'trace_playcover', record)
     clock = SimpleNamespace(now=1.51)
     wall_time = SimpleNamespace(time=lambda: clock.now)
     monkeypatch.setattr(auto_battle_context, 'time', wall_time)
@@ -198,7 +218,21 @@ def test_prompt_rechecks_team_at_command_lock(
         clock.now = write_at
     result.result(timeout=3)
 
+    event, fields = logged[0]
+    team_captured_at = 1.0 if refresh_slot is None else 1.75
+    assert fields['preflight'] == {
+        'checked_at': 1.51, 'offer_captured_at': 1.49, 'offer_age_ms': 20,
+        'team_observed_at': 1.0, 'team_last_touch_at': -1, 'team_age_ms': 510,
+    }
+    assert fields['guard'] == {
+        'checked_at': write_at, 'offer_captured_at': 1.49, 'offer_age_ms': round((write_at - 1.49) * 1000),
+        'team_observed_at': team_captured_at, 'team_last_touch_at': -1,
+        'team_age_ms': round((write_at - team_captured_at) * 1000),
+    }
+    assert event == ('prompt_input' if allowed else 'prompt_rejected')
     if not allowed:
+        assert fields['phase'] == 'hid_guard'
+        assert fields['reason'] == ('stale_team' if refresh_slot is None else 'lineup_changed')
         assert pipe.writes == []
         assert tracker.pending is None and not tracker.consumed
         assert team.last_touch_at == trace.battle.state_record_service.last_touch_at == -1
@@ -211,6 +245,75 @@ def test_prompt_rechecks_team_at_command_lock(
     assert prompt_run(trace, action).run_async().result(timeout=3)
     assert pipe.writes == ['click 1 100']
     assert pipe.positions == [point.tuple()]
+
+
+def test_chain_trace_keeps_latest_team_timestamp_when_no_branch_matches(
+    replay: tuple[Trace, Pipe], monkeypatch: pytest.MonkeyPatch, templates: TemplateLoader,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    trace, pipe = replay
+    battle = trace.battle
+    name = 'Chain trace replay'
+    save_new(name, {'team_list': [TEAM], 'scenes': [_chain_scene()]})
+    op = AutoBattleOperator(battle, 'auto_battle', name)
+    op.init()
+    battle.state_record_service.unregister_operator(op)
+    battle.ctx.template_loader = templates
+    monkeypatch.setenv('OD_PLAYCOVER_TRACE', '1')
+    logged: list[tuple[str, dict[str, object]]] = []
+
+    def record(event: str, **fields: object) -> None:
+        assert not op._task_lock.locked()
+        logged.append((event, fields))
+
+    monkeypatch.setattr(auto_battle_context, 'trace_playcover', record)
+    monkeypatch.setattr(auto_battle_operator, 'trace_playcover', record)
+    observed_at = time.time() - .95
+    team = battle.agent_context.team_info
+    lineup = [(AGENTS[agent_name], None) for agent_name in TEAM]
+    for captured_at in (observed_at - .2, observed_at):
+        assert team.update_agent_list(lineup, [0] * 3, [0] * 3, [0] * 3, captured_at)
+        battle.agent_context._record_trace_hud(lineup, [], captured_at, None)
+    assert sum(line.startswith('PlayCover trace hud_observed ') for line in caplog.messages) == 1
+    battle.state_record_service.batch_update_states(battle.agent_context._get_agent_state_records(observed_at))
+    screen = chain_screen(templates, 'velina', 'phoenix')
+    screen[869:886, 835:1085] = (211, 106, 42)
+    captured_at = time.time()
+    try:
+        battle._observe_playcover_prompts(screen, captured_at, in_battle=False)
+        op.is_running = True
+        trigger = battle.state_record_service.latest_trace_record(CHAIN)
+        assert trigger is not None
+        queued = _QueuedTrigger(op._run_stop, trigger, False)
+        op._trigger_scene(CHAIN, queued)
+        op._trigger_scene(CHAIN, queued)
+    finally:
+        op.dispose()
+    assert pipe.writes == []
+    assert [event for event, _ in logged] == ['prompt_observed', 'prompt_rejected']
+    for _, fields in logged:
+        assert fields['team_observed_at'] == observed_at
+        assert fields['team_last_touch_at'] == -1
+        assert fields['offer_captured_at'] == captured_at
+        assert fields['team_age_ms'] >= 950
+    assert logged[1][1]['phase'] == 'rule_match'
+    assert logged[1][1]['reason'] == 'no_matching_branch'
+    assert logged[1][1]['trigger_captured_at'] == captured_at
+
+
+def test_chain_trace_disabled_does_not_log_or_change_input(
+    replay: tuple[Trace, Pipe], monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    monkeypatch.delenv('OD_PLAYCOVER_TRACE', raising=False)
+    trace, pipe = replay
+    captured_at = frame(trace, 2)
+    tracker = trace.battle._playcover_prompts
+    assert tracker.observe(PromptSample(
+        captured_at, 0, ((PromptAction.CHAIN_RIGHT, PromptTarget(TEAM[1], CHAIN_RIGHT)),), WINDOW,
+    ))
+    assert prompt_run(trace, PromptAction.CHAIN_RIGHT).run_async().result(timeout=3)
+    assert pipe.writes == ['click 1 100']
+    assert not any(line.startswith('PlayCover trace ') for line in caplog.messages)
 
 
 @pytest.mark.parametrize(('action', 'key'), [(PromptAction.ASSIST, 'c'), (PromptAction.CHAIN_LEFT, 'q')])

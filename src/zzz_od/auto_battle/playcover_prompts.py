@@ -64,9 +64,30 @@ class PromptSample:
     session: float
     targets: tuple[tuple[PromptAction, PromptTarget], ...] = ()
     viewport: tuple[int, int, Rect] | None = None
+    team_observation: tuple[float, float] | None = None
 
     def target(self, action: PromptAction) -> PromptTarget | None:
         return next((target for kind, target in self.targets if kind == action), None)
+
+
+@dataclass(frozen=True, slots=True)
+class PromptTiming:
+    checked_at: float
+    offer_captured_at: float | None
+    team_observation: tuple[float, float] | None = None
+
+    def fields(self) -> dict[str, float | int | None]:
+        observed_at, last_touch_at = self.team_observation or (None, None)
+        return {
+            'checked_at': self.checked_at,
+            'offer_captured_at': self.offer_captured_at,
+            'offer_age_ms': (
+                None if self.offer_captured_at is None else round((self.checked_at - self.offer_captured_at) * 1000)
+            ),
+            'team_observed_at': observed_at,
+            'team_last_touch_at': last_touch_at,
+            'team_age_ms': round((self.checked_at - observed_at) * 1000) if observed_at else None,
+        }
 
 
 class PromptExpired(Exception):

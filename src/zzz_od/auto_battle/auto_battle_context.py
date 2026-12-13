@@ -39,6 +39,7 @@ from zzz_od.auto_battle.playcover_prompts import (
     PromptAction,
     PromptExpired,
     PromptSample,
+    PromptTiming,
     playcover_chain_time_available,
     recognize_playcover_assist,
     recognize_playcover_chain,
@@ -735,45 +736,64 @@ class AutoBattleContext:
         tracker = self._playcover_prompts
         team = self.agent_context.team_info
         session = service.started_at
+        tracing = playcover_trace_enabled()
 
         def team_is_fresh(now: float) -> bool:
             return team.observed_at > team.last_touch_at and 0 <= now - team.observed_at <= 0.8
 
         with tracker.lock:
-            target = tracker.eligible(action, agent_name, time.time(), session)
+            offer_checked_at = time.time()
+            target = tracker.eligible(action, agent_name, offer_checked_at, session)
             sample = tracker.sample
         if target is None or sample is None or sample.viewport is None:
-            if playcover_trace_enabled():
-                trace_playcover('prompt_rejected', action=action.value, target=agent_name, reason='no_fresh_offer')
+            if tracing:
+                timing = PromptTiming(offer_checked_at, sample.captured_at if sample is not None else None)
+                trace_playcover('prompt_rejected', action=action.value, target=agent_name,
+                                phase='preflight', reason='no_fresh_offer', **timing.fields())
             return
+        preflight = None
         with team.update_agent_lock:
-            if not team_is_fresh(time.time()):
-                return
-            order = team.agent_list.copy()
+            now = time.time()
+            fresh = team_is_fresh(now)
+            if tracing:
+                preflight = PromptTiming(now, sample.captured_at, (team.observed_at, team.last_touch_at))
+            order = team.agent_list.copy() if fresh else []
         index = next((i for i, info in enumerate(order)
                       if info.agent is not None and info.agent.agent_name == agent_name), 0)
         if not index:
+            if preflight is not None:
+                trace_playcover('prompt_rejected', action=action.value, target=agent_name,
+                                phase='preflight', reason='target_not_in_reserve' if fresh else 'stale_team',
+                                **preflight.fields())
             return
 
         controller = self.ctx.controller
         attempted_at = None
+        guard = None
+        reason = 'guard_not_reached'
 
         def before_write() -> None:
-            nonlocal attempted_at
+            nonlocal attempted_at, guard
             if controller.combat_prompt_viewport() != sample.viewport:
-                raise PromptExpired
+                raise PromptExpired('viewport_changed')
             check_dispatch()
             with tracker.lock, team.update_agent_lock:
                 now = time.time()
                 current = tracker.eligible(action, agent_name, now, session)
+                if tracing:
+                    guard = PromptTiming(now, tracker.sample.captured_at if tracker.sample is not None else None,
+                                         (team.observed_at, team.last_touch_at))
                 if (tracker is not self._playcover_prompts or session != service.started_at
-                        or self._stopping or team is not self.agent_context.team_info
-                        or not team_is_fresh(now)
-                        or tracker.sample is None or tracker.sample.viewport != sample.viewport
+                        or self._stopping or team is not self.agent_context.team_info):
+                    raise PromptExpired('session_changed')
+                if not team_is_fresh(now):
+                    raise PromptExpired('stale_team')
+                if (tracker.sample is None or tracker.sample.viewport != sample.viewport
                         or current is None or abs(current.point.x - target.point.x) > 4
-                        or abs(current.point.y - target.point.y) > 4
-                        or [info.agent for info in team.agent_list] != [info.agent for info in order]):
-                    raise PromptExpired
+                        or abs(current.point.y - target.point.y) > 4):
+                    raise PromptExpired('offer_changed_or_expired')
+                if [info.agent for info in team.agent_list] != [info.agent for info in order]:
+                    raise PromptExpired('lineup_changed')
                 tracker.consumed = True
                 attempted_at = time.time()
                 tracker.pending = agent_name, attempted_at
@@ -782,9 +802,8 @@ class AutoBattleContext:
         try:
             with observe_mouse_input(before_write) as submission:
                 result = controller.click_combat_prompt(target.point)
-        except PromptExpired:
-            if playcover_trace_enabled():
-                trace_playcover('prompt_rejected', action=action.value, target=agent_name, reason='changed_before_write')
+        except PromptExpired as exc:
+            reason = str(exc)
             return
         finally:
             if attempted_at is not None:
@@ -796,17 +815,32 @@ class AutoBattleContext:
                         )
                         service.batch_update_states(records)
                         service.last_touch_at = max(service.last_touch_at, cutoff)
-                if playcover_trace_enabled():
+                if preflight is not None:
                     trace_playcover(
                         'prompt_input', action=action.value, target=agent_name,
                         captured_at=sample.captured_at, attempted_at=attempted_at,
                         submitted_at=submission.submitted_at, acknowledged=result is True,
+                        offer_checked_at=offer_checked_at, preflight=preflight.fields(),
+                        guard=guard.fields() if guard is not None else None,
                     )
+            elif preflight is not None:
+                trace_playcover(
+                    'prompt_rejected', action=action.value, target=agent_name,
+                    phase='controller' if reason == 'guard_not_reached' else 'hid_guard', reason=reason,
+                    captured_at=sample.captured_at, offer_checked_at=offer_checked_at,
+                    preflight=preflight.fields(), guard=guard.fields() if guard is not None else None,
+                )
 
     def playcover_prompt_pending(self, now: float) -> bool:
         tracker = self._playcover_prompts
         with tracker.lock:
             return tracker.pending is not None and now - tracker.pending[1] <= PROMPT_CONFIRM_SECONDS
+
+    def playcover_prompt_observation_timing(self, now: float) -> PromptTiming:
+        sample = self._playcover_prompts.sample
+        if sample is None:
+            return PromptTiming(now, None)
+        return PromptTiming(now, sample.captured_at, sample.team_observation)
 
     def confirm_playcover_prompt(self, front: str, captured_at: float) -> None:
         result = self._playcover_prompts.confirm(front, captured_at)
@@ -821,9 +855,11 @@ class AutoBattleContext:
         # A recognized team's portraits constrain the target and keep a full-roster
         # template sweep out of the combat loop.
         team = self.agent_context.team_info
+        tracing = playcover_trace_enabled()
         with team.update_agent_lock:
             candidates = [(info.agent, info.matched_template_id) for info in team.agent_list if info.agent is not None]
             reserves = {info.agent.agent_name for info in team.agent_list[1:] if info.agent is not None}
+            team_observation = (team.observed_at, team.last_touch_at) if tracing else None
         targets = ()
         if reserves and candidates:
             if in_battle:
@@ -832,15 +868,16 @@ class AutoBattleContext:
                 targets = recognize_playcover_chain(screen, self.ctx.template_loader, candidates)
             targets = tuple((action, target) for action, target in targets if target.name in reserves)
         viewport = self.ctx.controller.combat_prompt_viewport(screen) if targets else None
-        sample = PromptSample(captured_at, session, targets if viewport is not None else (), viewport)
+        sample = PromptSample(captured_at, session, targets if viewport is not None else (), viewport, team_observation)
         if session != service.started_at or not tracker.observe(sample):
             return
         with tracker.lock:
             offered = dict(sample.targets) if not tracker.consumed and tracker.pending is None else {}
-        if offered and playcover_trace_enabled():
+        if offered and tracing:
             trace_playcover(
                 'prompt_observed', captured_at=captured_at,
                 targets={action.value: (target.name, target.point.tuple()) for action, target in offered.items()},
+                **PromptTiming(time.time(), captured_at, team_observation).fields(),
             )
         updates = []
         for action in PromptAction:

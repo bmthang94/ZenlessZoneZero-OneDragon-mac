@@ -3,13 +3,17 @@ from __future__ import annotations
 import os
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextvars import ContextVar
 from threading import Event, Lock
 from typing import TYPE_CHECKING, Any
 
 from one_dragon.base.conditional_operation.atomic_op import AtomicOp
 from one_dragon.base.conditional_operation.loader import ConditionalOperatorLoader
 from one_dragon.base.conditional_operation.operation_def import OperationDef
-from one_dragon.base.conditional_operation.operator import ConditionalOperator
+from one_dragon.base.conditional_operation.operator import (
+    ConditionalOperator,
+    _QueuedTrigger,
+)
 from one_dragon.utils import thread_utils
 from one_dragon.utils.i18_utils import gt
 from one_dragon.utils.log_utils import log
@@ -17,7 +21,7 @@ from zzz_od.auto_battle.atomic_op.btn_lock import AtomicBtnLock
 from zzz_od.auto_battle.atomic_op.conditional_step import AtomicConditionalStep
 from zzz_od.auto_battle.atomic_op.turn import AtomicTurn
 from zzz_od.auto_battle.auto_battle_state import BattleStateEnum
-from zzz_od.auto_battle.playcover_prompts import TARGETED_PROMPT_ACTIONS
+from zzz_od.auto_battle.playcover_prompts import TARGETED_PROMPT_ACTIONS, PromptTiming
 from zzz_od.context.zzz_context import ZContext
 from zzz_od.controller.button_dispatch import playcover_trace_enabled, trace_playcover
 
@@ -33,6 +37,11 @@ FALLBACK_TEMPLATE_NAME = '全配队通用'
 # 战斗中未匹配到执行信息时的兜底普攻间隔(秒)
 FALLBACK_ATTACK_INTERVAL = 0.2
 _VELINA_MISS_TRACE_INTERVAL: float = 1.0
+_PROMPT_MISS_TRACE_INTERVAL: float = 1.0
+_PROMPT_TRIGGERS = frozenset((
+    BattleStateEnum.STATUS_CHAIN_READY.value, BattleStateEnum.STATUS_QUICK_ASSIST_READY.value,
+))
+_prompt_rule_miss: ContextVar[list[PromptTiming] | None] = ContextVar('prompt_rule_miss', default=None)
 
 
 class AutoBattleOperator(ConditionalOperator):
@@ -82,6 +91,7 @@ class AutoBattleOperator(ConditionalOperator):
         self.auto_turn_interval = 2  # 自动转向的间隔
 
         self.ctx: AutoBattleContext = ctx
+        self._last_prompt_miss_trace: dict[str, float] = {}
 
         # 自动周期
         self.last_lock_time: float = 0  # 上一次锁定的时间
@@ -176,10 +186,36 @@ class AutoBattleOperator(ConditionalOperator):
         )
         version = self.state_record_service.observation_version(scene.usage_states) if trace_due else None
         info, stable_miss = super()._match_scene(scene, now)
+        prompt_miss = _prompt_rule_miss.get()
+        if prompt_miss is not None and stable_miss:
+            prompt_miss.append(self.ctx.playcover_prompt_observation_timing(now))
         if info is None and trace_due:
             self._next_velina_miss_trace = now + _VELINA_MISS_TRACE_INTERVAL
             self._trace_velina_miss(scene, now, stable_miss, version)
         return info, stable_miss
+
+    def _trigger_scene(self, state_name: str, run_stop: Event | _QueuedTrigger | None = None) -> None:
+        if (state_name not in _PROMPT_TRIGGERS or not self.has_targeted_prompts
+                or not getattr(self.ctx.ctx, 'is_playcover_touch_ui', False) or not playcover_trace_enabled()):
+            super()._trigger_scene(state_name, run_stop)
+            return
+
+        misses: list[PromptTiming] = []
+        token = _prompt_rule_miss.set(misses)
+        try:
+            super()._trigger_scene(state_name, run_stop)
+        finally:
+            _prompt_rule_miss.reset(token)
+        # The base trigger holds the task lock while checking the rule.
+        if misses:
+            timing = misses[0]
+            if timing.checked_at - self._last_prompt_miss_trace.get(state_name, 0) >= _PROMPT_MISS_TRACE_INTERVAL:
+                self._last_prompt_miss_trace[state_name] = timing.checked_at
+                trace_playcover(
+                    'prompt_rejected', phase='rule_match', reason='no_matching_branch', trigger=state_name,
+                    trigger_captured_at=run_stop.record.trigger_time if isinstance(run_stop, _QueuedTrigger) else None,
+                    **timing.fields(),
+                )
 
     def _trace_velina_miss(
         self, scene: Scene, now: float, stable_miss: bool, version: int | None,
