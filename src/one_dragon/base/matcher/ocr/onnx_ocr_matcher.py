@@ -1,9 +1,11 @@
+from __future__ import annotations
+
 import os
 import threading
 import time
 from collections.abc import Callable
 from logging import DEBUG
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from cv2.typing import MatLike
 
@@ -17,15 +19,22 @@ from one_dragon.base.matcher.match_result import MatchResult, MatchResultList
 from one_dragon.base.matcher.ocr import ocr_utils
 from one_dragon.base.matcher.ocr.ocr_match_result import OcrMatchResult
 from one_dragon.base.matcher.ocr.ocr_matcher import OcrMatcher
-from one_dragon.base.web.common_downloader import CommonDownloaderParam
+from one_dragon.base.web.common_downloader import (
+    CommonDownloader,
+    CommonDownloaderParam,
+)
 from one_dragon.base.web.zip_downloader import ZipDownloader
 from one_dragon.utils import os_utils, str_utils
 from one_dragon.utils.i18_utils import gt
 from one_dragon.utils.log_utils import log
 
+if TYPE_CHECKING:
+    from onnxocr.onnx_paddleocr import ONNXPaddleOcr
+
 DEFAULT_OCR_MODEL_NAME: str = 'ppocrv6'
 PPOCRV6_MODEL_NAME: str = 'ppocrv6'
 DEPRECATED_OCR_MODEL_NAMES: frozenset[str] = frozenset({'ppocrv5'})
+OCR_LOAD_RETRY_SECONDS: float = 30.0
 
 # OneDragon-Env 仓库各源的 release 下载地址
 OCR_DOWNLOAD_URLS: dict[str, str] = {
@@ -72,9 +81,8 @@ def get_final_file_list(ocr_model_name: str) -> list[str]:
         os.path.join(base_dir, 'cls.onnx'),
         os.path.join(base_dir, 'simfang.ttf'),
     ]
-    dict_name = get_ocr_model_dict_name(ocr_model_name)
-    if dict_name is not None:
-        files.append(os.path.join(base_dir, dict_name))
+    dict_name = get_ocr_model_dict_name(ocr_model_name) or f'{ocr_model_name}_dict.txt'
+    files.append(os.path.join(base_dir, dict_name))
     return files
 
 
@@ -172,9 +180,9 @@ class OnnxOcrMatcher(OcrMatcher, ZipDownloader):
             param=param,
         )
         self._ocr_param: OnnxOcrParam = ocr_param
-        self._model = None
-        self._init_lock = threading.Lock()
-        self._loading: bool = False
+        self._model: ONNXPaddleOcr | None = None
+        self._init_lock: threading.Lock = threading.Lock()
+        self._retry_load_at: float = 0.0
 
     @staticmethod
     def _rect_from_anchor(anchor_position) -> tuple[int, int, int, int] | None:
@@ -240,26 +248,47 @@ class OnnxOcrMatcher(OcrMatcher, ZipDownloader):
                 log.error(gt('下载OCR模型失败', model='log'))
                 return False
 
-            # 加载模型
+            return self._load_model()
+
+    def _load_model(self) -> bool:
+        """Load installed files while holding the initialization lock."""
+        try:
             from onnxocr.onnx_paddleocr import ONNXPaddleOcr
 
-            try:
-                args = self._ocr_param.to_dict()
-                self._model = ONNXPaddleOcr(**args)
-                log.info(gt('加载OCR模型完毕', model='log'))
-                return True
-            except Exception:
-                log.error(gt('OCR模型加载出错', model='log'), exc_info=True)
-                return False
+            self._model = ONNXPaddleOcr(**self._ocr_param.to_dict())
+        except Exception:
+            self._retry_load_at = time.monotonic() + OCR_LOAD_RETRY_SECONDS
+            log.error(gt('OCR模型加载出错', model='log'), exc_info=True)
+            return False
+
+        self._retry_load_at = 0.0
+        log.info(gt('加载OCR模型完毕', model='log'))
+        return True
+
+    def _get_model(self) -> ONNXPaddleOcr | None:
+        model = self._model
+        if model is not None:
+            return model
+
+        # Downloads require the explicit initialization flow. A canceled
+        # download must not be restarted by recognition on the next frame.
+        if not CommonDownloader.is_file_existed(self):
+            return None
+        with self._init_lock:
+            if self._model is None and time.monotonic() >= self._retry_load_at:
+                self._load_model()
+            return self._model
+
+    def ensure_model(self) -> bool:
+        return self._get_model() is not None
 
     def cleanup(self) -> None:
         """
         释放底层模型实例资源，协助 GC 回收 ONNX 会话
         """
         with self._init_lock:
-            if self._model is not None:
-                del self._model
-                self._model = None
+            self._model = None
+            self._retry_load_at = 0.0
 
     def update_use_gpu(self, use_gpu: bool) -> None:
         """
@@ -268,12 +297,11 @@ class OnnxOcrMatcher(OcrMatcher, ZipDownloader):
         Args:
             use_gpu: 是否使用GPU
         """
-        if self._ocr_param.use_gpu == use_gpu:
-            return
-
-        self._ocr_param.use_gpu = use_gpu
-        del self._model
-        self._model = None
+        with self._init_lock:
+            if self._ocr_param.use_gpu != use_gpu:
+                self._ocr_param.use_gpu = use_gpu
+                self._model = None
+                self._retry_load_at = 0.0
 
     def is_use_gpu(self) -> bool:
         return self._ocr_param.use_gpu
@@ -306,11 +334,12 @@ class OnnxOcrMatcher(OcrMatcher, ZipDownloader):
         if image is None:
             log.warning(gt('OCR输入的图片为None', model='log'))
             return {}
-        if self._model is None and not self.init_model():
+        model = self._get_model()
+        if model is None:
             return {}
         start_time = time.time()
         result_map: dict = {}
-        scan_result_list: list = self._model.ocr(
+        scan_result_list: list = model.ocr(
             image,
             det=True,
             rec=True,
@@ -364,10 +393,11 @@ class OnnxOcrMatcher(OcrMatcher, ZipDownloader):
         :param threshold: 匹配阈值
         :return: [[("text", "score"),]] 由于禁用了空格，可以直接取第一个元素
         """
-        if self._model is None and not self.init_model():
+        model = self._get_model()
+        if model is None:
             return ""
         start_time = time.time()
-        scan_result: list = self._model.ocr(
+        scan_result: list = model.ocr(
             image,
             det=False,
             rec=True,
@@ -444,10 +474,15 @@ class OnnxOcrMatcher(OcrMatcher, ZipDownloader):
         Returns:
             ocr_result_list: 识别结果列表
         """
+        if image is None:
+            return []
+        model = self._get_model()
+        if model is None:
+            return []
         start_time = time.time()
         ocr_result_list: list[OcrMatchResult] = []
 
-        scan_result_list: list = self._model.ocr(image, cls=False)
+        scan_result_list: list = model.ocr(image, cls=False)
         if len(scan_result_list) == 0:
             if log.isEnabledFor(DEBUG):
                 log.debug(gt('OCR结果 [] 耗时 %(v).2f', model='log'), {'v': time.time() - start_time})

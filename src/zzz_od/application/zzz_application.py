@@ -14,6 +14,8 @@ from zzz_od.operation.enter_game.open_and_enter_game import OpenAndEnterGame
 
 class ZApplication(Application):
 
+    STATUS_OCR_UNAVAILABLE: str = 'OCR is unavailable. Install or retry the OCR model in Resource Management.'
+
     def __init__(self, ctx: ZContext, app_id: str,
                  node_max_retry_times: int = 1,
                  op_name: str | None = None,
@@ -41,6 +43,9 @@ class ZApplication(Application):
 
     def check_game_window(self) -> OperationRoundResult:
         """检查游戏窗口是否就绪；若处于登录画面则自动执行进入游戏流程。"""
+        if not self.ctx.ocr.ensure_model():
+            return self.round_fail(self.STATUS_OCR_UNAVAILABLE)
+
         result = Application.check_game_window(self)
         if not result.is_success:
             return result
@@ -53,6 +58,11 @@ class ZApplication(Application):
             return self.round_by_op_result(op.execute())
 
         return result
+
+    def open_and_enter_game(self) -> OperationRoundResult:
+        if self.previous_node.status == self.STATUS_OCR_UNAVAILABLE or not self.ctx.ocr.ensure_model():
+            return self.round_fail(self.STATUS_OCR_UNAVAILABLE)
+        return super().open_and_enter_game()
 
     def handle_resume(self) -> None:
         self.ctx.controller.active_window()

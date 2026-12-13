@@ -28,6 +28,10 @@ class OcrMatcher:
         """
         return False
 
+    def ensure_model(self) -> bool:
+        """Return whether recognition is available without downloading files."""
+        return True
+
     def init_model(
             self,
             source_order: list[str] | None = None,

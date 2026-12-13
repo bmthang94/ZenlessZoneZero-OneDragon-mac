@@ -549,14 +549,14 @@ class OneDragonContext(ContextEventBus, OneDragonEnvContext):
             ),
             debug_trace_bus=self.debug_trace_bus,
         )
-        self.ocr_service.ocr_matcher = self.ocr
+        self.ocr_service = OcrService(ocr_matcher=self.ocr)
         if 'cv_service' in self.__dict__:
             self.cv_service.ocr = self.ocr
 
         need_download: bool = not self.ocr.is_file_existed()
         if need_download:
             if not self._confirm_resource_download(title='OCR识别模型', note=self.model_config.ocr):
-                log.info(gt('已取消下载OCR模型 使用OCR时将重新下载', model='log'))
+                log.info('OCR model download canceled. Retry the download in Resource Management.')
                 return
             self.dispatch_event(
                 ContextNotifyEvent.EVENT_ID,

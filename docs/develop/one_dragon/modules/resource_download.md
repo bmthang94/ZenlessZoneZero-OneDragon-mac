@@ -126,7 +126,7 @@ init_ocr 发现模型缺失
 
 - 已设置 `resource_download_no_confirm` 或无前端监听（`has_event_listener` 为假，如脚本/启动器场景）时，按候选顺序自动下载。
 - 有前端但等待超时视为取消，不能代替用户同意。
-- 用户取消：本次跳过下载，实际使用 OCR 时由惰性初始化重试。
+- After a cancellation or failed download, retry from **Resource Management → OCR**. Recognition can load a complete local model when the files become available. Failed local loads back off for 30 seconds. An explicit retry can reload immediately.
 - 「以后自动下载」默认不勾选；勾选且任务成功后写入 `resource_download_no_confirm`。
 
 ## 开发者模式

@@ -185,6 +185,10 @@ class OcrService:
         if image is None:
             return []
 
+        matcher = self.ocr_matcher
+        if not matcher.ensure_model():
+            return []
+
         # 生成缓存键
         image_id = id(image)
 
@@ -207,12 +211,12 @@ class OcrService:
             # 执行OCR
             if crop_first and rect is not None:
                 crop_image, crop_rect = cv2_utils.crop_image(processed_image, rect)
-                bus = getattr(self.ocr_matcher, 'debug_trace_bus', None)
+                bus = getattr(matcher, 'debug_trace_bus', None)
                 if bus is not None:
                     parent_x, parent_y = bus.crop_offset
                     bus.set_crop_offset(parent_x + crop_rect.x1, parent_y + crop_rect.y1)
                 try:
-                    ocr_result_list = self.ocr_matcher.ocr(
+                    ocr_result_list = matcher.ocr(
                         crop_image,
                         threshold,
                         merge_line_distance,
@@ -223,7 +227,7 @@ class OcrService:
                 for ocr_result in ocr_result_list:
                     ocr_result.add_offset(crop_rect.left_top)
             else:
-                ocr_result_list = self.ocr_matcher.ocr(processed_image, threshold, merge_line_distance)
+                ocr_result_list = matcher.ocr(processed_image, threshold, merge_line_distance)
 
             # 存储到缓存
             cache_entry = OcrCacheEntry(
