@@ -38,6 +38,7 @@ from zzz_od.game_data.agent import (
 if TYPE_CHECKING:
     from one_dragon.base.geometry.rectangle import Rect
     from zzz_od.auto_battle.auto_battle_operator import AutoBattleOperator
+    from zzz_od.auto_battle.playcover_prompts import PlayCoverCaptureTiming
     from zzz_od.context.zzz_context import ZContext
 
 _battle_agent_context_executor = ThreadPoolExecutor(thread_name_prefix='od_battle_agent_context', max_workers=16)
@@ -425,17 +426,22 @@ class AutoBattleAgentContext:
         else:
             return [(i.agent, i.matched_template_id) for i in self.team_info.agent_list if i.agent is not None]
 
-    def check_agent_related(self, screen: MatLike, screenshot_time: float) -> None:
-        """
-        判断角色相关内容 并发送事件
-        :return:
-        """
+    def check_agent_related(
+        self, screen: MatLike, screenshot_time: float, *, timing: PlayCoverCaptureTiming | None = None,
+    ) -> None:
+        """Recognize the team and publish states with the screenshot timestamp."""
+        if timing is not None:
+            timing.mark('agent_start_ms')
         if not self._check_agent_lock.acquire(blocking=False):
+            if timing is not None:
+                timing.fields['agent_result'] = 'lock_busy'
+                timing.mark('agent_end_ms')
             return
 
         try:
             if screenshot_time - self._last_check_agent_time < cal_utils.random_in_range(self._check_agent_interval):
-                # 还没有达到识别间隔
+                if timing is not None:
+                    timing.fields['agent_result'] = 'interval'
                 return
             self._last_check_agent_time = screenshot_time
 
@@ -444,6 +450,9 @@ class AutoBattleAgentContext:
                 screen = self._normalize_playcover_hud(screen)
 
             screen_agent_list = self._check_agent_in_parallel(screen)
+            if timing is not None:
+                timing.mark('agent_portraits_done_ms')
+                timing.fields['agent_portraits'] = sum(agent is not None for agent, _ in screen_agent_list)
             if self._should_force_check_all_agents(screen_agent_list):
                 self.team_info.request_check_all_agents()
                 self._last_check_agent_time = 0
@@ -478,6 +487,9 @@ class AutoBattleAgentContext:
             battle = self.ctx.auto_battle_context
             service = battle.state_record_service
             service.batch_update_states(update_state_record_list)
+            if timing is not None:
+                timing.mark('agent_publish_done_ms')
+                timing.fields['agent_result'] = 'team_observed' if team_observed else 'team_rejected'
             if (team_observed and front is not None and screenshot_time >= service.started_at
                     and getattr(battle.auto_op, 'has_targeted_prompts', False)):
                 battle.confirm_playcover_prompt(front.agent_name, screenshot_time)
@@ -492,9 +504,13 @@ class AutoBattleAgentContext:
             if team_observed and playcover_trace_enabled() and self.ctx.is_playcover_touch_ui is True:
                 self._record_trace_hud(screen_agent_list, update_state_record_list, screenshot_time, special)
         except Exception:
+            if timing is not None:
+                timing.fields['agent_result'] = 'error'
             log.error(gt('识别画面角色失败', model='log'), exc_info=True)
         finally:
             self._check_agent_lock.release()
+            if timing is not None:
+                timing.mark('agent_end_ms')
 
     def _log_special_trace(
         self, trace: PlayCoverSpecialTrace, screen: MatLike, captured_at: float, special: StateRecord | None,

@@ -95,11 +95,19 @@ class PilScreencapper(ScreencapperBase):
             return None
 
         screenshot = None
+        if trace:
+            waiting_ns = time.perf_counter_ns()
         with self._capture_lock:
+            if trace:
+                native_start_ns = time.perf_counter_ns()
             try:
                 image_ref = self._capture_screen_kit(window_id, outer)
+                if trace:
+                    native_done_ns = time.perf_counter_ns()
                 if image_ref is not None:
                     screenshot = self._mac_image_to_rgb(image_ref, rect, outer)
+                    if trace:
+                        rgb_done_ns = time.perf_counter_ns()
                     if screenshot is None:
                         raise RuntimeError('Could not convert the ScreenCaptureKit image')
             except Exception:
@@ -113,6 +121,11 @@ class PilScreencapper(ScreencapperBase):
             self._mac_capture_trace.viewport = (window_id, rect)
             if trace:
                 self._record_mac_capture('screen_capture_kit', outer, rect, image_ref=image_ref)
+                self._mac_capture_trace.details.update(
+                    capture_lock_wait_ms=(native_start_ns - waiting_ns) / 1_000_000,
+                    screen_capture_kit_ms=(native_done_ns - native_start_ns) / 1_000_000,
+                    rgb_conversion_ms=(rgb_done_ns - native_done_ns) / 1_000_000,
+                )
             return screenshot
 
         # On macOS 14+ / 15+, CGWindowListCreateImage against PlayCover/Metal windows

@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import StrEnum
+from time import perf_counter_ns
 from typing import TYPE_CHECKING
 
 import cv2
@@ -50,6 +51,21 @@ _CHAIN_SEARCH = tuple(Rect(p.x - 80, p.y - 84, p.x + 80, p.y + 84) for p in _CHA
 _CHAIN_TIMER = Rect(813, 869, 1098, 886)
 _PORTRAIT_THRESHOLD = 0.8
 _PORTRAIT_MARGIN = 0.04
+
+
+@dataclass(slots=True)
+class PlayCoverCaptureTiming:
+    """Record one screenshot round without storing pixels or waiting for workers."""
+
+    captured_at: float
+    started_ns: int
+    fields: dict[str, object] = field(default_factory=dict)
+
+    def mark(self, stage: str) -> None:
+        self.fields[stage] = round((perf_counter_ns() - self.started_ns) / 1_000_000, 3)
+
+    def snapshot(self) -> dict[str, object]:
+        return {'captured_at': self.captured_at, **self.fields.copy()}
 
 
 @dataclass(frozen=True, slots=True)
