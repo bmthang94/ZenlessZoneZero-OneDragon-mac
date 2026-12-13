@@ -188,13 +188,17 @@ class AtomicConditionalStep(AtomicOp):
             and version == service.observation_version(states)
         )
 
-    def execute(self) -> None:
+    def execute(self) -> bool | None:
         deadline = time.monotonic() + self.spec.timeout
         while not self._cancelled.is_set():
             if self.spec.mode == 'wait' and time.monotonic() >= deadline:
                 return
-            if self._ready() and self._dispatch(deadline):
-                return
+            if self._ready():
+                dispatched = self._dispatch(deadline)
+                if dispatched is None:
+                    return False
+                if dispatched:
+                    return
             if self.spec.mode == 'skip':
                 return
             self._cancelled.wait(min(0.01, max(0.0, deadline - time.monotonic())))
@@ -207,8 +211,9 @@ class AtomicConditionalStep(AtomicOp):
             and (self.spec.mode == 'skip' or time.monotonic() < deadline)
         )
 
-    def _dispatch(self, deadline: float) -> bool:
-        # If the signal disappears during setup, wait mode keeps its original deadline.
+    def _dispatch(self, deadline: float) -> bool | None:
+        # False preserves the wait deadline if admission failed. None ends the
+        # enclosing sequence when an admitted action was rejected.
         action = self.spec.operation.copy()
         if action['op_name'] == AtomicWait.OP_NAME:
             if not self._can_start(deadline):
@@ -227,7 +232,8 @@ class AtomicConditionalStep(AtomicOp):
                 if duration is not None:
                     self._held = inner
                 with ButtonDispatch(self._cancelled).bind():
-                    inner.execute()
+                    if inner.execute() is False:
+                        return None
             if duration is not None:
                 self._cancelled.wait(duration)
         finally:

@@ -527,7 +527,7 @@ class AutoBattleContext:
         self.state_record_service.update_state(StateRecord(e, finish_time))
         self._emit_debug_action(e)
 
-    def normal_attack(self, press: bool = False, press_time: float | None = None, release: bool = False):
+    def normal_attack(self, press: bool = False, press_time: float | None = None, release: bool = False) -> bool | None:
         if press:
             e = BattleStateEnum.BTN_SWITCH_NORMAL_ATTACK.value + '-按下'
         elif release:
@@ -536,12 +536,13 @@ class AutoBattleContext:
             e = BattleStateEnum.BTN_SWITCH_NORMAL_ATTACK.value
 
         self._note_input(self.normal_attack, release)
-        self.ctx.controller.normal_attack(press=press, press_time=press_time, release=release)
+        if self.ctx.controller.normal_attack(press=press, press_time=press_time, release=release) is False:
+            return False
         finish_time = time.time()
         self.state_record_service.update_state(StateRecord(e, finish_time))
         self._emit_debug_action(e)
 
-    def special_attack(self, press: bool = False, press_time: float | None = None, release: bool = False):
+    def special_attack(self, press: bool = False, press_time: float | None = None, release: bool = False) -> bool | None:
         if press:
             e = BattleStateEnum.BTN_SWITCH_SPECIAL_ATTACK.value + '-按下'
         elif release:
@@ -550,7 +551,8 @@ class AutoBattleContext:
             e = BattleStateEnum.BTN_SWITCH_SPECIAL_ATTACK.value
 
         self._note_input(self.special_attack, release)
-        self.ctx.controller.special_attack(press=press, press_time=press_time, release=release)
+        if self.ctx.controller.special_attack(press=press, press_time=press_time, release=release) is False:
+            return False
         finish_time = time.time()
         self.state_record_service.update_state(StateRecord(e, finish_time))
         self._emit_debug_action(e)

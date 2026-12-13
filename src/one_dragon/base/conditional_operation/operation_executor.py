@@ -25,7 +25,7 @@ class OperationExecutor:
 
         self.running: bool = False
         self._current_op: AtomicOp | None = None  # 当前执行的指令
-        self._worker: Future[None] | None = None
+        self._worker: Future[bool | None] | None = None
         self._failure: Exception | None = None
         self._async_ops: list[AtomicOp] = []  # 执行过异步操作
         self._op_lock: Lock = Lock()  # 操作锁 用于保证stop里的一定是最后执行的op
@@ -63,8 +63,11 @@ class OperationExecutor:
                     wait([worker], timeout=0.05)
 
                 with self._op_lock:
-                    worker.result()
+                    result = worker.result()
                     if not self.running:
+                        return False
+                    if result is False:
+                        self._stop_ops()
                         return False
                     self._worker = None
                     self._current_op = None

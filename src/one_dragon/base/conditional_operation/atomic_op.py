@@ -9,10 +9,8 @@ class AtomicOp:
         self.op_name: str = op_name
         self.async_op: bool = async_op
 
-    def execute(self):
-        """
-        执行指令 必要时上抛状态事件
-        """
+    def execute(self) -> bool | None:
+        """Execute the action. False ends the sequence before its next action."""
         pass
 
     def dispose(self) -> None:

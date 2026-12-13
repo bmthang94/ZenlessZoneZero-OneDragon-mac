@@ -358,21 +358,22 @@ class ZPcController(PcControllerBase):
         self._action_btn(self.action_keys['switch_backup'], press, press_time, release)
 
     def _touch_attack(self, owner: str, pos: Point, press: bool,
-                      press_time: float | None, release: bool) -> None:
-        """按住或释放指定攻击，忽略其他动作占用的触点。"""
+                      press_time: float | None, release: bool) -> bool | None:
+        """Return False when the attack press was rejected before taking hold."""
         with self._touch_lock:
             dispatch = check_dispatch()
             if press:
                 trace_id = dispatch.trace_id if dispatch is not None else None
                 if self._touch_held:
+                    # Legacy hold groups repeat Down before their shared Release.
+                    if self._touch_owner == owner and press_time is None:
+                        return
                     if trace_id is not None:
                         trace_playcover('press_result', input_id=trace_id, outcome='touch_busy')
-                    return
-                if trace_id is None:
+                    return False
+                with observe_mouse_input(check_dispatch) as submission:
                     pressed = self.touch_down(pos)
-                else:
-                    with observe_mouse_input(check_dispatch) as submission:
-                        pressed = self.touch_down(pos)
+                if trace_id is not None:
                     returned_at = time.time()
                     trace_playcover(
                         'press_result', input_id=trace_id, pressed=pressed,
@@ -381,7 +382,11 @@ class ZPcController(PcControllerBase):
                     if pressed:
                         self._traced_hold = (trace_id, submission.submitted_at or returned_at)
                 if not pressed:
-                    return
+                    if submission.unconfirmed_press_mouse is not None:
+                        # A missing acknowledgement can leave the mouse held.
+                        submission.unconfirmed_press_mouse.release('left')
+                        raise RuntimeError('Mouse press was not acknowledged')
+                    return False
                 self._touch_owner = owner
                 self._touch_dispatch = dispatch
                 self._touch_generation += 1
@@ -441,18 +446,16 @@ class ZPcController(PcControllerBase):
             self._touch_dispatch.release_error = error
             raise error
 
-    def normal_attack(self, press: bool = False, press_time: float | None = None, release: bool = False) -> None:
+    def normal_attack(self, press: bool = False, press_time: float | None = None, release: bool = False) -> bool | None:
         """普通攻击"""
         if self.touch_ui_enabled:
-            self._touch_attack('normal_attack', self.TOUCH_NORMAL_ATTACK, press, press_time, release)
-            return
+            return self._touch_attack('normal_attack', self.TOUCH_NORMAL_ATTACK, press, press_time, release)
         self._action_btn(self.action_keys['normal_attack'], press, press_time, release)
 
-    def special_attack(self, press: bool = False, press_time: float | None = None, release: bool = False) -> None:
+    def special_attack(self, press: bool = False, press_time: float | None = None, release: bool = False) -> bool | None:
         """特殊攻击"""
         if self.touch_ui_enabled:
-            self._touch_attack('special_attack', self.TOUCH_BUTTON_POS['special_attack'], press, press_time, release)
-            return
+            return self._touch_attack('special_attack', self.TOUCH_BUTTON_POS['special_attack'], press, press_time, release)
         self._action_btn(self.action_keys['special_attack'], press, press_time, release)
 
     def ultimate(self, press: bool = False, press_time: float | None = None, release: bool = False) -> None:

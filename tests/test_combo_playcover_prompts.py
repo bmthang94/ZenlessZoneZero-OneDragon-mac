@@ -15,7 +15,7 @@ import pytest
 import yaml
 from test_combo_hid_submission import Pipe
 from test_combo_switch_confirmation import AGENTS, frame, match
-from test_combo_touch import TEAM, Trace
+from test_combo_touch import TEAM, Trace, guarded
 from test_combo_touch_cancel import prepare_mouse
 
 from one_dragon.base.conditional_operation.operation_def import OperationDef
@@ -766,6 +766,83 @@ def test_fan_marks_return_after_release_and_before_settle(
     else:
         assert future.result(timeout=5)
         assert settled == [0.8]
+
+
+@pytest.mark.parametrize('denied', [False, True], ids=['missing_position', 'denied_press'])
+def test_failed_fan_does_not_admit_reverse_assist(
+    replay: tuple[Trace, Pipe], automatic: AutoBattleOperator, monkeypatch: pytest.MonkeyPatch,
+    denied: bool,
+) -> None:
+    trace, pipe = replay
+    service = trace.battle.state_record_service
+    service.update_state(StateRecord('维琳娜-风华', frame(trace, 2), 90))
+    with monkeypatch.context() as patch:
+        if denied:
+            pipe.response = 'ERROR denied'
+        else:
+            patch.setattr(trace.controller.game_win, 'game2win_pos', lambda _pos: None)
+        assert match(automatic, 'Eye of the Storm').run_async().result(timeout=3) is False
+    pipe.response = 'OK'
+    assert not trace.controller._touch_held
+    assert pipe.writes == (['press 1 0'] if denied else [])
+    assert service.get_state_recorder('自定义-Fan input returned').last_record_time <= 0
+    assert service.get_state_recorder(Battle.BTN_SWITCH_NORMAL_ATTACK.value + '-按下').last_record_time <= 0
+    service.update_state(StateRecord('维琳娜-风华', frame(trace, 2), 0))
+    observe_assist(trace)
+    trace.observe(ASSIST)
+    trace.observe(f'快速支援-{TEAM[1]}')
+    assert automatic.trigger_2_scene[ASSIST].match_execution(time.time()) is None
+
+
+@pytest.mark.parametrize('wrapped', [False, True], ids=['plain', 'guarded'])
+def test_failed_special_skips_suffix_but_a_fresh_hold_completes(
+    replay: tuple[Trace, Pipe], wrapped: bool,
+) -> None:
+    trace, pipe = replay
+    action = {'op_name': Battle.BTN_SWITCH_SPECIAL_ATTACK.value, 'way': '按下', 'press': 0.01}
+    marker = '自定义-Shift input returned'
+    factory = trace.battle.atomic_op_factory
+    operations = [
+        factory.get_atomic_op(OperationDef(guarded(action) if wrapped else action), team_names=TEAM),
+        factory.get_atomic_op(OperationDef({'op_name': '设置状态', 'state': marker})),
+    ]
+    trace.observe(ASSIST)
+    pipe.response = 'ERROR denied'
+    assert OperationExecutor(operations, time.time()).run_async().result(timeout=3) is False
+    service = trace.battle.state_record_service
+    assert service.get_state_recorder(marker).last_record_time <= 0
+    assert not trace.controller._touch_held
+    assert pipe.writes == ['press 1 0']
+
+    trace.observe(ASSIST)
+    pipe.response = 'OK'
+    assert OperationExecutor(operations, time.time()).run_async().result(timeout=3) is True
+    assert service.get_state_recorder(marker).last_record_time > 0
+    assert not trace.controller._touch_held
+    assert pipe.writes == ['press 1 0', 'press 1 0', 'release 1 0']
+
+
+def test_unacknowledged_press_releases_once_and_stops_fan(
+    replay: tuple[Trace, Pipe], automatic: AutoBattleOperator, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    trace, pipe = replay
+    service = trace.battle.state_record_service
+    service.update_state(StateRecord('维琳娜-风华', frame(trace, 2), 90))
+    pipe.response = 'timeout'
+    def open_second_client() -> None:
+        pytest.fail('An unacknowledged press must be cleaned up on its original client.')
+
+    def lose_press_acknowledgement() -> None:
+        monkeypatch.setattr(trace.controller, '_get_mac_virtual_hid_mouse', open_second_client)
+        pipe.on_ack = lambda: setattr(pipe, 'response', 'OK')
+
+    pipe.on_ack = lose_press_acknowledgement
+    fan = match(automatic, 'Eye of the Storm').run_async()
+    with pytest.raises(RuntimeError, match='Mouse press was not acknowledged'):
+        fan.result(timeout=3)
+    assert pipe.writes == ['press 1 0', 'release 1 0']
+    assert service.get_state_recorder('自定义-Fan input returned').last_record_time <= 0
+    assert not trace.controller._touch_held
 
 
 @pytest.mark.parametrize('first_next', ['OK', 'ERROR locked', 'timeout'])

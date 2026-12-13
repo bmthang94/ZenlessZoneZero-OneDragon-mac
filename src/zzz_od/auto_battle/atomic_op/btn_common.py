@@ -64,7 +64,7 @@ class AtomicBtnCommon(AtomicOp):
         self._status: BtnRunStatus = BtnRunStatus.WAIT
         self._update_lock: threading.Lock = threading.Lock()
         self._held: bool = False
-        self._method: Callable[[bool, float, bool], None] = None
+        self._method: Callable[[bool, float | None, bool], bool | None] = None
         self._trace_button: bool = op_name in (
             BattleStateEnum.BTN_SWITCH_NORMAL_ATTACK.value,
             BattleStateEnum.BTN_SWITCH_SPECIAL_ATTACK.value,
@@ -112,7 +112,7 @@ class AtomicBtnCommon(AtomicOp):
         action._held = False
         return action
 
-    def execute(self) -> None:
+    def execute(self) -> bool | None:
         with self._update_lock:
             if self._status != BtnRunStatus.WAIT:
                 return
@@ -129,6 +129,7 @@ class AtomicBtnCommon(AtomicOp):
             with self._update_lock:
                 if self._status != BtnRunStatus.RUNNING:
                     return
+                held_before = self._held
                 self._held = self.is_press
 
             # Timed presses block here. Stop must be able to release them.
@@ -137,13 +138,19 @@ class AtomicBtnCommon(AtomicOp):
                 self._dispatch.trace_request(
                     self.op_name, self.press_time, 'press' if self.is_press else 'tap',
                 )
+            result = None
             with self._dispatch.bind():
-                self._method(
+                result = self._method(
                     press=self.is_press,
                     press_time=self.press_time,
                     release=self.is_release,
                 )
                 dispatched = True
+            if self.is_press and result is False:
+                with self._update_lock:
+                    if self._status == BtnRunStatus.RUNNING:
+                        self._held = held_before
+                return False
             # Cancellation at the HID check exits bind before dispatch. An
             # earlier continuous press in this sequence still needs its release.
             if self.press_time is not None or not dispatched:

@@ -19,6 +19,7 @@ class MouseSubmission:
     check: Callable[[], object]
     submitted_at: float | None = None
     prepare: Callable[[], None] | None = None
+    unconfirmed_press_mouse: MacVirtualHIDMouse | None = None
 
 
 _submission: ContextVar[MouseSubmission | None] = ContextVar('mouse_submission', default=None)
@@ -301,12 +302,15 @@ class MacVirtualHIDMouse:
                     submission.prepare()
                 submission.check()
                 submitted_at = time.time()
+                submission.unconfirmed_press_mouse = self if command == 'press' else None
             self._process.stdin.write(
                 f'{command} {button_id} {duration_ms}\n'
             )
             self._process.stdin.flush()
             timeout = max(self.RESPONSE_TIMEOUT, duration_ms / 1000 + 5)
             response = self._read_line(timeout)
+            if submission is not None and (response == 'OK' or response.startswith('ERROR ')):
+                submission.unconfirmed_press_mouse = None
             if response != 'OK':
                 raise RuntimeError(response.removeprefix('ERROR ').strip() or
                                    '虚拟 HID 鼠标操作失败')
