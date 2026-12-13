@@ -715,8 +715,12 @@ class AutoBattleContext:
     def targeted_prompt(self, action: PromptAction, agent_name: str) -> None:
         """Route an explicitly targeted prompt without predicting success."""
         if not getattr(self.ctx, 'is_playcover_touch_ui', False):
-            record = self.state_record_service.latest_trace_record(f'{action.observation_prefix}-{agent_name}')
-            if record is not None and not record.is_clear and 0 <= time.time() - record.trigger_time <= 0.45:
+            service = self.state_record_service
+            state = f'{action.observation_prefix}-{agent_name}'
+            record = service.latest_trace_record(state)
+            now = time.time()
+            if (record is not None and not record.is_clear and 0 <= now - record.trigger_time <= 0.45
+                    and service.is_current_event(record, {state}, now, deferred=True)):
                 match action:
                     case PromptAction.ASSIST:
                         self._switch_to_position(self.agent_context.team_info.get_agent_pos_by_name(agent_name), check_agent=False)

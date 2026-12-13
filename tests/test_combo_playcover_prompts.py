@@ -6,6 +6,7 @@ import hashlib
 import time
 from copy import deepcopy
 from pathlib import Path
+from threading import Event
 from types import SimpleNamespace
 
 import cv2
@@ -38,7 +39,7 @@ from zzz_od.application.battle_assistant.combo_editor.storage import (
 )
 from zzz_od.application.battle_assistant.combo_editor.touch import validate_touch_preset
 from zzz_od.auto_battle import auto_battle_context
-from zzz_od.auto_battle.atomic_op import btn_common
+from zzz_od.auto_battle.atomic_op import btn_common, btn_quick_assist
 from zzz_od.auto_battle.auto_battle_operator import AutoBattleOperator
 from zzz_od.auto_battle.auto_battle_state import BattleStateEnum as Battle
 from zzz_od.auto_battle.playcover_prompts import (
@@ -207,6 +208,44 @@ def test_prompt_rechecks_team_at_command_lock(
     assert prompt_run(trace, action).run_async().result(timeout=3)
     assert pipe.writes == ['click 1 100']
     assert pipe.positions == [point.tuple()]
+
+
+@pytest.mark.parametrize(('action', 'key'), [(PromptAction.ASSIST, 'c'), (PromptAction.CHAIN_LEFT, 'q')])
+@pytest.mark.parametrize('change', ['same', 'replaced', 'cleared'])
+def test_named_native_prompt_checks_active_target_after_delay(
+    replay: tuple[Trace, Pipe], monkeypatch: pytest.MonkeyPatch, action: PromptAction, key: str, change: str,
+) -> None:
+    trace, pipe = replay
+    trace.battle.ctx.is_playcover_touch_ui = False
+    trace.controller.touch_ui_enabled = False
+    frame(trace, 2)
+    state = f'{action.observation_prefix}-{TEAM[1]}'
+    service = trace.battle.state_record_service
+    trace.observe(state)
+    entered, resume = Event(), Event()
+
+    def pause(_seconds: float) -> None:
+        entered.set()
+        assert resume.wait(2)
+
+    monkeypatch.setattr(btn_quick_assist, 'time', SimpleNamespace(sleep=pause))
+    atom = trace.battle.atomic_op_factory.get_atomic_op(OperationDef(
+        {'op_name': action.value, 'prompt_agent': TEAM[1], 'pre_delay': .1},
+    ))
+    result = OperationExecutor([atom], time.time()).run_async()
+    try:
+        assert entered.wait(2)
+        if change == 'replaced':
+            trace.observe(f'{action.observation_prefix}-{TEAM[0]}')
+            assert service.get_state_recorder(state).last_record_time == 0
+            assert not service.latest_trace_record(state).is_clear
+        elif change == 'cleared':
+            service.update_state(StateRecord(state, time.time(), is_clear=True))
+    finally:
+        resume.set()
+    result.result(timeout=3)
+    assert trace.events == ([f'key {key}'] if change == 'same' else [])
+    assert pipe.writes == []
 
 
 @pytest.mark.parametrize('ack', ['OK', 'timeout'])
