@@ -43,6 +43,7 @@ from zzz_od.auto_battle.atomic_op import btn_common, btn_quick_assist
 from zzz_od.auto_battle.auto_battle_operator import AutoBattleOperator
 from zzz_od.auto_battle.auto_battle_state import BattleStateEnum as Battle
 from zzz_od.auto_battle.playcover_prompts import (
+    PROMPT_CONFIRM_SECONDS,
     PromptAction,
     PromptSample,
     PromptTarget,
@@ -337,6 +338,126 @@ def test_masked_portraits_and_ready_rim_distinguish_mobile_prompts(
     chain = dict(recognize_playcover_chain(choices, templates, CANDIDATES))
     assert chain[PromptAction.CHAIN_LEFT].name == TEAM[0]
     assert chain[PromptAction.CHAIN_RIGHT].name == TEAM[1]
+
+
+@pytest.fixture(params=[False, True], ids=['source', 'merged'])
+def automatic(replay: tuple[Trace, Pipe], request: pytest.FixtureRequest) -> AutoBattleOperator:
+    if not GUIDE.is_file():
+        pytest.skip('The verified player Guide is local.')
+    source = GUIDE.read_bytes()
+    assert hashlib.sha256(source).hexdigest() == GUIDE_SHA256
+    preset = derive_automatic_rotation(yaml.safe_load(source))
+    validate_touch_preset(preset)
+    assert save_new(PRESET_NAME, preset) == PRESET_NAME
+    battle = replay[0].battle
+    battle.last_check_in_battle = True
+    operator = AutoBattleOperator(battle, 'auto_battle', PRESET_NAME, read_from_merged=request.param)
+    battle.auto_op = operator
+    operator.init()
+    request.addfinalizer(operator.dispose)
+    return operator
+
+
+@pytest.mark.parametrize('assist', [False, True], ids=['post-fan-next', 'entry-assist'])
+def test_automatic_requires_fresh_remielle_entry_stock(
+    replay: tuple[Trace, Pipe], automatic: AutoBattleOperator, assist: bool,
+) -> None:
+    trace, _ = replay
+    service = trace.battle.state_record_service
+    if assist:
+        trace.observe('自定义-Phoenix revisited')
+    else:
+        now = time.time() - 4
+        service.batch_update_states([
+            StateRecord(f'自定义-{flag}', now) for flag in ('First fan attempted', 'Fan input returned')
+        ])
+    samples = [
+        (3, 1, 0, True), (3, 50, 0, True), (3, 74, 0, True), (3, 0, 0, True), (1, 0, 0, True),
+        (3, 75, 0, False), (0, 0, 0, False), (2, 50, 0, False), (None, 50, 0, False),
+        (3, None, 0, False), (3, 50, .5, False), (3, 0, .5, False),
+    ]
+    scene = automatic.trigger_2_scene[ASSIST] if assist else automatic.normal_scene
+    expected_rule = 'Accept a stocked Remielle entry assist' if assist else 'Recover via eligible Remielle'
+    for stock, radiance, age, allowed in samples:
+        capture = frame(trace, 2)
+        service.batch_update_states([
+            StateRecord('维琳娜-风华', capture, 0),
+            StateRecord('蕾米埃尔-虚曜', capture - age, stock, is_clear=stock is None),
+            StateRecord('蕾米埃尔-浮晖', capture - age, radiance, is_clear=radiance is None),
+        ])
+        if assist:
+            trace.observe(ASSIST)
+            trace.observe(f'快速支援-{TEAM[0]}')
+        matched, _ = automatic._match_scene(scene, time.time())
+        if allowed:
+            assert matched and expected_rule in matched.expr_display, (stock, radiance, age)
+        else:
+            assert matched is None, (stock, radiance, age)
+
+
+@pytest.mark.parametrize('first_next', ['OK', 'ERROR locked', 'timeout'])
+def test_automatic_reconciles_a_missed_assist_and_next(
+    replay: tuple[Trace, Pipe], automatic: AutoBattleOperator, first_next: str,
+) -> None:
+    trace, pipe = replay
+    battle = trace.battle
+    service = battle.state_record_service
+    frame(trace, 2)
+    trace.observe('自定义-First fan attempted')
+    trace.observe('自定义-Fan input returned')
+    service.update_state(StateRecord('维琳娜-风华', time.time(), 0))
+    observe_assist(trace)
+    trace.observe(ASSIST)
+    trace.observe(f'快速支援-{TEAM[1]}')
+    assert match(automatic, 'Return to Phoenix', ASSIST).run_async().result(timeout=3)
+    assert battle.playcover_prompt_pending(time.time())
+    assert automatic._match_scene(automatic.normal_scene, time.time()) == (None, False)
+
+    time.sleep(PROMPT_CONFIRM_SECONDS + .05)
+    battle.confirm_playcover_prompt(TEAM[2], frame(trace, 2))
+    assert battle._playcover_prompts.pending is None
+    service.update_state(StateRecord('自定义-Fan input returned', time.time() - 3.2))
+
+    def observe_unchanged_team() -> None:
+        capture = frame(trace, 2)
+        service.batch_update_states([
+            StateRecord(name, capture, value) for name, value in (
+                ('维琳娜-风华', 0), ('蕾米埃尔-虚曜', 3), ('蕾米埃尔-浮晖', 50 if first_next == 'OK' else 0),
+            )
+        ])
+
+    observe_unchanged_team()
+    team = battle.agent_context.team_info
+    observed_at = team.observed_at
+    pipe.response = first_next
+    assert match(automatic, 'Recover via eligible Remielle').run_async().result(timeout=3)
+    next_point = trace.controller.TOUCH_BUTTON_POS['switch_next'].tuple()
+    assert pipe.positions == [ASSIST_POINT.tuple(), next_point]
+    assert team.observed_at == observed_at
+    assert automatic.normal_scene.match_execution(time.time()) is None
+    if first_next == 'OK':
+        assert team.last_touch_at > observed_at
+        capture = frame(trace, 0)
+        service.update_state(StateRecord('蕾米埃尔-虚曜', capture, 3))
+        assert match(automatic, 'Settle after entry').run_async().result(timeout=3)
+        assert pipe.positions == [ASSIST_POINT.tuple(), next_point]
+        return
+
+    assert team.agent_list[0].agent.agent_name == TEAM[2]
+    observe_unchanged_team()
+    assert automatic.normal_scene.match_execution(time.time()) is None
+    for flag in ('Fan recovery attempted', 'Remielle requested'):
+        service.update_state(StateRecord(f'自定义-{flag}', trigger_time_add=3.2))
+    time.sleep(.46)
+    assert automatic.normal_scene.match_execution(time.time()) is None
+    assert pipe.positions == [ASSIST_POINT.tuple(), next_point]
+
+    observe_unchanged_team()
+    assert match(automatic, 'Retry one missed Remielle recovery').run_async().result(timeout=3)
+    assert pipe.positions == [ASSIST_POINT.tuple(), next_point, next_point]
+    service.update_state(StateRecord('自定义-Remielle requested', trigger_time_add=3.2))
+    observe_unchanged_team()
+    assert automatic.normal_scene.match_execution(time.time()) is None
 
 
 @pytest.mark.skipif(not GUIDE.is_file(), reason='The verified player Guide is local.')

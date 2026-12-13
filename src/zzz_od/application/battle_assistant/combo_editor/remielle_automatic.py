@@ -25,9 +25,10 @@ _FAN_RETURN = '自定义-Fan input returned'
 _HAS_FANNED = '[自定义-First fan attempted, 0, 999999]'
 _RECENT_FAN = f'[{_FAN_RETURN}, 0, 3]'
 _LOW_WIND = '[维琳娜-风华, 0, 0.45]{0, 60}'
+# The native parser evaluates & and | from left to right.
 _READY_ENTRY = (
-    '([蕾米埃尔-虚曜, 0, 0.45]{3, 3} & [蕾米埃尔-浮晖, 0, 0.45]{1, 74} | '
-    '[蕾米埃尔-虚曜, 0, 0.45]{1, 3} & [蕾米埃尔-浮晖, 0, 0.45]{0, 0})'
+    '(([蕾米埃尔-虚曜, 0, 0.45]{3, 3} & [蕾米埃尔-浮晖, 0, 0.45]{1, 74}) | '
+    '([蕾米埃尔-虚曜, 0, 0.45]{1, 3} & [蕾米埃尔-浮晖, 0, 0.45]{0, 0}))'
 )
 
 
@@ -121,8 +122,13 @@ def derive_automatic_rotation(guide: dict[str, Any]) -> dict[str, Any]:
     })
     _find(phoenix, 'Observe Phoenix')['operations'].insert(1, _flag(phoenix_retry, clear=True))
     # Keep the fan's original duration and require its release before accepting a reverse Assist.
-    _find(velina, 'Eye of the Storm')['operations'].append(_flag(_FAN_RETURN))
+    fan_recovery = '自定义-Fan recovery attempted'
+    remielle_requested = '自定义-Remielle requested'
+    fan = _find(velina, 'Eye of the Storm')['operations']
+    fan.insert(0, _flag(fan_recovery, clear=True))
+    fan.append(_flag(_FAN_RETURN))
     _find(velina, 'Observe Velina')['operations'].insert(0, _flag(_FAN_RETURN, clear=True))
+    _find(remielle, 'Settle after entry')['operations'].insert(0, _flag(_FAN_RETURN, clear=True))
 
     # A Chain may interrupt the action before it writes Fan input returned.
     # Phoenix plus two fresh low readings still establishes that the gauge fell.
@@ -158,17 +164,28 @@ def derive_automatic_rotation(guide: dict[str, Any]) -> dict[str, Any]:
     # If no reverse Assist arrives, take the legal Next route only when a fresh
     # reserve observation shows Remielle qualifies for the entry. Her own HUD
     # must confirm before the normal Remielle branch can issue a later Next.
-    velina.insert(1, {
+    recovery_ready = (
+        f'{_HAS_FANNED} & [{_FAN_RETURN}, 3, 999999] & {_LOW_WIND} & {_READY_ENTRY}'
+        f' & ![{Battle.STATUS_QUICK_ASSIST_READY.value}, 0, 0.45]'
+    )
+    velina[1:1] = [{
         'debug_name': 'Recover via eligible Remielle after the fan',
-        'states': (
-            f'{_HAS_FANNED} & [{_FAN_RETURN}, 3, 999999] & {_LOW_WIND} & {_READY_ENTRY}'
-            f' & ![{Battle.STATUS_QUICK_ASSIST_READY.value}, 0, 0.45]'
-        ),
+        'states': f'{recovery_ready} & ![{fan_recovery}, 0, 999999]',
         'operations': [
-            _flag(_FAN_RETURN, clear=True), _flag('自定义-Remielle requested'),
+            _flag(fan_recovery), _flag(remielle_requested),
             {'op_name': Battle.BTN_SWITCH_NEXT.value, 'post_delay': 0.8},
         ],
-    })
+    }, {
+        # The Velina parent requires the full lineup from a frame after the first Next.
+        'debug_name': 'Retry one missed Remielle recovery after the fan',
+        'states': (
+            f'{recovery_ready} & [{fan_recovery}, 3, 7] & [{remielle_requested}, 3, 7]'
+        ),
+        'operations': [
+            _flag(_FAN_RETURN, clear=True), _flag(remielle_requested),
+            {'op_name': Battle.BTN_SWITCH_NEXT.value, 'post_delay': 0.8},
+        ],
+    }]
 
     # Return from a failed switch to the observed actor after a bounded wait.
     # The ordinary predicates still decide whether the route is legal again.
