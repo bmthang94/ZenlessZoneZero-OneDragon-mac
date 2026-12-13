@@ -15,6 +15,7 @@ from one_dragon.base.controller.macos_vhid import (
     MacVirtualHIDMouse,
     current_mouse_cursor_trace,
     mouse_click_boundary,
+    read_mac_cursor_position,
     resolve_macos_hid_key,
 )
 from one_dragon.base.controller.pc_button import pc_button_utils
@@ -32,6 +33,10 @@ from one_dragon.utils.log_utils import log
 
 if TYPE_CHECKING:
     from one_dragon.base.controller.drag_timing import DragTiming
+
+
+# A virtual HID move can leave the Quartz position one subpixel step from its target.
+_PROMPT_CURSOR_QUANTUM_PT = 1 / 256
 
 
 class PcControllerBase(ControllerBase):
@@ -258,11 +263,10 @@ class PcControllerBase(ControllerBase):
         return self._foreground_click(pos, press_time, pc_alt, raise_on_input_error=raise_on_input_error)
 
     @staticmethod
-    def _read_prompt_cursor() -> tuple[int, int] | None:
+    def _read_prompt_cursor() -> tuple[float, float] | None:
         try:
-            cursor = pyautogui.position()
-            return (cursor.x, cursor.y) if cursor is not None else None
-        except (OSError, RuntimeError, TimeoutError):
+            return read_mac_cursor_position()
+        except (ImportError, OSError, RuntimeError, AttributeError, TypeError, ValueError):
             return None
 
     def _foreground_click(self, pos: Point | None, press_time: float = 0.1, pc_alt: bool = False,
@@ -331,7 +335,10 @@ class PcControllerBase(ControllerBase):
                         if cursor_trace is not None:
                             cursor_trace.reason = 'cursor_unreadable'
                         raise RuntimeError('Cannot read the prepared click destination')
-                    if observed != click_pos.tuple():
+                    if not (
+                        abs(observed[0] - click_pos.x) <= _PROMPT_CURSOR_QUANTUM_PT
+                        and abs(observed[1] - click_pos.y) <= _PROMPT_CURSOR_QUANTUM_PT
+                    ):
                         if cursor_trace is not None:
                             cursor_trace.reason = 'cursor_mismatch'
                         raise RuntimeError('Mouse moved away from the prepared click destination')

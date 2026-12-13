@@ -21,7 +21,7 @@ class MouseCursorTrace:
     started: float = field(default_factory=lambda: monotonic())
     stage: str | None = None
     elapsed_ms: dict[str, float] = field(default_factory=dict)
-    positions: dict[str, tuple[int, int] | None] = field(default_factory=dict)
+    positions: dict[str, tuple[float, float] | None] = field(default_factory=dict)
     expected: tuple[int, int] | None = None
     reason: str | None = None
 
@@ -29,7 +29,7 @@ class MouseCursorTrace:
         self.stage = stage
         self.elapsed_ms[stage] = round((monotonic() - self.started) * 1000, 3)
 
-    def record_position(self, stage: str, point: tuple[int, int] | None) -> None:
+    def record_position(self, stage: str, point: tuple[float, float] | None) -> None:
         self.mark(stage)
         self.positions[stage] = point
 
@@ -71,6 +71,17 @@ def observe_mouse_input(
 def current_mouse_cursor_trace() -> MouseCursorTrace | None:
     submission = _submission.get()
     return submission.cursor_trace if submission is not None else None
+
+
+def read_mac_cursor_position() -> tuple[float, float] | None:
+    """Read raw desktop points in the same Quartz space as the absolute move."""
+    import Quartz
+
+    event = Quartz.CGEventCreate(None)
+    if event is None:
+        return None
+    location = Quartz.CGEventGetLocation(event)
+    return float(location.x), float(location.y)
 
 
 @contextmanager

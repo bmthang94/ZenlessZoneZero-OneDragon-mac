@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import sys
 import time
 from copy import deepcopy
 from pathlib import Path
@@ -452,6 +453,64 @@ def test_prompt_traces_nudge_delivery_before_final_check(
         assert event == 'prompt_rejected'
         assert fields['reason'] == reason
         assert 'write_attempt' not in times
+
+
+@pytest.mark.parametrize('position', [None, (-2270.00390625, 515.99609375)])
+def test_mac_cursor_reader_preserves_quartz_points(
+    monkeypatch: pytest.MonkeyPatch, position: tuple[float, float] | None,
+) -> None:
+    event = object() if position is not None else None
+
+    def location(received: object) -> SimpleNamespace:
+        assert received is event and position is not None
+        return SimpleNamespace(x=position[0], y=position[1])
+
+    monkeypatch.setitem(
+        sys.modules, 'Quartz',
+        SimpleNamespace(CGEventCreate=lambda _source: event, CGEventGetLocation=location),
+    )
+    assert macos_vhid.read_mac_cursor_position() == position
+
+
+@pytest.mark.parametrize(('action', 'game_point', 'desktop'), [
+    (PromptAction.ASSIST, ASSIST_POINT, (2270, 516)),
+    (PromptAction.CHAIN_LEFT, CHAIN_LEFT, (-1477, -607)),
+])
+@pytest.mark.parametrize(('offset', 'accepted'), [
+    pytest.param((-1 / 256, 0), True, id='live-left'),
+    pytest.param((1 / 256, 0), True, id='right-quantum'),
+    pytest.param((0, -1 / 256), True, id='up-quantum'),
+    pytest.param((0, 1 / 256), True, id='down-quantum'),
+    pytest.param((2 / 256, 0), False, id='beyond-quantum'),
+    pytest.param((255 / 256, 0), False, id='real-right-movement'),
+    pytest.param((-255 / 256, 0), False, id='real-left-movement'),
+    pytest.param((0, 255 / 256), False, id='real-down-movement'),
+    pytest.param((0, -255 / 256), False, id='real-up-movement'),
+    pytest.param(None, False, id='unreadable'),
+    pytest.param((0, float('nan')), False, id='invalid-y'),
+])
+def test_prompt_compares_raw_cursor_within_one_quantization_step(
+    replay: tuple[Trace, Pipe], monkeypatch: pytest.MonkeyPatch, action: PromptAction,
+    game_point: Point, desktop: tuple[int, int], offset: tuple[float, float] | None, accepted: bool,
+) -> None:
+    trace, pipe = replay
+    captured_at = frame(trace, 2)
+    tracker = trace.battle._playcover_prompts
+    assert tracker.observe(PromptSample(
+        captured_at, 0, ((action, PromptTarget(TEAM[1], game_point)),), WINDOW,
+    ))
+    raw_point = None if offset is None else (desktop[0] + offset[0], desktop[1] + offset[1])
+    monkeypatch.setattr(trace.controller.game_win, 'game2win_pos', lambda _point: Point(*desktop))
+    monkeypatch.setattr(pc_controller_base, 'read_mac_cursor_position', lambda: raw_point)
+
+    assert prompt_run(trace, action).run_async().result(timeout=3)
+    assert pipe.writes == (['click 1 100'] if accepted else [])
+    assert tracker.consumed == accepted
+    assert (tracker.pending is not None) == accepted
+    if accepted:
+        assert pipe.positions == [desktop]
+        assert prompt_run(trace, action).run_async().result(timeout=3)
+        assert pipe.writes == ['click 1 100']
 
 
 class ObservedLock:

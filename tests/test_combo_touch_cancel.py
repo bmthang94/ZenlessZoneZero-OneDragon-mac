@@ -401,6 +401,12 @@ def prepare_mouse(
         'pyautogui',
         SimpleNamespace(moveTo=move, position=lambda: cursor),
     )
+
+    def read_cursor() -> tuple[float, float] | None:
+        position = pc_controller_base.pyautogui.position()
+        return (position.x, position.y) if position is not None else None
+
+    monkeypatch.setattr(pc_controller_base, 'read_mac_cursor_position', read_cursor)
     monkeypatch.setattr(pc_controller_base, 'time', SimpleNamespace(sleep=settle))
     monkeypatch.setattr(PcControllerBase, 'click', REAL_CLICK)
     monkeypatch.setattr(PcControllerBase, 'touch_down', REAL_DOWN)
