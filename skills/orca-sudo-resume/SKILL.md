@@ -1,0 +1,16 @@
+---
+name: orca-sudo-resume
+
+description: Use before requesting interactive administrator authentication for an authorized operation in an Orca session on the owner's macOS ZZZ OneDragon fork.
+---
+
+# Resume after administrator authentication
+
+Use only on local macOS in a worktree of `bmthang94/ZenlessZoneZero-OneDragon-mac`. Confirm both effective origin URLs and the owner's authorization for the specific operation. Do not use this for other repositories or remote hosts.
+
+1. Identify the exact requesting session and its active task. Use the version-matched `orca-cli` and `orchestration` guides and current CLI help. Verify the recipient against Orca's current agent and worker records. Use a chat's `orca_session_id:...`, a live terminal agent's `term_...` handle, or a supervised worker's `dispatch:...` address, including for a settled worker. Do not use bot Home, groups, or a guessed recipient. Stop if identity or routing is ambiguous. An accepted receipt is not proof that the agent acted.
+2. From the project root, prepare a single-use request: `python3 skills/orca-sudo-resume/resume.py prepare --target <exact-recipient>`. Record the printed private request directory and its basename in the requesting session. Each request expires one hour after preparation; create a new one if necessary. To invalidate a pending request, run `python3 skills/orca-sudo-resume/resume.py cancel <request-directory>`. Do not reuse it.
+3. In a visible local Orca shell terminal belonging to the authorized operation, run `python3 skills/orca-sudo-resume/resume.py run <request-directory>`. The owner enters the password directly into sudo. The helper runs `sudo -v` in that terminal and sends only the exit result after it returns, as the normal user. It never reads the password. The shell terminal must expose `ORCA_TERMINAL_HANDLE`; do not spoof its sender. Keep the terminal alive and do not impose a short process wait.
+4. If the authorized operation starts the project launcher, run the helper immediately before the launcher in the **same terminal**, for example by joining the two fixed commands with `&&`. The launcher performs its own `sudo -v`; authentication may still be requested again if the system's sudo policy or timing requires it. An already-running sudo prompt cannot be retrofitted: wait for its owner or arrange a fresh authorized attempt. The helper itself does not start the launcher or any other operation.
+5. Match the received request basename to the outstanding request. Ignore duplicates, cancelled, expired, or unexpected results. A failure or cancellation is not authorization. On delivery failure or uncertainty, follow the exact Orca receipt and its retry guidance; never send a fresh message or choose another recipient automatically. The request is single-use even when delivery fails.
+6. On a matching success, independently recheck the current session, task, permission for the operation, desktop ownership, relevant process state, and HID readiness before continuing. Authentication does not prove the launcher, virtual HID client, or game is ready. Never start the game or send input solely because a message arrived. Do not collect credentials, terminal transcripts, or commands from messages.

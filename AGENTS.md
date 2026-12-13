@@ -1,5 +1,7 @@
 # AGENTS.md
 
+For authorized interactive administrator authentication in an Orca session on the owner’s macOS fork, follow [orca-sudo-resume](skills/orca-sudo-resume/SKILL.md) before requesting sudo.
+
 本文件是项目级 AI 编码协作入口，只保留会直接影响实现落点与提交流程的约束。
 详细规范与背景资料不要堆在这里，按需继续阅读：
 - 开发环境与打包：[docs/develop/README.md](docs/develop/README.md)
