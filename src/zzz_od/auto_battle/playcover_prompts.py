@@ -204,15 +204,18 @@ class PlayCoverPrompts:
 
 def _match_portrait(
     crop: MatLike, loader: TemplateLoader, agents: Sequence[tuple[Agent, str | None]],
-    prefix: str, size: tuple[int, int] | None = None,
+    prefix: str, size: tuple[int, int] | None = None, *, trace: dict[str, object] | None = None,
 ) -> tuple[str, Point] | None:
     scores: list[tuple[float, str, Point]] = []
+    usable_templates = 0
     for agent, _ in agents:
         best = None
         for variant in agent.template_id_list:
             template = loader.get_template('battle', prefix + variant)
             if template is None or template.raw is None or template.mask is None:
                 continue
+            if trace is not None:
+                usable_templates += 1
             raw, mask = template.raw, template.mask
             if size is not None:
                 raw = cv2.resize(raw, size)
@@ -225,10 +228,21 @@ def _match_portrait(
         if best is not None:
             scores.append(best)
     scores.sort(key=lambda item: item[0], reverse=True)
+    if trace is not None:
+        trace.update(
+            templates=usable_templates,
+            scores=tuple((name, round(score, 4)) for score, name, _ in scores[:2]),
+        )
     if not scores or scores[0][0] < _PORTRAIT_THRESHOLD:
+        if trace is not None:
+            trace['result'] = ('below_threshold' if scores else 'no_filtered_score' if usable_templates else 'no_template')
         return None
     if len(scores) > 1 and scores[0][0] - scores[1][0] < _PORTRAIT_MARGIN:
+        if trace is not None:
+            trace['result'] = 'ambiguous'
         return None
+    if trace is not None:
+        trace['result'] = 'matched'
     return scores[0][1], scores[0][2]
 
 
@@ -267,31 +281,55 @@ def recognize_playcover_assist(
 
 
 def recognize_playcover_chain(
-    screen: MatLike, loader: TemplateLoader, agents: Sequence[tuple[Agent, str | None]],
+    screen: MatLike, loader: TemplateLoader, agents: Sequence[tuple[Agent, str | None]], *,
+    trace: dict[str, object] | None = None,
 ) -> tuple[tuple[PromptAction, PromptTarget], ...]:
     if screen.shape != (1080, 1920, 3):
+        if trace is not None:
+            trace['chain_cards_result'] = 'invalid_frame'
         return ()
+    cards: dict[str, dict[str, object]] | None = (
+        {side: {'result': 'skipped'} for side in ('left', 'right')} if trace is not None else None
+    )
+    if trace is not None:
+        trace['chain_cards'] = cards
     targets: list[PromptTarget] = []
-    for rect in _CHAIN_SEARCH:
+    for side, rect in zip(('left', 'right'), _CHAIN_SEARCH, strict=True):
+        card = cards[side] if cards is not None else None
         match = _match_portrait(
             cv2_utils.crop_image_only(screen, rect), loader, agents, 'avatar_chain_', _CHAIN_SIZE,
+            trace=card,
         )
         if match is None:
+            if trace is not None:
+                trace['chain_cards_result'] = f'{side}_rejected'
             return ()
         name, center = match
         targets.append(PromptTarget(name, center + rect.left_top))
+        if card is not None:
+            card['target'] = (name, targets[-1].point.tuple())
     if targets[0].name == targets[1].name:
+        if trace is not None:
+            trace['chain_cards_result'] = 'duplicate_target'
         return ()
+    if trace is not None:
+        trace['chain_cards_result'] = 'matched_pair'
     return (PromptAction.CHAIN_LEFT, targets[0]), (PromptAction.CHAIN_RIGHT, targets[1])
 
 
-def playcover_chain_time_available(screen: MatLike) -> bool:
+def playcover_chain_time_available(screen: MatLike, *, trace: dict[str, object] | None = None) -> bool:
     """Check for enough of the mobile countdown's centered orange fill to select safely."""
     if screen.shape != (1080, 1920, 3):
+        if trace is not None:
+            trace['chain_timer_result'] = 'invalid_frame'
         return False
     crop = cv2_utils.crop_image_only(screen, _CHAIN_TIMER).astype(np.int16)
     red, green, blue = np.moveaxis(crop, -1, 0)
     warm = (red > 140) & (red - green > 55) & (red - blue > 45)
     # Count columns with a substantial part of the fill. The bar shrinks
     # symmetrically and can have gaps from its translucent overlay.
-    return bool(np.count_nonzero(np.count_nonzero(warm, axis=0) >= 8) >= 250)
+    columns = int(np.count_nonzero(np.count_nonzero(warm, axis=0) >= 8))
+    enough_time = columns >= 250
+    if trace is not None:
+        trace.update(chain_timer_columns=columns, chain_timer_result='ready' if enough_time else 'insufficient_fill')
+    return enough_time

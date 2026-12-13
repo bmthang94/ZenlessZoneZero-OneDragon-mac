@@ -973,6 +973,7 @@ class AutoBattleContext:
         team = self.agent_context.team_info
         tracing = playcover_trace_enabled()
         timing = self._playcover_capture_timing(captured_at) if tracing and not in_battle else None
+        chain_trace = timing.fields if timing is not None else None
         if timing is not None:
             timing.mark('chain_start_ms')
         with team.update_agent_lock:
@@ -988,10 +989,17 @@ class AutoBattleContext:
             if in_battle:
                 if assist_check not in (AgentCheckResult.BUSY, AgentCheckResult.REJECTED):
                     targets = recognize_playcover_assist(screen, self.ctx.template_loader, candidates)
-            elif playcover_chain_time_available(screen):
-                targets = recognize_playcover_chain(screen, self.ctx.template_loader, candidates)
+            elif playcover_chain_time_available(screen, trace=chain_trace):
+                targets = recognize_playcover_chain(screen, self.ctx.template_loader, candidates, trace=chain_trace)
+                if chain_trace is not None:
+                    chain_trace['chain_non_reserves'] = tuple(
+                        (action.name, target.name) for action, target in targets if target.name not in reserves
+                    )
             targets = tuple((action, target) for action, target in targets if target.name in reserves)
         if timing is not None:
+            if not reserves or not candidates:
+                timing.fields['chain_timer_result'] = 'skipped_no_reserve_team'
+            timing.fields['chain_eligible_targets'] = tuple((action.name, target.name) for action, target in targets)
             timing.mark('chain_recognized_ms')
         viewport = self.ctx.controller.combat_prompt_viewport(screen) if targets else None
         dispatchable = viewport is not None
@@ -1048,6 +1056,7 @@ class AutoBattleContext:
         ))
         if timing is not None:
             timing.fields['chain_observation'] = status
+            timing.fields['chain_published_targets'] = tuple((action.name, target.name) for action, target in offered.items())
             timing.mark('chain_publish_start_ms')
         with service.session_lock:
             if session != service.started_at or (still_current is not None and not still_current()):
@@ -1158,6 +1167,7 @@ class AutoBattleContext:
                 normal_attack_banned=ban_result.get(BattleStateEnum.STATUS_NORMAL_ATTACK_BAN.value, False),
                 ultimate_banned=ban_result.get(BattleStateEnum.STATUS_ULTIMATE_BAN.value, False),
             )
+            timing.fields['chain_route'] = 'battle_hud' if in_battle else 'selector' if targeted_playcover else 'inactive'
             if not in_battle:
                 timing.fields['agent_result'] = 'outside_battle'
             elif ban_result.get(BattleStateEnum.STATUS_ULTIMATE_BAN.value, False):
