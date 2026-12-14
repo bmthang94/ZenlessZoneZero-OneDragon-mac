@@ -1802,6 +1802,7 @@ def test_generated_rotation_preserves_existing_order_and_reset_flags() -> None:
             'Reconsider a contradicted shift once',
             'Reuse stored pips before spending',
             'Spend observed Voidflare',
+            'Retry a spend that left Voidflare',
             'Check Empty pips',
             'Shift after refill',
             'Retry one interrupted Shift after Chain',
@@ -1810,6 +1811,8 @@ def test_generated_rotation_preserves_existing_order_and_reset_flags() -> None:
             'Recover one Phoenix handoff after missed Chain',
             'Retry one missed Phoenix handoff from fresh Remielle',
             'Pause after a second contradiction',
+            'Request Phoenix again after a stalled Shift',
+            'Basic attack while nothing else applies',
         ],
         'Phoenix': [
             'Observe Phoenix',
@@ -1873,6 +1876,32 @@ def test_generated_rotation_preserves_existing_order_and_reset_flags() -> None:
         'op_name': '清除状态',
         'state': '自定义-Phoenix second EX attempted',
     } in observe_velina['operations']
+
+    remielle_names = [handler['debug_name'] for handler in handlers['Remielle']]
+    retry_spend = handlers['Remielle'][remielle_names.index('Retry a spend that left Voidflare')]
+    assert retry_spend['operations'] == [
+        {'op_name': '清除状态', 'state': '自定义-Spend attempted'},
+        {'op_name': '等待秒数', 'seconds': 0.1},
+    ]
+    stalled_shift = handlers['Remielle'][remielle_names.index('Request Phoenix again after a stalled Shift')]
+    assert stalled_shift['operations'] == [
+        {'op_name': '设置状态', 'state': '自定义-Phoenix requested'},
+        {'op_name': '按键-切换角色-下一个', 'post_delay': 0.8},
+    ]
+    basic_fallback = handlers['Remielle'][remielle_names.index('Basic attack while nothing else applies')]
+    assert basic_fallback['operations'] == [{'op_name': '按键-普通攻击', 'post_delay': 0.5}]
+
+    assist_handlers = generated['scenes'][2]['handlers']
+    assist_names = [handler['debug_name'] for handler in assist_handlers]
+    assert assist_names == [
+        'Return to Phoenix on the reverse assist',
+        'Accept a stocked Remielle entry assist',
+        'Accept Phoenix assist after Shift',
+    ]
+    assert assist_handlers[-1]['operations'] == [
+        {'op_name': '设置状态', 'state': '自定义-Phoenix requested'},
+        {'op_name': PromptAction.ASSIST.value, 'prompt_agent': '菲欧妮'},
+    ]
 
 
 def match_dodge_scene(op: AutoBattleOperator, now: float) -> ExecutionInfo | None:
@@ -2060,3 +2089,305 @@ def test_dodge_trigger_waits_for_running_hold_then_dispatches_once(
         assert pipe.writes == ['press 1 0', 'release 1 0', 'click 1 100']
     finally:
         automatic.stop_running()
+
+
+def observe_remielle_front(trace: Trace, op: AutoBattleOperator) -> float:
+    frame(trace, 0)
+    return time.time()
+
+
+def write_remielle_gauges(
+    op: AutoBattleOperator,
+    now: float,
+    pips: int,
+    radiance: int,
+    extra: dict[str, int | None] | None = None,
+    extra_ages: dict[str, float] | None = None,
+) -> None:
+    states = {'蕾米埃尔-虚曜': pips, '蕾米埃尔-浮晖': radiance, **(extra or {})}
+    write_states(op, now, states, extra_ages)
+
+
+def assert_assist_match(op: AutoBattleOperator, now: float, label: str) -> None:
+    info = op.trigger_2_scene[ASSIST].match_execution(now)
+    assert info is not None and label in info.expr_display
+
+
+def test_stalled_spend_matches_retry_after_four_seconds(
+    replay: tuple[Trace, Pipe], automatic: AutoBattleOperator,
+) -> None:
+    trace, _pipe = replay
+    now = observe_remielle_front(trace, automatic)
+    write_remielle_gauges(
+        automatic, now, 3, 0, {'自定义-Spend attempted': 1}, {'自定义-Spend attempted': 5},
+    )
+    assert_normal_match(automatic, now, 'Retry a spend that left Voidflare')
+    automatic.state_record_service.batch_update_states([
+        StateRecord('自定义-Spend attempted', 0, is_clear=True),
+    ])
+    assert_normal_match(automatic, now, 'Spend observed Voidflare')
+
+
+def test_recent_spend_does_not_match_retry(
+    replay: tuple[Trace, Pipe], automatic: AutoBattleOperator,
+) -> None:
+    trace, _pipe = replay
+    now = observe_remielle_front(trace, automatic)
+    write_remielle_gauges(
+        automatic, now, 3, 0, {'自定义-Spend attempted': 1}, {'自定义-Spend attempted': 2},
+    )
+    info = automatic.normal_scene.match_execution(now)
+    assert info is None or 'Retry a spend that left Voidflare' not in info.expr_display
+
+
+def test_phoenix_assist_after_shift_matches(
+    replay: tuple[Trace, Pipe], automatic: AutoBattleOperator,
+) -> None:
+    trace, _pipe = replay
+    now = observe_remielle_front(trace, automatic)
+    write_states(automatic, now, {
+        ASSIST: 1,
+        '快速支援-菲欧妮': 1,
+        '自定义-Shift attempted': 1,
+        '自定义-Shift input returned': 1,
+    })
+    assert_assist_match(automatic, now, 'Accept Phoenix assist after Shift')
+
+
+def test_phoenix_assist_after_shift_requires_shift(
+    replay: tuple[Trace, Pipe], automatic: AutoBattleOperator,
+) -> None:
+    trace, _pipe = replay
+    now = observe_remielle_front(trace, automatic)
+    write_states(automatic, now, {
+        ASSIST: 1,
+        '快速支援-菲欧妮': 1,
+        '自定义-Shift input returned': 1,
+    })
+    assert automatic.trigger_2_scene[ASSIST].match_execution(now) is None
+
+
+def test_reverse_assist_routing_is_unchanged(
+    replay: tuple[Trace, Pipe], automatic: AutoBattleOperator,
+) -> None:
+    trace, _pipe = replay
+    frame(trace, 2)
+    now = time.time()
+    write_states(automatic, now, {
+        ASSIST: 1,
+        '快速支援-菲欧妮': 1,
+        '自定义-Fan input returned': 1,
+        '维琳娜-风华': 0,
+    })
+    assert_assist_match(automatic, now, 'Return to Phoenix on the reverse assist')
+
+
+def test_stocked_remielle_assist_routing_is_unchanged(
+    replay: tuple[Trace, Pipe], automatic: AutoBattleOperator,
+) -> None:
+    trace, _pipe = replay
+    frame(trace, 1)
+    now = time.time()
+    write_states(automatic, now, {
+        ASSIST: 1,
+        '快速支援-蕾米埃尔': 1,
+        '自定义-Phoenix revisited': 1,
+        '蕾米埃尔-虚曜': 3,
+        '蕾米埃尔-浮晖': 50,
+    })
+    assert_assist_match(automatic, now, 'Accept a stocked Remielle entry assist')
+
+
+def test_stalled_shift_requests_phoenix_again(
+    replay: tuple[Trace, Pipe], automatic: AutoBattleOperator,
+) -> None:
+    trace, _pipe = replay
+    now = observe_remielle_front(trace, automatic)
+    write_remielle_gauges(
+        automatic,
+        now,
+        0,
+        97,
+        {'自定义-Shift attempted': 1, '自定义-Shift input returned': 1},
+        {'自定义-Shift attempted': 9, '自定义-Shift input returned': 7},
+    )
+    assert_normal_match(automatic, now, 'Request Phoenix again after a stalled Shift')
+
+
+def test_stalled_shift_does_not_duplicate_recent_phoenix_request(
+    replay: tuple[Trace, Pipe], automatic: AutoBattleOperator,
+) -> None:
+    trace, _pipe = replay
+    now = observe_remielle_front(trace, automatic)
+    write_remielle_gauges(
+        automatic,
+        now,
+        0,
+        97,
+        {
+            '自定义-Shift attempted': 1,
+            '自定义-Shift input returned': 1,
+            '自定义-Phoenix requested': 1,
+        },
+        {
+            '自定义-Shift attempted': 9,
+            '自定义-Shift input returned': 7,
+            '自定义-Phoenix requested': 1,
+        },
+    )
+    info = automatic.normal_scene.match_execution(now)
+    assert info is None or 'Request Phoenix again after a stalled Shift' not in info.expr_display
+
+
+def test_basic_fallback_matches_when_no_rotation_rule_applies(
+    replay: tuple[Trace, Pipe], automatic: AutoBattleOperator,
+) -> None:
+    trace, _pipe = replay
+    now = observe_remielle_front(trace, automatic)
+    write_remielle_gauges(automatic, now, 0, 50)
+    assert_normal_match(automatic, now, 'Basic attack while nothing else applies')
+
+
+def test_basic_fallback_waits_while_shift_is_active(
+    replay: tuple[Trace, Pipe], automatic: AutoBattleOperator,
+) -> None:
+    trace, _pipe = replay
+    now = observe_remielle_front(trace, automatic)
+    write_remielle_gauges(
+        automatic, now, 0, 50, {'自定义-Shift attempted': 1}, {'自定义-Shift attempted': 0.2},
+    )
+    info = automatic.normal_scene.match_execution(now)
+    assert info is None or 'Basic attack while nothing else applies' not in info.expr_display
+
+
+def write_remielle_team(op: AutoBattleOperator, now: float) -> None:
+    write_states(op, now, {
+        '前台-蕾米埃尔': 1,
+        '后台-1-菲欧妮': 1,
+        '后台-2-维琳娜': 1,
+    })
+
+
+def test_run_a_spend_deadlock_recovers_within_five_seconds(
+    replay: tuple[Trace, Pipe], automatic: AutoBattleOperator,
+) -> None:
+    trace, _pipe = replay
+    frame(trace, 0)
+    start = time.time()
+    automatic.state_record_service.batch_update_states([
+        StateRecord('自定义-Spend attempted', start),
+    ])
+    retry_at = start + 4.1
+    write_remielle_team(automatic, retry_at)
+    write_remielle_gauges(automatic, retry_at, 3, 0)
+    assert_normal_match(automatic, retry_at, 'Retry a spend that left Voidflare')
+    assert retry_at - start < 5
+    automatic.state_record_service.batch_update_states([
+        StateRecord('自定义-Spend attempted', 0, is_clear=True),
+    ])
+    assert_normal_match(automatic, retry_at, 'Spend observed Voidflare')
+
+
+def test_run_b_shift_assist_matches_within_one_second(
+    replay: tuple[Trace, Pipe], automatic: AutoBattleOperator,
+) -> None:
+    trace, _pipe = replay
+    frame(trace, 0)
+    shift_returned_at = time.time()
+    checked_at = shift_returned_at + 0.2
+    write_states(
+        automatic,
+        checked_at,
+        {
+            ASSIST: 1,
+            '快速支援-菲欧妮': 1,
+            '自定义-Shift attempted': 1,
+            '自定义-Shift input returned': 1,
+        },
+        {'自定义-Shift attempted': 2.2, '自定义-Shift input returned': 0.2},
+    )
+    assert_assist_match(automatic, checked_at, 'Accept Phoenix assist after Shift')
+    assert checked_at - shift_returned_at < 1
+
+
+def test_button_input_trace_records_dodge_cue_write_and_ack(
+    replay: tuple[Trace, Pipe], automatic: AutoBattleOperator,
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    trace, pipe = replay
+    monkeypatch.setenv('OD_PLAYCOVER_TRACE', '1')
+    service = trace.battle.state_record_service
+    cue_at = time.time() - 0.05
+    cue = StateRecord(DODGE_YELLOW, cue_at)
+    service._update_state_recorder(cue)
+    automatic.is_running = True
+    try:
+        automatic._trigger_scene(DODGE_YELLOW, _QueuedTrigger(automatic._run_stop, cue, False))
+        deadline = time.monotonic() + 2
+        while 'click 1 100' not in pipe.writes and time.monotonic() < deadline:
+            time.sleep(0.005)
+    finally:
+        automatic.stop_running()
+    assert pipe.writes == ['click 1 100']
+    messages = [message for message in caplog.messages if message.startswith('PlayCover trace button_input ')]
+    assert len(messages) == 1
+    message = messages[0]
+    assert "action='按键-闪避'" in message
+    assert 'acknowledged=True' in message
+    assert "outcome='acknowledged'" in message
+    assert f"cue_state='{DODGE_YELLOW}'" in message
+    assert f'cue_recorded_at={cue_at}' in message
+    assert 'submitted_at=None' not in message
+
+
+def test_button_input_trace_records_ultimate_write_and_ack(
+    replay: tuple[Trace, Pipe], monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    trace, pipe = replay
+    monkeypatch.setenv('OD_PLAYCOVER_TRACE', '1')
+    trace.battle.atomic_op_factory.get_atomic_op(
+        OperationDef({'op_name': Battle.BTN_ULTIMATE.value}), team_names=TEAM,
+    ).execute()
+    assert pipe.writes == ['click 1 100']
+    messages = [message for message in caplog.messages if message.startswith('PlayCover trace button_input ')]
+    assert len(messages) == 1
+    message = messages[0]
+    assert "action='按键-终结技'" in message
+    assert 'acknowledged=True' in message
+    assert "outcome='acknowledged'" in message
+    assert 'submitted_at=None' not in message
+    assert 'cue_state=' not in message
+
+
+def test_dodge_rejected_trace_lists_guards_once_per_second(
+    replay: tuple[Trace, Pipe], automatic: AutoBattleOperator,
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    trace, pipe = replay
+    monkeypatch.setenv('OD_PLAYCOVER_TRACE', '1')
+    service = trace.battle.state_record_service
+    cue_at = time.time() - 0.05
+    service.batch_update_states([
+        StateRecord(DODGE_YELLOW, cue_at),
+        StateRecord(HOLD_IN_PROGRESS, cue_at),
+    ])
+    automatic.is_running = True
+    try:
+        automatic._trigger_scene(DODGE_YELLOW)
+        automatic._trigger_scene(DODGE_YELLOW)
+    finally:
+        automatic.stop_running()
+    assert pipe.writes == []
+    messages = [message for message in caplog.messages if message.startswith('PlayCover trace dodge_rejected ')]
+    assert len(messages) == 1
+    message = messages[0]
+    assert f"trigger='{DODGE_YELLOW}'" in message
+    assert f'cue_recorded_at={cue_at}' in message
+    assert "'hold_marker_active': True" in message
+    assert "'fan_window_active': False" in message
+    assert "'phoenix_requested_active': False" in message
+    assert "'velina_requested_active': False" in message
+    assert "'remielle_requested_active': False" in message
+    assert "'chain_prompt_active': False" in message
+    assert "'assist_prompt_active': False" in message
+    assert "'cue_age_ok': True" in message

@@ -14,6 +14,7 @@ from one_dragon.base.conditional_operation.operator import (
     ConditionalOperator,
     _QueuedTrigger,
 )
+from one_dragon.base.conditional_operation.state_recorder import StateRecord
 from one_dragon.utils import thread_utils
 from one_dragon.utils.i18_utils import gt
 from one_dragon.utils.log_utils import log
@@ -48,6 +49,12 @@ _REMIELLE_RECOVERY_BRANCHES = frozenset((
     'Recover one Phoenix handoff after missed Chain',
 ))
 _prompt_rule_miss: ContextVar[list[PromptTiming] | None] = ContextVar('prompt_rule_miss', default=None)
+
+# Keep these literals aligned with YoloStateEventEnum without importing its audio runtime.
+_DODGE_TRIGGERS = frozenset(('闪避识别-黄光', '闪避识别-红光'))
+_DODGE_MISS_TRACE_INTERVAL: float = 1.0
+_dodge_rule_miss: ContextVar[list[tuple[Scene, float]] | None] = ContextVar('dodge_rule_miss', default=None)
+_dodge_trigger_record: ContextVar[StateRecord | None] = ContextVar('dodge_trigger_record', default=None)
 
 
 class AutoBattleOperator(ConditionalOperator):
@@ -98,6 +105,7 @@ class AutoBattleOperator(ConditionalOperator):
 
         self.ctx: AutoBattleContext = ctx
         self._last_prompt_miss_trace: dict[str, float] = {}
+        self._last_dodge_miss_trace: dict[str, float] = {}
         self._velina_match_trace: tuple[ExecutionInfo, dict[str, object]] | None = None
 
         # 自动周期
@@ -172,6 +180,20 @@ class AutoBattleOperator(ConditionalOperator):
     def _start_task(
         self, info: ExecutionInfo, scene_id: int, trigger_time: float,
     ) -> Future[bool]:
+        if info.trigger in _DODGE_TRIGGERS:
+            cue_record = _dodge_trigger_record.get()
+            cue_recorded_at = (
+                cue_record.trigger_time
+                if cue_record is not None and cue_record.state_name == info.trigger else None
+            )
+            if cue_recorded_at is None:
+                recorder = self.state_record_service.get_state_recorder(info.trigger)
+                if recorder is not None and recorder.last_record_time > 0:
+                    cue_recorded_at = recorder.last_record_time
+            for operation in info.op_list:
+                if isinstance(operation, AtomicBtnCommon) and operation.op_name == BattleStateEnum.BTN_DODGE.value:
+                    operation.trace_cue_name = info.trigger
+                    operation.trace_cue_recorded_at = cue_recorded_at
         match_trace, self._velina_match_trace = self._velina_match_trace, None
         if playcover_trace_enabled() and getattr(self.ctx.ctx, 'is_playcover_touch_ui', False) is True:
             observation = match_trace[1] if match_trace is not None and match_trace[0] is info else None
@@ -213,6 +235,9 @@ class AutoBattleOperator(ConditionalOperator):
             if trace_due or trace_velina_match or recovery_due else None
         )
         info, stable_miss = super()._match_scene(scene, now)
+        dodge_misses = _dodge_rule_miss.get()
+        if dodge_misses is not None and info is None and stable_miss:
+            dodge_misses.append((scene, now))
         if info is not None and trace_velina_match and 'Velina' in info.state_list:
             observation = self.ctx.state_record_service.trace_velina_observation(version, now)
             self._velina_match_trace = (info, observation)
@@ -271,6 +296,29 @@ class AutoBattleOperator(ConditionalOperator):
         )
 
     def _trigger_scene(self, state_name: str, run_stop: Event | _QueuedTrigger | None = None) -> None:
+        trace_dodge = (
+            state_name in _DODGE_TRIGGERS and playcover_trace_enabled()
+            and getattr(self.ctx.ctx, 'is_playcover_touch_ui', False) is True
+        )
+        cue_record = (
+            run_stop.record
+            if trace_dodge and isinstance(run_stop, _QueuedTrigger) else None
+        )
+        dodge_misses: list[tuple[Scene, float]] | None = [] if trace_dodge else None
+        record_token = _dodge_trigger_record.set(cue_record)
+        miss_token = _dodge_rule_miss.set(dodge_misses)
+        try:
+            self._trigger_scene_with_prompt_trace(state_name, run_stop)
+        finally:
+            _dodge_rule_miss.reset(miss_token)
+            _dodge_trigger_record.reset(record_token)
+        if dodge_misses:
+            scene, checked_at = dodge_misses[0]
+            self._trace_dodge_rejected(scene, checked_at, state_name, cue_record)
+
+    def _trigger_scene_with_prompt_trace(
+        self, state_name: str, run_stop: Event | _QueuedTrigger | None = None,
+    ) -> None:
         if (state_name not in _PROMPT_TRIGGERS or not self.has_targeted_prompts
                 or not getattr(self.ctx.ctx, 'is_playcover_touch_ui', False) or not playcover_trace_enabled()):
             super()._trigger_scene(state_name, run_stop)
@@ -292,6 +340,58 @@ class AutoBattleOperator(ConditionalOperator):
                     trigger_captured_at=run_stop.record.trigger_time if isinstance(run_stop, _QueuedTrigger) else None,
                     **timing.fields(),
                 )
+
+    def _trace_dodge_rejected(
+        self, scene: Scene, checked_at: float, state_name: str, cue_record: StateRecord | None,
+    ) -> None:
+        if checked_at - self._last_dodge_miss_trace.get(state_name, 0) < _DODGE_MISS_TRACE_INTERVAL:
+            return
+        handler = next(
+            (entry for entry in scene.handlers if entry.display_name == 'Dodge attack flash outside holds'), None,
+        )
+        if handler is None:
+            return
+        self._last_dodge_miss_trace[state_name] = checked_at
+        service = self.state_record_service
+
+        def activity(name: str, max_age: float) -> tuple[bool, int | None]:
+            recorder = service.get_state_recorder(name)
+            recorded_at = recorder.last_record_time if recorder is not None else 0
+            if recorded_at <= 0:
+                return False, None
+            age = checked_at - recorded_at
+            return 0 <= age <= max_age, round(age * 1000)
+
+        terms = (
+            ('hold_marker_active', '自定义-Hold in progress', 3),
+            ('fan_window_active', '自定义-Fan input returned', 3),
+            ('phoenix_requested_active', '自定义-Phoenix requested', 1.5),
+            ('velina_requested_active', '自定义-Velina requested', 1.5),
+            ('remielle_requested_active', '自定义-Remielle requested', 1.5),
+            ('chain_prompt_active', BattleStateEnum.STATUS_CHAIN_READY.value, 0.45),
+            ('assist_prompt_active', BattleStateEnum.STATUS_QUICK_ASSIST_READY.value, 0.45),
+        )
+        guards: dict[str, bool] = {}
+        ages: dict[str, int | None] = {}
+        for label, name, max_age in terms:
+            guards[label], ages[name] = activity(name, max_age)
+
+        cue_recorded_at = (
+            cue_record.trigger_time
+            if cue_record is not None and cue_record.state_name == state_name else None
+        )
+        if cue_recorded_at is None:
+            recorder = service.get_state_recorder(state_name)
+            if recorder is not None and recorder.last_record_time > 0:
+                cue_recorded_at = recorder.last_record_time
+        cue_age = None if cue_recorded_at is None else checked_at - cue_recorded_at
+        guards['cue_age_ok'] = cue_age is not None and 0 <= cue_age <= 0.3
+        trace_playcover(
+            'dodge_rejected', checked_at=checked_at, trigger=state_name,
+            cue_recorded_at=cue_recorded_at,
+            cue_age_ms=None if cue_age is None else round(cue_age * 1000),
+            guards=guards, states_age_ms=ages,
+        )
 
     def _trace_velina_miss(
         self, scene: Scene, now: float, stable_miss: bool, version: int | None,

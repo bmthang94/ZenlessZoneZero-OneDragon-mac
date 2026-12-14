@@ -105,6 +105,17 @@ def _assist_scene() -> dict[str, Any]:
                 ),
                 'operations': [{'op_name': PromptAction.ASSIST.value, 'prompt_agent': REMIELLE}],
             },
+            {
+                'debug_name': 'Accept Phoenix assist after Shift',
+                'states': (
+                    f'{common} & [快速支援-{PHOENIX}, 0, 0.45] & [前台-{REMIELLE}, 0, 0.45]'
+                    ' & [自定义-Shift attempted, 0, 999999] & [自定义-Shift input returned, 0, 999999]'
+                ),
+                'operations': [
+                    _flag('自定义-Phoenix requested'),
+                    {'op_name': PromptAction.ASSIST.value, 'prompt_agent': PHOENIX},
+                ],
+            },
         ],
     }
 
@@ -160,6 +171,18 @@ def derive_automatic_rotation(guide: dict[str, Any]) -> dict[str, Any]:
             ' & ![按键可用-快速支援, 0, 0.45]'
         ),
         'operations': [_flag(shift_retry), *deepcopy(shift['operations'])],
+    })
+    spend = _find(remielle, 'Spend observed Voidflare')
+    remielle.insert(remielle.index(spend) + 1, {
+        'debug_name': 'Retry a spend that left Voidflare',
+        'states': (
+            '[自定义-Spend attempted, 4, 999999] & ![自定义-Shift attempted, 0, 999999]'
+            ' & [蕾米埃尔-虚曜, 0, 0.45]{1, 3}'
+        ),
+        'operations': [
+            _flag('自定义-Spend attempted', clear=True),
+            {'op_name': '等待秒数', 'seconds': 0.1},
+        ],
     })
     phoenix_retry = '自定义-Phoenix handoff retried'
     request_phoenix = remielle.index(_find(remielle, 'Request Phoenix'))
@@ -333,6 +356,24 @@ def derive_automatic_rotation(guide: dict[str, Any]) -> dict[str, Any]:
             _flag('自定义-Velina Ultimate attempted'),
             {'op_name': Battle.BTN_ULTIMATE.value, 'post_delay': 1.5},
         ],
+    })
+
+    remielle.append({
+        'debug_name': 'Request Phoenix again after a stalled Shift',
+        'states': (
+            '[自定义-Shift attempted, 8, 999999] & [自定义-Shift input returned, 0, 999999]'
+            ' & ![自定义-Phoenix requested, 0, 4] & ![自定义-Manual handoff needed, 0, 999999]'
+            f' & ![{Battle.STATUS_QUICK_ASSIST_READY.value}, 0, 0.45]'
+        ),
+        'operations': [
+            _flag('自定义-Phoenix requested'),
+            {'op_name': Battle.BTN_SWITCH_NEXT.value, 'post_delay': 0.8},
+        ],
+    })
+    remielle.append({
+        'debug_name': 'Basic attack while nothing else applies',
+        'states': '![自定义-Shift attempted, 0, 999999] & ![自定义-Phoenix requested, 0, 999999]',
+        'operations': [{'op_name': Battle.BTN_SWITCH_NORMAL_ATTACK.value, 'post_delay': 0.5}],
     })
 
     # Return from a failed switch to the observed actor after a bounded wait.

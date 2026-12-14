@@ -6,13 +6,16 @@ from collections.abc import Callable
 from copy import copy
 from enum import IntEnum, StrEnum
 from functools import partial
+from time import time as wall_time
 from typing import TYPE_CHECKING, ClassVar
 
 from one_dragon.base.conditional_operation.atomic_op import AtomicOp
 from one_dragon.base.conditional_operation.operation_def import OperationDef
+from one_dragon.base.controller.macos_vhid import MouseClickTrace, observe_mouse_input
 from zzz_od.auto_battle.auto_battle_state import BattleStateEnum
 from zzz_od.controller.button_dispatch import (
     ButtonDispatch,
+    check_dispatch,
     playcover_trace_enabled,
     trace_playcover,
 )
@@ -70,10 +73,18 @@ class AtomicBtnCommon(AtomicOp):
         )
         self._method: Callable[[bool, float | None, bool], bool | None] = None
         self._trace_button: bool = op_name in (
+            BattleStateEnum.BTN_DODGE.value,
             BattleStateEnum.BTN_SWITCH_NORMAL_ATTACK.value,
             BattleStateEnum.BTN_SWITCH_SPECIAL_ATTACK.value,
             BattleStateEnum.BTN_SWITCH_NEXT.value,
+            BattleStateEnum.BTN_ULTIMATE.value,
         )
+        self._trace_button_input: bool = op_name in (
+            BattleStateEnum.BTN_DODGE.value,
+            BattleStateEnum.BTN_ULTIMATE.value,
+        )
+        self.trace_cue_name: str | None = None
+        self.trace_cue_recorded_at: float | None = None
         if op_name == BattleStateEnum.BTN_DODGE.value:
             self._method = self.ctx.dodge
         elif op_name == BattleStateEnum.BTN_SWITCH_NEXT.value:
@@ -154,13 +165,45 @@ class AtomicBtnCommon(AtomicOp):
                     self.op_name, self.press_time, 'press' if self.is_press else 'tap',
                 )
             result = None
-            with self._dispatch.bind():
-                result = self._method(
-                    press=self.is_press,
-                    press_time=self.press_time,
-                    release=self.is_release,
-                )
-                dispatched = True
+            trace_input = (
+                self._trace_button_input and playcover_trace_enabled()
+                and getattr(self.ctx.ctx.controller, 'touch_ui_enabled', False) is True
+            )
+            click_trace = MouseClickTrace() if trace_input else None
+            attempted_at = wall_time() if trace_input else None
+            try:
+                with self._dispatch.bind():
+                    if click_trace is None:
+                        result = self._method(
+                            press=self.is_press,
+                            press_time=self.press_time,
+                            release=self.is_release,
+                        )
+                    else:
+                        with observe_mouse_input(check_dispatch, click_trace=click_trace):
+                            result = self._method(
+                                press=self.is_press,
+                                press_time=self.press_time,
+                                release=self.is_release,
+                            )
+                    dispatched = True
+            finally:
+                if click_trace is not None:
+                    fields = {
+                        'input_id': self._dispatch.trace_id,
+                        'action': self.op_name,
+                        'attempted_at': attempted_at,
+                        'submitted_at': click_trace.write_attempted_at,
+                        'acknowledged': click_trace.outcome == 'acknowledged',
+                        'outcome': click_trace.outcome,
+                        'written_at': click_trace.written_at,
+                        'reply_at': click_trace.reply_at,
+                        'returned_at': wall_time(),
+                    }
+                    if self.trace_cue_name is not None:
+                        fields['cue_state'] = self.trace_cue_name
+                        fields['cue_recorded_at'] = self.trace_cue_recorded_at
+                    trace_playcover('button_input', **fields)
             if (self.is_press or self.after_chain_tap) and result is False:
                 with self._update_lock:
                     if self._status == BtnRunStatus.RUNNING:
