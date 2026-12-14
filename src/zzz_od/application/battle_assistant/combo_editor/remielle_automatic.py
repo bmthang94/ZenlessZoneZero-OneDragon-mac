@@ -151,6 +151,24 @@ def derive_automatic_rotation(guide: dict[str, Any]) -> dict[str, Any]:
     _find(phoenix, 'Observe Phoenix')['operations'][1:1] = [
         _flag(phoenix_retry, clear=True), _flag(shift_retry, clear=True),
     ]
+    first_special = _find(phoenix, 'Try one ready Special')
+    special_button = next(
+        operation for operation in first_special['operations']
+        if operation['op_name'] == Battle.BTN_SWITCH_SPECIAL_ATTACK.value
+    )
+    phoenix.insert(phoenix.index(first_special) + 1, {
+        'debug_name': 'Try a second ready Special',
+        'states': (
+            '[自定义-Phoenix EX attempted, 1, 999999]'
+            ' & ![自定义-Phoenix second EX attempted, 0, 999999]'
+            ' & [菲欧妮-特殊技可用, 0, 0.45] & ![菲欧妮-升变, 0, 0.45]{1, 99}'
+        ),
+        'operations': [
+            _flag('自定义-Phoenix second EX attempted'),
+            _flag('自定义-Ascension attempted', clear=True),
+            deepcopy(special_button),
+        ],
+    })
     # Keep the fan's original duration and require its release before accepting a reverse Assist.
     fan_recovery = '自定义-Fan recovery attempted'
     recovery_unattempted = f'![{fan_recovery}, 0, 999999]'
@@ -166,6 +184,15 @@ def derive_automatic_rotation(guide: dict[str, Any]) -> dict[str, Any]:
         _find(group, name)['operations'][:0] = [
             _flag(flag, clear=True) for flag in (_FAN_RETURN, fan_recovery, velina_rebuilding)
         ]
+    observe_velina_ops = _find(velina, 'Observe Velina')['operations']
+    phoenix_ex_clear = next(
+        operation for operation in observe_velina_ops
+        if operation['op_name'] == '清除状态' and operation['state'] == '自定义-Phoenix EX attempted'
+    )
+    observe_velina_ops.insert(
+        observe_velina_ops.index(phoenix_ex_clear) + 1,
+        _flag('自定义-Phoenix second EX attempted', clear=True),
+    )
 
     # A Chain may interrupt the action before it writes Fan input returned.
     # Phoenix plus two fresh low readings still establishes that the gauge fell.
@@ -253,6 +280,17 @@ def derive_automatic_rotation(guide: dict[str, Any]) -> dict[str, Any]:
         'debug_name': 'Build Velina energy after a missed reverse assist',
         'states': f'{rebuild} & !{fan_attempted} & [维琳娜-风华, 0, 0.45]{{0, 89}} & {no_assist}',
         'operations': [{'op_name': Battle.BTN_SWITCH_NORMAL_ATTACK.value, 'post_delay': 0.5}],
+    })
+    velina.insert(velina.index(_find(velina, 'Observe Velina')) + 1, {
+        'debug_name': 'Velina Ultimate when ready',
+        'states': (
+            f'[{VELINA}-终结技可用, 0, 0.45] & ![自定义-Velina Ultimate attempted, 0, 8]'
+            f' & !{_RECENT_FAN} & {no_assist}'
+        ),
+        'operations': [
+            _flag('自定义-Velina Ultimate attempted'),
+            {'op_name': Battle.BTN_ULTIMATE.value, 'post_delay': 1.5},
+        ],
     })
 
     # Return from a failed switch to the observed actor after a bounded wait.

@@ -1665,3 +1665,206 @@ def test_verified_guide_preserves_openers_and_reopens_automatic_copy(
     finally:
         op.dispose()
     assert GUIDE.read_bytes() == source
+
+
+def write_states(
+    op: AutoBattleOperator,
+    now: float,
+    states: dict[str, int | None],
+    ages: dict[str, float] | None = None,
+) -> None:
+    ages = ages or {}
+    op.state_record_service.batch_update_states([
+        StateRecord(name, now - ages.get(name, 0), value)
+        for name, value in states.items()
+    ])
+
+
+def observe_velina_front(trace: Trace, op: AutoBattleOperator, windbloom: int) -> float:
+    frame(trace, 2)
+    now = time.time()
+    write_states(op, now, {'维琳娜-风华': windbloom})
+    return now
+
+
+def assert_normal_match(op: AutoBattleOperator, now: float, label: str) -> None:
+    info = op.normal_scene.match_execution(now)
+    assert info is not None and label in info.expr_display
+
+
+def test_velina_ultimate_matches_after_observe_velina(
+    replay: tuple[Trace, Pipe], automatic: AutoBattleOperator,
+) -> None:
+    trace, _pipe = replay
+    now = observe_velina_front(trace, automatic, 95)
+    write_states(automatic, now, {'维琳娜-终结技可用': 1})
+    assert_normal_match(automatic, now, 'Velina Ultimate when ready')
+
+
+def test_velina_ultimate_waits_for_recent_fan_return(
+    replay: tuple[Trace, Pipe], automatic: AutoBattleOperator,
+) -> None:
+    trace, _pipe = replay
+    now = observe_velina_front(trace, automatic, 95)
+    write_states(
+        automatic,
+        now,
+        {'维琳娜-终结技可用': 1, '自定义-Fan input returned': 1},
+        {'自定义-Fan input returned': 1},
+    )
+    info = automatic.normal_scene.match_execution(now)
+    assert info is None or 'Velina Ultimate when ready' not in info.expr_display
+
+
+def test_velina_ultimate_is_throttled_and_falls_back_to_fan(
+    replay: tuple[Trace, Pipe], automatic: AutoBattleOperator,
+) -> None:
+    trace, _pipe = replay
+    now = observe_velina_front(trace, automatic, 95)
+    write_states(
+        automatic,
+        now,
+        {'维琳娜-终结技可用': 1, '自定义-Velina Ultimate attempted': 1},
+        {'自定义-Velina Ultimate attempted': 2},
+    )
+    assert_normal_match(automatic, now, 'Eye of the Storm')
+
+
+def test_velina_without_ultimate_keeps_fan_routing(
+    replay: tuple[Trace, Pipe], automatic: AutoBattleOperator,
+) -> None:
+    trace, _pipe = replay
+    now = observe_velina_front(trace, automatic, 95)
+    assert_normal_match(automatic, now, 'Eye of the Storm')
+
+
+def observe_phoenix_front(
+    trace: Trace,
+    op: AutoBattleOperator,
+    first_ex_age: float,
+    second_ex_age: float | None = None,
+) -> float:
+    frame(trace, 1)
+    now = time.time()
+    states: dict[str, int | None] = {
+        '菲欧妮-燔焰': 0,
+        '维琳娜-风华': 0,
+        '菲欧妮-特殊技可用': 1,
+        '自定义-Phoenix observed': 1,
+        '自定义-Phoenix EX attempted': 1,
+    }
+    ages = {'自定义-Phoenix EX attempted': first_ex_age}
+    if second_ex_age is not None:
+        states['自定义-Phoenix second EX attempted'] = 1
+        ages['自定义-Phoenix second EX attempted'] = second_ex_age
+    write_states(op, now, states, ages)
+    return now
+
+
+def test_phoenix_second_special_matches_after_first_input_settles(
+    replay: tuple[Trace, Pipe], automatic: AutoBattleOperator,
+) -> None:
+    trace, _pipe = replay
+    now = observe_phoenix_front(trace, automatic, 1.5)
+    assert_normal_match(automatic, now, 'Try a second ready Special')
+
+
+def test_phoenix_second_special_waits_one_second(
+    replay: tuple[Trace, Pipe], automatic: AutoBattleOperator,
+) -> None:
+    trace, _pipe = replay
+    now = observe_phoenix_front(trace, automatic, 0.3)
+    assert_normal_match(automatic, now, 'Build Pyre with Basic')
+
+
+def test_phoenix_second_special_runs_once(
+    replay: tuple[Trace, Pipe], automatic: AutoBattleOperator,
+) -> None:
+    trace, _pipe = replay
+    now = observe_phoenix_front(trace, automatic, 1.5, second_ex_age=0.5)
+    assert_normal_match(automatic, now, 'Build Pyre with Basic')
+
+
+@pytest.mark.skipif(not GUIDE.is_file(), reason='The verified player Guide is local.')
+def test_generated_rotation_preserves_existing_order_and_reset_flags() -> None:
+    source = GUIDE.read_bytes()
+    assert hashlib.sha256(source).hexdigest() == GUIDE_SHA256
+    generated = derive_automatic_rotation(yaml.safe_load(source))
+    validate_touch_preset(generated)
+    baseline = {
+        'Remielle': [
+            'Settle after entry',
+            'Reconsider a contradicted shift once',
+            'Reuse stored pips before spending',
+            'Spend observed Voidflare',
+            'Check Empty pips',
+            'Shift after refill',
+            'Retry one interrupted Shift after Chain',
+            'Discard Empty pips',
+            'Request Phoenix',
+            'Recover one Phoenix handoff after missed Chain',
+            'Retry one missed Phoenix handoff from fresh Remielle',
+            'Pause after a second contradiction',
+        ],
+        'Phoenix': [
+            'Observe Phoenix',
+            'Check Reserve Windbloom drop',
+            'Confirm Phoenix return after fan',
+            'Discard Reserve Windbloom drop',
+            'Return to Velina after an interrupted fan without gauge spend',
+            'Check Low Pyre',
+            'Rearm after Pyre falls',
+            'Discard Low Pyre',
+            'Delayed Basic on fresh Phoenix',
+            'Ultimate before Basic',
+            'Purifying Flame with recent anomaly',
+            'Request Velina for return window',
+            'Check Reserve depletion',
+            'Request Velina after depletion',
+            'Discard Reserve depletion',
+            'Request Velina for setup',
+            'Try one Ascension',
+            'Try one ready Special',
+            'Build Pyre with Basic',
+        ],
+        'Velina': [
+            'Observe Velina',
+            'Recover via eligible Remielle after the fan',
+            'Retry one missed Remielle recovery after the fan',
+            'Rearm Velina after a missed reverse assist',
+            'Request Remielle on observed stock',
+            'Check Entry depletion',
+            'Request Remielle after depletion',
+            'Discard Entry depletion',
+            'Check Low Windbloom',
+            'Rearm after Windbloom falls',
+            'Discard Low Windbloom',
+            'Eye of the Storm',
+            'Build first Windbloom stage',
+            'Build second Windbloom stage',
+            'Build Velina energy after a missed reverse assist',
+        ],
+    }
+    handlers = {
+        parent['debug_name']: parent['sub_handlers']
+        for parent in generated['scenes'][0]['handlers']
+    }
+    for parent, expected in baseline.items():
+        names = [handler['debug_name'] for handler in handlers[parent]]
+        assert [name for name in names if name in expected] == expected
+
+    phoenix_names = [handler['debug_name'] for handler in handlers['Phoenix']]
+    assert phoenix_names.index('Try a second ready Special') == phoenix_names.index('Try one ready Special') + 1
+    second_special = handlers['Phoenix'][phoenix_names.index('Try a second ready Special')]
+    assert {
+        'op_name': '清除状态',
+        'state': '自定义-Ascension attempted',
+    } in second_special['operations']
+
+    velina_names = [handler['debug_name'] for handler in handlers['Velina']]
+    assert velina_names.index('Velina Ultimate when ready') == velina_names.index('Observe Velina') + 1
+    observe_velina = handlers['Velina'][velina_names.index('Observe Velina')]
+    assert {
+        'op_name': '清除状态',
+        'state': '自定义-Phoenix second EX attempted',
+    } in observe_velina['operations']
