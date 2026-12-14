@@ -19,7 +19,7 @@ from test_combo_switch_confirmation import (
     unchanged,
 )
 from test_combo_switch_confirmation import trace as trace
-from test_combo_touch import ASSIST, BASIC, NEXT, PROMPT, SWITCH, TEAM, Trace
+from test_combo_touch import ASSIST, BASIC, NEXT, PROMPT, SPECIAL, SWITCH, TEAM, Trace
 from test_combo_touch_cancel import TARGET, Gate, prepare_mouse
 
 from one_dragon.base.conditional_operation.operation_def import OperationDef
@@ -227,6 +227,32 @@ def test_unacknowledged_write_does_not_commit_the_switch(
     assert op.normal_scene.match_execution(time.time()) is None
 
 
+def test_move_acknowledgements_do_not_confirm_special_tap(
+    trace: Trace, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    monkeypatch.setenv('OD_PLAYCOVER_TRACE', '1')
+    pipe = Pipe(trace, monkeypatch)
+    monkeypatch.setattr(pipe.mouse, 'nudge_cursor', lambda: MacVirtualHIDMouse.nudge_cursor(pipe.mouse))
+    replies = iter(('OK', 'OK'))
+
+    def read_ack(timeout: float) -> str:
+        if pipe.writes[-1].startswith('click '):
+            raise TimeoutError('injected missing click acknowledgement')
+        return next(replies)
+
+    monkeypatch.setattr(pipe.mouse, '_read_line', read_ack)
+    tap = trace.battle.atomic_op_factory.get_atomic_op(OperationDef({'op_name': SPECIAL}))
+    assert OperationExecutor([tap], time.time()).run_async().result(timeout=3)
+    assert pipe.writes == ['move -1 0', 'move 1 0', 'click 1 100']
+    assert next(replies, None) is None
+    assert trace.battle.state_record_service.latest_trace_record(SPECIAL) is None
+    events = caplog.messages
+    request, = (event for event in events if event.startswith('PlayCover trace input_request '))
+    result, = (event for event in events if event.startswith('PlayCover trace special_tap_result '))
+    assert request.split()[3] == result.split()[3]
+    assert "outcome='ack_timeout'" in result and 'reply_at=None' in result
+
+
 @pytest.mark.parametrize('hold', [False, True])
 def test_cancel_while_waiting_for_the_command_lock(
     trace: Trace,
@@ -377,7 +403,7 @@ def test_playcover_trace_records_real_matches_hud_and_timed_holds(
     assert "front='velina'" in hud[2] and 'voidflare=None windbloom=95' in hud[2]
     assert "reserves=('velina', 'remielle')" in hud[1]
     rules = [line for line in messages if line.startswith('PlayCover trace rule_matched ')]
-    assert len(rules) == 1 and 'age_ms=' in rules[0] and 'operations=' in rules[0]
+    assert len(rules) == 1 and 'display_hud=' in rules[0] and 'operations=' in rules[0]
 
     requests = [line for line in messages if line.startswith('PlayCover trace input_request ')
                 and "mode='press'" in line]

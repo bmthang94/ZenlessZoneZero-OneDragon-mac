@@ -116,6 +116,41 @@ class _BattleRecords(AutoBattleStateRecordService):
                 return None
             return record
 
+    def trace_velina_observation(self, version: int | None, matched_at: float) -> dict[str, object]:
+        """Read only the detector publication bracketed by the matching calls."""
+        names = {'front': '前台-维琳娜', 'windbloom': '维琳娜-风华', 'special': '维琳娜-特殊技可用'}
+        recorders = {key: self.get_state_recorder(name) for key, name in names.items()}
+        with self._write_lock:
+            if (not version or version != self._observation_version or self._publishing or self._incomplete):
+                return {'status': 'unverified', 'reason': 'observation_changed_or_unavailable'}
+            states = {}
+            for key, name in names.items():
+                entry = self._last_records.get(name)
+                recorder = recorders[key]
+                if entry is None or recorder is None:
+                    continue
+                record, write_version = entry
+                captured_at = record.trigger_time
+                # Completion increments the version after the batch's writes.
+                if (write_version != version - 1 or captured_at != self._front_time
+                        or captured_at <= 0 or captured_at < self.started_at):
+                    continue
+                if record.is_clear:
+                    if key != 'special' or recorder.last_record_time > 0:
+                        continue
+                    value = False
+                else:
+                    if recorder.last_record_time != captured_at:
+                        continue
+                    value = 'velina' if key == 'front' else True if key == 'special' else recorder.last_value
+                states[key] = {
+                    'value': value, 'captured_at': captured_at, 'age_ms': round((matched_at - captured_at) * 1000),
+                }
+            return {
+                'status': 'verified' if len(states) == len(names) else 'partial',
+                'version': version, 'states': states,
+            }
+
 
 def _cleanup(*actions: Callable[[], None]) -> None:
     """Attempt each cleanup once and report every failure in order."""

@@ -42,6 +42,16 @@ class MouseCursorTrace:
 
 
 @dataclass
+class MouseClickTrace:
+    """Record the click command itself, independently of pointer movement."""
+
+    outcome: str = 'prewrite_rejected'
+    write_attempted_at: float | None = None
+    written_at: float | None = None
+    reply_at: float | None = None
+
+
+@dataclass
 class MouseSubmission:
     """One synchronous input, scoped to the caller even when the device is shared."""
 
@@ -50,6 +60,7 @@ class MouseSubmission:
     prepare: Callable[[], None] | None = None
     unconfirmed_press_mouse: MacVirtualHIDMouse | None = None
     cursor_trace: MouseCursorTrace | None = None
+    click_trace: MouseClickTrace | None = None
 
 
 _submission: ContextVar[MouseSubmission | None] = ContextVar('mouse_submission', default=None)
@@ -59,8 +70,9 @@ _submission: ContextVar[MouseSubmission | None] = ContextVar('mouse_submission',
 def observe_mouse_input(
     check: Callable[[], object], *, prepare: Callable[[], None] | None = None,
     cursor_trace: MouseCursorTrace | None = None,
+    click_trace: MouseClickTrace | None = None,
 ) -> Iterator[MouseSubmission]:
-    submission = MouseSubmission(check, prepare=prepare, cursor_trace=cursor_trace)
+    submission = MouseSubmission(check, prepare=prepare, cursor_trace=cursor_trace, click_trace=click_trace)
     token = _submission.set(submission)
     try:
         yield submission
@@ -343,6 +355,7 @@ class MacVirtualHIDMouse:
 
         submission = _submission.get() if command in ('click', 'press') else None
         trace = submission.cursor_trace if submission is not None else None
+        click_trace = submission.click_trace if submission is not None and command == 'click' else None
         if trace is not None:
             trace.mark('waiting_for_hid')
         with self._lock:
@@ -362,12 +375,31 @@ class MacVirtualHIDMouse:
                 submission.unconfirmed_press_mouse = self if command == 'press' else None
             if trace is not None:
                 trace.mark('write_attempt')
+            if click_trace is not None:
+                click_trace.outcome = 'write_failed'
+                click_trace.write_attempted_at = submitted_at
             self._process.stdin.write(
                 f'{command} {button_id} {duration_ms}\n'
             )
             self._process.stdin.flush()
+            if click_trace is not None:
+                click_trace.written_at = time.time()
+                click_trace.outcome = 'ack_unavailable'
             timeout = max(self.RESPONSE_TIMEOUT, duration_ms / 1000 + 5)
-            response = self._read_line(timeout)
+            try:
+                response = self._read_line(timeout)
+            except TimeoutError:
+                if click_trace is not None:
+                    click_trace.outcome = 'ack_timeout'
+                raise
+            if click_trace is not None:
+                click_trace.reply_at = time.time()
+                if response == 'OK':
+                    click_trace.outcome = 'acknowledged'
+                elif response.startswith('ERROR '):
+                    click_trace.outcome = 'helper_error'
+                else:
+                    click_trace.outcome = 'unexpected_reply'
             if submission is not None and (response == 'OK' or response.startswith('ERROR ')):
                 submission.unconfirmed_press_mouse = None
             if response != 'OK':

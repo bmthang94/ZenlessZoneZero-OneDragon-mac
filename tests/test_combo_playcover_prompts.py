@@ -11,6 +11,7 @@ from pathlib import Path
 from threading import Event, Lock, current_thread
 from threading import enumerate as threads
 from types import SimpleNamespace
+from typing import TYPE_CHECKING
 
 import cv2
 import numpy as np
@@ -63,6 +64,10 @@ from zzz_od.auto_battle.playcover_prompts import (
 )
 from zzz_od.controller import zzz_pc_controller
 from zzz_od.game_data.agent import AgentEnum
+
+if TYPE_CHECKING:
+    from one_dragon.base.conditional_operation.execution_info import ExecutionInfo
+    from one_dragon.base.conditional_operation.scene import Scene
 
 SOURCE = Path(__file__).resolve().parents[1]
 GUIDE = SOURCE / 'config/auto_battle' / f'{GUIDE_NAME}.yml'
@@ -884,6 +889,119 @@ def automatic(replay: tuple[Trace, Pipe], request: pytest.FixtureRequest) -> Aut
     operator.init()
     request.addfinalizer(operator.dispose)
     return operator
+
+
+@pytest.mark.parametrize('trace_enabled', [False, True])
+@pytest.mark.parametrize(('case', 'outcome', 'writes'), [
+    ('ok', 'acknowledged', 1),
+    ('helper_error', 'helper_error', 1),
+    ('lost_ack', 'ack_timeout', 1),
+    ('write_error', 'write_failed', 0),
+    ('no_stdin', 'prewrite_rejected', 0),
+    ('bad_position', 'prewrite_rejected', 0),
+    ('held', 'prewrite_rejected', 0),
+    ('stop', 'prewrite_rejected', 0),
+    ('observation_replaced', 'acknowledged', 1),
+])
+def test_velina_ex_match_and_click_evidence(
+    replay: tuple[Trace, Pipe], automatic: AutoBattleOperator, monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture, trace_enabled: bool, case: str, outcome: str, writes: int,
+) -> None:
+    trace, pipe = replay
+    battle = trace.battle
+    context, service = battle.agent_context, battle.state_record_service
+    monkeypatch.setenv('OD_PLAYCOVER_TRACE', '1' if trace_enabled else '0')
+    now = time.time()
+
+    def observe(slot: int, stamp: float, windbloom: int, *, display: bool = False) -> None:
+        agents = [(AGENTS[name], None) for name in TEAM[slot:] + TEAM[:slot]]
+        assert context.team_info.update_agent_list(agents, [0] * 3, [1, 0, 0], [0] * 3, stamp)
+        readings = context._get_agent_state_records(stamp) + [StateRecord('维琳娜-风华', stamp, windbloom)]
+        service.batch_update_states(readings)
+        if display:
+            context._record_trace_hud(agents, readings, stamp, None)
+
+    observe(1, now - 1.703, 0, display=trace_enabled)
+    captured_at = now - .207
+    observe(2, captured_at, 0)
+    if case == 'observation_replaced':
+        original_match = conditional_operator.ConditionalOperator._match_scene
+
+        def replace_after_match(
+            operator: AutoBattleOperator, scene: Scene, stamp: float,
+        ) -> tuple[ExecutionInfo | None, bool]:
+            result = original_match(operator, scene, stamp)
+            if result[0] is not None:
+                observe(2, now - .05, 46)
+            return result
+
+        monkeypatch.setattr(conditional_operator.ConditionalOperator, '_match_scene', replace_after_match)
+
+    if case == 'helper_error':
+        pipe.response = 'ERROR injected rejection'
+    elif case == 'lost_ack':
+        pipe.response = 'timeout'
+    elif case == 'write_error':
+        def reject_write(line: str) -> None:
+            raise BrokenPipeError('injected write error')
+
+        monkeypatch.setattr(pipe, 'write', reject_write)
+    elif case == 'no_stdin':
+        pipe.mouse._process.stdin = None
+    elif case == 'bad_position':
+        monkeypatch.setattr(trace.controller.game_win, 'game2win_pos', lambda _: None)
+    elif case == 'held':
+        monkeypatch.setattr(trace.controller, '_touch_held', True)
+
+    # Fix only the display clock so the two observation ages are reproducible.
+    monkeypatch.setattr(auto_battle_operator, 'time', SimpleNamespace(time=lambda: now))
+    entered = pipe.block_command(monkeypatch) if case == 'stop' else None
+    with automatic._task_lock:
+        info, stable_miss = automatic._match_scene(automatic.normal_scene, now)
+        assert info is not None and not stable_miss and 'Build first Windbloom stage' in info.expr_display
+        if entered is not None:
+            pipe.mouse._lock.acquire()
+        execution = automatic._start_task(info, id(automatic.normal_scene), now)
+    if entered is not None:
+        try:
+            assert entered.wait(2)
+            worker = automatic.running_executor._worker
+            automatic.stop_running()
+        finally:
+            pipe.mouse._lock.release()
+        worker.result(timeout=3)
+    assert execution.result(timeout=3) is (case != 'stop')
+    assert pipe.writes == ['click 1 100'] * writes
+    attack = service.get_state_recorder('按键-特殊攻击')
+    assert (attack.last_record_time > 0) is (outcome == 'acknowledged')
+    assert service.get_state_recorder('自定义-First EX attempted').last_record_time > 0
+    if case != 'observation_replaced':
+        observe(2, time.time(), 0)
+        assert automatic.normal_scene.match_execution(time.time()) is None
+    assert not battle._playcover_prompts.consumed and battle._playcover_prompts.pending is None
+
+    messages = [message for message in caplog.messages if message.startswith('PlayCover trace ')]
+    if not trace_enabled:
+        assert messages == []
+        return
+    rule, = (message for message in messages if message.startswith('PlayCover trace rule_matched '))
+    assert f"display_hud={{'captured_at': {now - 1.703}, 'age_ms': 1703, 'front': 'phoenix'" in rule
+    if case == 'observation_replaced':
+        assert "match_observation={'status': 'unverified'" in rule
+        assert "'age_ms': 207" not in rule
+    else:
+        assert "match_observation={'status': 'verified', 'version': 2" in rule
+        for name, value in (('front', "'velina'"), ('windbloom', '0'), ('special', 'True')):
+            assert f"'{name}': {{'value': {value}, 'captured_at': {captured_at}, 'age_ms': 207}}" in rule
+    request, = (message for message in messages if message.startswith('PlayCover trace input_request '))
+    result, = (message for message in messages if message.startswith('PlayCover trace special_tap_result '))
+    assert request.split()[3] == result.split()[3]
+    assert f"outcome='{outcome}'" in result
+    assert ('write_attempted_at=None' in result) is (outcome == 'prewrite_rejected')
+    assert ('written_at=None' in result) is (not writes)
+    assert ('reply_at=None' in result) is (outcome not in ('acknowledged', 'helper_error'))
+    if case == 'stop':
+        assert any('input_cancelled' in message and request.split()[3] in message for message in messages)
 
 
 @pytest.mark.parametrize(('gap', 'offer_age'), [(0.157534, 0.324884), (0.190758, 0.354581)])

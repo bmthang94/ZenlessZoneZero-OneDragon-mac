@@ -11,7 +11,7 @@ from weakref import ref
 import pyautogui
 from cv2.typing import MatLike
 
-from one_dragon.base.controller.macos_vhid import observe_mouse_input
+from one_dragon.base.controller.macos_vhid import MouseClickTrace, observe_mouse_input
 from one_dragon.base.controller.pc_button.keyboard_mouse_controller import (
     KeyboardMouseController,
 )
@@ -24,6 +24,7 @@ from zzz_od.controller.button_dispatch import (
     ButtonDispatch,
     check_dispatch,
     check_release,
+    current_input_trace_id,
     playcover_trace_enabled,
     trace_playcover,
 )
@@ -455,8 +456,31 @@ class ZPcController(PcControllerBase):
     def special_attack(self, press: bool = False, press_time: float | None = None, release: bool = False) -> bool | None:
         """特殊攻击"""
         if self.touch_ui_enabled:
-            return self._touch_attack('special_attack', self.TOUCH_BUTTON_POS['special_attack'], press, press_time, release)
+            point = self.TOUCH_BUTTON_POS['special_attack']
+            if not press and not release:
+                return self._touch_special_tap(point)
+            return self._touch_attack('special_attack', point, press, press_time, release)
         self._action_btn(self.action_keys['special_attack'], press, press_time, release)
+
+    def _touch_special_tap(self, point: Point) -> bool:
+        input_id = current_input_trace_id()
+        click_trace = MouseClickTrace() if input_id is not None else None
+        try:
+            with self._touch_lock:
+                check_dispatch()
+                if self._touch_held:
+                    return False
+                if click_trace is None:
+                    return self.click(point, press_time=0.1, pc_alt=False)
+                with observe_mouse_input(check_dispatch, click_trace=click_trace):
+                    return self.click(point, press_time=0.1, pc_alt=False)
+        finally:
+            if click_trace is not None:
+                trace_playcover(
+                    'special_tap_result', input_id=input_id, outcome=click_trace.outcome,
+                    write_attempted_at=click_trace.write_attempted_at, written_at=click_trace.written_at,
+                    reply_at=click_trace.reply_at, returned_at=time.time(),
+                )
 
     def ultimate(self, press: bool = False, press_time: float | None = None, release: bool = False) -> None:
         """终结技"""

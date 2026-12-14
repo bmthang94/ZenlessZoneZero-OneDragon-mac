@@ -98,6 +98,7 @@ class AutoBattleOperator(ConditionalOperator):
 
         self.ctx: AutoBattleContext = ctx
         self._last_prompt_miss_trace: dict[str, float] = {}
+        self._velina_match_trace: tuple[ExecutionInfo, dict[str, object]] | None = None
 
         # 自动周期
         self.last_lock_time: float = 0  # 上一次锁定的时间
@@ -171,16 +172,20 @@ class AutoBattleOperator(ConditionalOperator):
     def _start_task(
         self, info: ExecutionInfo, scene_id: int, trigger_time: float,
     ) -> Future[bool]:
+        match_trace, self._velina_match_trace = self._velina_match_trace, None
         if playcover_trace_enabled() and getattr(self.ctx.ctx, 'is_playcover_touch_ui', False) is True:
+            observation = match_trace[1] if match_trace is not None and match_trace[0] is info else None
             trace_playcover(
                 'rule_matched', matched_at=trigger_time, trigger=info.trigger or 'routine',
                 rule=info.expr_display[:360],
                 operations=tuple(op.op_name[:80] for op in info.op_list[:12]),
-                **self.ctx.agent_context.trace_hud_fields(time.time()),
+                match_observation=observation,
+                display_hud=self.ctx.agent_context.trace_hud_fields(time.time()),
             )
         return super()._start_task(info, scene_id, trigger_time)
 
     def _match_scene(self, scene: Scene, now: float) -> tuple[ExecutionInfo | None, bool]:
+        self._velina_match_trace = None
         recovery = None
         recovery_frame = None
         if (scene is self.normal_scene and self.has_targeted_prompts
@@ -196,14 +201,21 @@ class AutoBattleOperator(ConditionalOperator):
                     self._trace_remielle_recovery_miss(scene, now, recovery, blocked)
                 return None, False
             recovery_frame = self.ctx._playcover_prompts.missed_chain_hud_at
-        trace_due = (
-            scene is self.normal_scene and now >= self._next_velina_miss_trace
-            and playcover_trace_enabled()
+        trace_routine = (
+            scene is self.normal_scene and playcover_trace_enabled()
             and getattr(self.ctx.ctx, 'is_playcover_touch_ui', False) is True
         )
+        trace_due = trace_routine and now >= self._next_velina_miss_trace
+        trace_velina_match = trace_routine and '前台-维琳娜' in scene.usage_states
         recovery_due = recovery is not None and (recovery.hud_returned, 'no_match') not in recovery.misses
-        version = self.state_record_service.observation_version(scene.usage_states) if trace_due or recovery_due else None
+        version = (
+            self.state_record_service.observation_version(scene.usage_states)
+            if trace_due or trace_velina_match or recovery_due else None
+        )
         info, stable_miss = super()._match_scene(scene, now)
+        if info is not None and trace_velina_match and 'Velina' in info.state_list:
+            observation = self.ctx.state_record_service.trace_velina_observation(version, now)
+            self._velina_match_trace = (info, observation)
         if info is not None and recovery_frame is not None:
             info.op_list = [
                 op.for_recovery_frame(recovery_frame) if isinstance(op, AtomicBtnCommon) and op.after_chain_tap else op
