@@ -323,6 +323,7 @@ def validate_preset(data: dict[str, Any]) -> None:
     signals = detectable_states(
         [key for key, name in AGENTS.items() if name in names],
         abnormal=preset.get('abnormal_status_interval', 0) > 0,
+        dodge=preset.get('check_dodge_interval', 0) > 0,
     )
     predicates = {}
     trigger_paths: dict[str | None, str] = {}

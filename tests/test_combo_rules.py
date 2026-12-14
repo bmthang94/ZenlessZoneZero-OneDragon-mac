@@ -634,3 +634,22 @@ def test_leading_skip_preserves_later_wait_in_both_branches() -> None:
         CONDITIONS['ultimate_ready'],
     )
     assert spec.operation == {'op_name': '等待秒数', 'seconds': 0.2}
+
+
+def test_dodge_flash_states_require_enabled_detection() -> None:
+    yellow, red = '闪避识别-黄光', '闪避识别-红光'
+    assert yellow not in detectable_states(TEAM)
+    assert red not in detectable_states(TEAM)
+    enabled = detectable_states(TEAM, dodge=True)
+    assert yellow in enabled and red in enabled
+    assert '闪避识别-声音' not in enabled
+
+    data = compile_steps(Step('basic'))
+    data['check_dodge_interval'] = 0
+    scene = data['scenes'][0]
+    scene['triggers'] = [yellow]
+    scene['handlers'][0]['states'] = f'[{yellow}]'
+    with pytest.raises(ValueError, match="replace '闪避识别-黄光'"):
+        validate_preset(data)
+    data['check_dodge_interval'] = 0.02
+    validate_preset(data)

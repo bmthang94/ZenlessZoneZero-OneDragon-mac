@@ -11,6 +11,7 @@ from zzz_od.application.battle_assistant.combo_editor.storage import (
     save_new,
 )
 from zzz_od.application.battle_assistant.combo_editor.touch import validate_touch_preset
+from zzz_od.auto_battle.auto_battle_dodge_context import YoloStateEventEnum
 from zzz_od.auto_battle.auto_battle_state import BattleStateEnum as Battle
 from zzz_od.auto_battle.playcover_prompts import MISSED_CHAIN_HUD_MAX_AGE, PromptAction
 
@@ -22,6 +23,7 @@ GUIDE_SHA256 = 'd91bd97211050c3b1ec742b25659d11b5fb1c650bd235bf89ff4131d15a6bd22
 PRESET_NAME = 'Remielle M2 - Phoenix - Velina - Automatic'
 REMIELLE, PHOENIX, VELINA = '蕾米埃尔', '菲欧妮', '维琳娜'
 _FAN_RETURN = '自定义-Fan input returned'
+_HOLD_IN_PROGRESS = '自定义-Hold in progress'
 _HAS_FANNED = '[自定义-First fan attempted, 0, 999999]'
 _RECENT_FAN = f'[{_FAN_RETURN}, 0, 3]'
 _LOW_WIND = '[维琳娜-风华, 0, 0.45]{0, 60}'
@@ -38,6 +40,46 @@ def _flag(name: str, *, clear: bool = False) -> dict[str, Any]:
 
 def _find(handlers: Iterable[dict[str, Any]], name: str) -> dict[str, Any]:
     return next(handler for handler in handlers if handler['debug_name'] == name)
+
+
+def _mark_timed_holds(handlers: Iterable[dict[str, Any]]) -> None:
+    for handler in handlers:
+        operations = handler.get('operations')
+        if operations is None:
+            continue
+        index = 0
+        while index < len(operations):
+            press = operations[index].get('press')
+            if isinstance(press, (int, float)) and press >= 1.0:
+                operations.insert(index, _flag(_HOLD_IN_PROGRESS))
+                operations.insert(index + 2, _flag(_HOLD_IN_PROGRESS, clear=True))
+                index += 3
+            else:
+                index += 1
+
+
+def _dodge_scene() -> dict[str, Any]:
+    yellow = YoloStateEventEnum.DODGE_YELLOW.value
+    red = YoloStateEventEnum.DODGE_RED.value
+    # The bounded marker age lets a Chain-interrupted hold expire. The fan window
+    # and pending swaps stay protected because a dodge can cancel their inputs.
+    return {
+        'triggers': [yellow, red],
+        'priority': 50,
+        'interval': 0.5,
+        'handlers': [{
+            'debug_name': 'Dodge attack flash outside holds',
+            'states': (
+                f'([{yellow}, 0, 0.3] | [{red}, 0, 0.3])'
+                f' & ![{_HOLD_IN_PROGRESS}, 0, 3] & !{_RECENT_FAN}'
+                ' & ![自定义-Phoenix requested, 0, 1.5] & ![自定义-Velina requested, 0, 1.5]'
+                ' & ![自定义-Remielle requested, 0, 1.5]'
+                f' & ![{Battle.STATUS_CHAIN_READY.value}, 0, 0.45]'
+                f' & ![{Battle.STATUS_QUICK_ASSIST_READY.value}, 0, 0.45]'
+            ),
+            'operations': [{'op_name': Battle.BTN_DODGE.value, 'post_delay': 0.2}],
+        }],
+    }
 
 
 def _assist_scene() -> dict[str, Any]:
@@ -313,7 +355,9 @@ def derive_automatic_rotation(guide: dict[str, Any]) -> dict[str, Any]:
         parent['states'] = parent['states'].replace(
             '![自定义-Remielle requested, 0, 999999]', '![自定义-Remielle requested, 0, 3]',
         )
-    result['scenes'].extend((_chain_scene(), _assist_scene()))
+    for group in (remielle, phoenix, velina):
+        _mark_timed_holds(group)
+    result['scenes'].extend((_chain_scene(), _assist_scene(), _dodge_scene()))
     return result
 
 

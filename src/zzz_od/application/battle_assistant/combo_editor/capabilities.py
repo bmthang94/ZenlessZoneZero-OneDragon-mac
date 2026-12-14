@@ -29,6 +29,8 @@ CONDITIONS = {
     'ultimate_ready': Battle.STATUS_ULTIMATE_READY.value,
 }
 AGENTS = {entry.value.agent_id: entry.value.agent_name for entry in AgentEnum}
+# Keep these literals aligned with YoloStateEventEnum without importing its audio runtime.
+_DODGE_FLASH_STATES = {'闪避识别-黄光', '闪避识别-红光'}
 RELATIVE = {
     'switch_next': Battle.BTN_SWITCH_NEXT.value,
     'switch_prev': Battle.BTN_SWITCH_PREV.value,
@@ -110,7 +112,7 @@ def step_operation(step: Step, team: Sequence[str], path: str) -> dict[str, Any]
     return operation
 
 
-def detectable_states(team: Sequence[str], abnormal: bool = False) -> set[str]:
+def detectable_states(team: Sequence[str], abnormal: bool = False, dodge: bool = False) -> set[str]:
     """Return native signal names for a team of agent IDs."""
     states = {
         *CONDITIONS.values(), Battle.STATUS_CHAIN_READY.value, '前台-能量',
@@ -132,6 +134,8 @@ def detectable_states(team: Sequence[str], abnormal: bool = False) -> set[str]:
             f'{name}-{suffix}' for suffix in ('能量', '特殊技可用', '终结技可用')
         )
         states.update(state.state_name for state in agent.state_list or ())
+    if dodge:
+        states.update(_DODGE_FLASH_STATES)
     if abnormal:
         for task in DETECTION_TASKS:
             if task.enabled and task.task_id == 'abnormal_statuses':

@@ -51,6 +51,7 @@ from zzz_od.auto_battle import (
 )
 from zzz_od.auto_battle.atomic_op import btn_common, btn_quick_assist
 from zzz_od.auto_battle.atomic_op.wait import AtomicWait
+from zzz_od.auto_battle.auto_battle_dodge_context import YoloStateEventEnum
 from zzz_od.auto_battle.auto_battle_operator import AutoBattleOperator
 from zzz_od.auto_battle.auto_battle_state import BattleStateEnum as Battle
 from zzz_od.auto_battle.playcover_prompts import (
@@ -77,6 +78,9 @@ CHAIN_LEFT = Point(421, 876)
 CHAIN_RIGHT = Point(1499, 876)
 ASSIST = Battle.STATUS_QUICK_ASSIST_READY.value
 CHAIN = Battle.STATUS_CHAIN_READY.value
+DODGE_YELLOW = YoloStateEventEnum.DODGE_YELLOW.value
+DODGE_RED = YoloStateEventEnum.DODGE_RED.value
+HOLD_IN_PROGRESS = '自定义-Hold in progress'
 CANDIDATES = [(entry.value, None) for entry in (AgentEnum.REMIELLE, AgentEnum.PHOENIX, AgentEnum.VELINA)]
 
 
@@ -1579,7 +1583,8 @@ def test_verified_guide_preserves_openers_and_reopens_automatic_copy(
     for name in ('Spend observed Voidflare', 'Shift after refill'):
         original_hold = next(h['operations'] for h in first_guide if h['debug_name'] == name)
         generated_hold = next(h['operations'] for h in first_automatic if h['debug_name'] == name)
-        assert generated_hold == original_hold
+        unwrapped_hold = [action for action in generated_hold if action.get('state') != HOLD_IN_PROGRESS]
+        assert unwrapped_hold == original_hold
         assert [action['press'] for action in generated_hold if 'press' in action] == [2.0]
     validate_touch_preset(generated)
     assert save_new(PRESET_NAME, generated) == PRESET_NAME
@@ -1868,3 +1873,190 @@ def test_generated_rotation_preserves_existing_order_and_reset_flags() -> None:
         'op_name': '清除状态',
         'state': '自定义-Phoenix second EX attempted',
     } in observe_velina['operations']
+
+
+def match_dodge_scene(op: AutoBattleOperator, now: float) -> ExecutionInfo | None:
+    return op.trigger_2_scene[DODGE_YELLOW].match_execution(now)
+
+
+def write_flash(
+    op: AutoBattleOperator,
+    flash: str = DODGE_YELLOW,
+    age: float = 0.1,
+    extra: dict[str, int | None] | None = None,
+    extra_ages: dict[str, float] | None = None,
+) -> float:
+    now = time.time()
+    states = {flash: 1, **(extra or {})}
+    ages = {flash: age, **(extra_ages or {})}
+    write_states(op, now, states, ages)
+    return now
+
+
+def assert_dodge_matches(op: AutoBattleOperator, now: float) -> None:
+    info = match_dodge_scene(op, now)
+    assert info is not None and 'Dodge attack flash outside holds' in info.expr_display
+
+
+def assert_dodge_does_not_match(op: AutoBattleOperator, now: float) -> None:
+    assert match_dodge_scene(op, now) is None
+
+
+def test_dodge_yellow_flash_matches_outside_holds(
+    replay: tuple[Trace, Pipe], automatic: AutoBattleOperator,
+) -> None:
+    now = write_flash(automatic)
+    assert_dodge_matches(automatic, now)
+
+
+def test_dodge_red_flash_matches_outside_holds(
+    replay: tuple[Trace, Pipe], automatic: AutoBattleOperator,
+) -> None:
+    now = write_flash(automatic, flash=DODGE_RED)
+    assert_dodge_matches(automatic, now)
+
+
+def test_dodge_waits_for_active_hold_marker(
+    replay: tuple[Trace, Pipe], automatic: AutoBattleOperator,
+) -> None:
+    now = write_flash(
+        automatic,
+        extra={HOLD_IN_PROGRESS: 1},
+        extra_ages={HOLD_IN_PROGRESS: 1},
+    )
+    assert_dodge_does_not_match(automatic, now)
+
+
+def test_dodge_ignores_stale_hold_marker(
+    replay: tuple[Trace, Pipe], automatic: AutoBattleOperator,
+) -> None:
+    now = write_flash(
+        automatic,
+        extra={HOLD_IN_PROGRESS: 1},
+        extra_ages={HOLD_IN_PROGRESS: 3.5},
+    )
+    assert_dodge_matches(automatic, now)
+
+
+def test_dodge_waits_for_recent_fan_return(
+    replay: tuple[Trace, Pipe], automatic: AutoBattleOperator,
+) -> None:
+    now = write_flash(
+        automatic,
+        extra={'自定义-Fan input returned': 1},
+        extra_ages={'自定义-Fan input returned': 1},
+    )
+    assert_dodge_does_not_match(automatic, now)
+
+
+@pytest.mark.parametrize('flag', ['Phoenix requested', 'Velina requested', 'Remielle requested'])
+def test_dodge_waits_for_pending_swap(
+    replay: tuple[Trace, Pipe], automatic: AutoBattleOperator, flag: str,
+) -> None:
+    name = f'自定义-{flag}'
+    now = write_flash(automatic, extra={name: 1}, extra_ages={name: 0.5})
+    assert_dodge_does_not_match(automatic, now)
+
+
+@pytest.mark.parametrize('prompt', [CHAIN, ASSIST], ids=['chain', 'quick-assist'])
+def test_dodge_waits_for_combat_prompt(
+    replay: tuple[Trace, Pipe], automatic: AutoBattleOperator, prompt: str,
+) -> None:
+    now = write_flash(automatic, extra={prompt: 1})
+    assert_dodge_does_not_match(automatic, now)
+
+
+def test_dodge_ignores_stale_flash(
+    replay: tuple[Trace, Pipe], automatic: AutoBattleOperator,
+) -> None:
+    now = write_flash(automatic, age=0.5)
+    assert_dodge_does_not_match(automatic, now)
+
+
+@pytest.mark.skipif(not GUIDE.is_file(), reason='The verified player Guide is local.')
+def test_generated_rotation_marks_timed_holds_and_orders_scene_priorities() -> None:
+    generated = derive_automatic_rotation(yaml.safe_load(GUIDE.read_bytes()))
+    validate_touch_preset(generated)
+    set_marker = {'op_name': '设置状态', 'state': HOLD_IN_PROGRESS}
+    clear_marker = {'op_name': '清除状态', 'state': HOLD_IN_PROGRESS}
+    holds = 0
+    for parent in generated['scenes'][0]['handlers']:
+        for handler in parent['sub_handlers']:
+            operations = handler.get('operations', [])
+            for index, operation in enumerate(operations):
+                if operation == set_marker:
+                    assert index + 2 < len(operations)
+                    assert operations[index + 2] == clear_marker
+                    assert operations[index + 1].get('press', 0) >= 1.0
+                if operation == clear_marker:
+                    assert index >= 2
+                    assert operations[index - 2] == set_marker
+                    assert operations[index - 1].get('press', 0) >= 1.0
+                if operation in (set_marker, clear_marker):
+                    continue
+                wrapped = (
+                    index > 0
+                    and operations[index - 1] == set_marker
+                    and index + 1 < len(operations)
+                    and operations[index + 1] == clear_marker
+                )
+                press = operation.get('press')
+                if isinstance(press, (int, float)) and press >= 1.0:
+                    holds += 1
+                    assert wrapped, (parent['debug_name'], handler['debug_name'], operation)
+                else:
+                    assert not wrapped, (parent['debug_name'], handler['debug_name'], operation)
+    assert holds >= 5
+
+    scenes = generated['scenes']
+    dodge = next(scene for scene in scenes if DODGE_YELLOW in scene['triggers'])
+    assist = next(scene for scene in scenes if ASSIST in scene['triggers'])
+    chain = next(scene for scene in scenes if CHAIN in scene['triggers'])
+    assert (scenes[0]['priority'], dodge['priority'], assist['priority'], chain['priority']) == (10, 50, 80, 100)
+    assert scenes[0]['priority'] < dodge['priority'] < assist['priority'] < chain['priority']
+
+
+def test_dodge_trigger_waits_for_running_hold_then_dispatches_once(
+    replay: tuple[Trace, Pipe], automatic: AutoBattleOperator,
+) -> None:
+    trace, pipe = replay
+    service = trace.battle.state_record_service
+    captured_at = frame(trace)
+    service.batch_update_states([
+        StateRecord('蕾米埃尔-虚曜', captured_at, 0),
+        StateRecord('蕾米埃尔-浮晖', captured_at, 97),
+    ])
+    service.update_state(StateRecord('自定义-Empty pips', time.time() - 0.6))
+    info = automatic.normal_scene.match_execution(time.time())
+    assert info is not None and 'Shift after refill' in info.expr_display
+    info.priority = automatic.normal_scene.priority
+    automatic.is_running = True
+    with automatic._task_lock:
+        hold_future = automatic._start_task(info, id(automatic.normal_scene), time.time())
+    hold_future.add_done_callback(automatic._on_task_done)
+    try:
+        deadline = time.monotonic() + 1
+        while not pipe.writes and time.monotonic() < deadline:
+            time.sleep(0.005)
+        assert pipe.writes == ['press 1 0']
+        assert automatic._task_future is hold_future and not hold_future.done()
+        hold_recorder = service.get_state_recorder(HOLD_IN_PROGRESS)
+        assert hold_recorder is not None and hold_recorder.last_record_time > 0
+
+        service._update_state_recorder(StateRecord(DODGE_YELLOW, time.time()))
+        automatic._trigger_scene(DODGE_YELLOW)
+        assert pipe.writes == ['press 1 0']
+        assert automatic._task_future is hold_future and not hold_future.done()
+
+        assert hold_future.result(timeout=4)
+        assert pipe.writes == ['press 1 0', 'release 1 0']
+        assert hold_recorder.last_record_time <= 0
+
+        service._update_state_recorder(StateRecord(DODGE_YELLOW, time.time()))
+        automatic._trigger_scene(DODGE_YELLOW)
+        deadline = time.monotonic() + 2
+        while 'click 1 100' not in pipe.writes and time.monotonic() < deadline:
+            time.sleep(0.005)
+        assert pipe.writes == ['press 1 0', 'release 1 0', 'click 1 100']
+    finally:
+        automatic.stop_running()
