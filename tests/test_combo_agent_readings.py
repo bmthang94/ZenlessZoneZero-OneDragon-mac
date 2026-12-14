@@ -201,11 +201,10 @@ def test_playcover_reserve_voidflare_counts_only_filled_pips(
     assert reading is not None and reading.value == lit_count and reading.trigger_time == 100
 
 
-@pytest.mark.parametrize(('playcover', 'slot'), [(False, 3), (False, 2), (True, 1)])
-def test_reserve_voidflare_palette_is_scoped_to_playcover_reserves(
-    battle: AutoBattleContext, templates: TemplateLoader, playcover: bool, slot: int,
+@pytest.mark.parametrize('slot', [1, 2, 3])
+def test_playcover_voidflare_palette_does_not_affect_native_reading(
+    battle: AutoBattleContext, templates: TemplateLoader, slot: int,
 ) -> None:
-    battle.ctx.is_playcover_touch_ui = playcover
     state = next(state for state in AgentEnum.REMIELLE.value.state_list if state.template_id == 'remielle_voidflare')
     for hsv, expected in (((152, 148, 246), 0), ((150, 60, 252), 1)):
         screen = np.zeros((1080, 1920, 3), dtype=np.uint8)
@@ -213,6 +212,37 @@ def test_reserve_voidflare_palette_is_scoped_to_playcover_reserves(
         screen[start.y:end.y, start.x:end.x] = cv2.cvtColor(np.asarray([[hsv]], dtype=np.uint8), cv2.COLOR_HSV2RGB)[0, 0]
         reading = battle.agent_context._check_agent_state(screen, 100, agents.CheckAgentState(state, 3, slot))
         assert reading is not None and reading.value == expected
+
+
+@pytest.mark.parametrize('palette', [(144, 108, 244), (152, 150, 255)], ids=['raw', 'srgb'])
+@pytest.mark.parametrize('lit_count', [0, 1, 2, 3])
+def test_playcover_front_voidflare_counts_pip_cores(
+    battle: AutoBattleContext, templates: TemplateLoader, palette: tuple[int, int, int], lit_count: int,
+) -> None:
+    battle.ctx.is_playcover_touch_ui = True
+    state = next(state for state in AgentEnum.REMIELLE.value.state_list if state.template_id == 'remielle_voidflare')
+    template = templates.get_template('agent_state', 'remielle_voidflare_3_1')
+    screen = np.zeros((1080, 1920, 3), dtype=np.uint8)
+    colors = cv2.cvtColor(np.array([[palette, (115, 65, 60)]], dtype=np.uint8), cv2.COLOR_HSV2RGB)[0]
+    for index, (start, end) in enumerate(zip(template.point_list[::2], template.point_list[1::2], strict=True)):
+        screen[start.y:end.y + 1, start.x:end.x + 1] = colors[int(index >= lit_count)]
+    reading = battle.agent_context._check_agent_state(screen, 100, agents.CheckAgentState(state, 3, 1))
+    assert reading is not None and not reading.is_clear and reading.value == lit_count
+
+
+@pytest.mark.parametrize('obscured', [False, True], ids=['five-fragments', 'missing'])
+def test_playcover_front_voidflare_rejects_fragments_and_missing_hud(
+    battle: AutoBattleContext, templates: TemplateLoader, obscured: bool,
+) -> None:
+    battle.ctx.is_playcover_touch_ui = True
+    state = next(state for state in AgentEnum.REMIELLE.value.state_list if state.template_id == 'remielle_voidflare')
+    screen = np.zeros((1080, 1920, 3), dtype=np.uint8)
+    if not obscured:
+        color = cv2.cvtColor(np.array([[(150, 65, 237)]], dtype=np.uint8), cv2.COLOR_HSV2RGB)[0, 0]
+        screen[133, [159, 167, 176, 184, 191]] = color
+        assert agents.agent_state_checker.check_cnt_by_color_range(battle.ctx, screen, state, 3, 1) == 5
+    reading = battle.agent_context._check_agent_state(screen, 100, agents.CheckAgentState(state, 3, 1))
+    assert reading is not None and reading.is_clear and reading.trigger_time == 100
 
 
 def test_missing_playcover_reserve_voidflare_template_publishes_no_reading(battle: AutoBattleContext) -> None:

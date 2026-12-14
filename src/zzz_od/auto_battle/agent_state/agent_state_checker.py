@@ -209,15 +209,15 @@ def check_cnt_by_color_range(
     return count
 
 
-def check_playcover_reserve_voidflare(ctx: ZContext, screen: MatLike, state_def: AgentStateDef, pos: int) -> int:
-    """Count the three Voidflare pips in Remielle's normalized reserve HUD."""
+def check_playcover_voidflare(ctx: ZContext, screen: MatLike, state_def: AgentStateDef, pos: int) -> int:
+    """Count the three Voidflare pips in Remielle's normalized PlayCover HUD."""
     template = get_template(ctx, state_def, total=3, pos=pos)
     if template is None or len(template.point_list) != 6:
         return -1
 
     height, width = screen.shape[:2]
     count = 0
-    for start, end in zip(template.point_list[::2], template.point_list[1::2], strict=True):
+    for index, (start, end) in enumerate(zip(template.point_list[::2], template.point_list[1::2], strict=True)):
         if not (0 <= start.x <= end.x < width and 0 <= start.y <= end.y < height):
             return -1
         pip = screen[start.y:end.y + 1, start.x:end.x + 1]
@@ -226,7 +226,18 @@ def check_playcover_reserve_voidflare(ctx: ZContext, screen: MatLike, state_def:
         # The steady pink core is more saturated in sRGB and shifts toward blue
         # in captures using the display profile. Count only inside each pip.
         playcover = cv2.inRange(hsv, (142, 45, 188), (154, 160, 255))
-        count += int(cv2.countNonZero(cv2.bitwise_or(legacy, playcover)) >= 2)
+        pink = cv2.countNonZero(cv2.bitwise_or(legacy, playcover))
+        if pos != 1:
+            count += int(pink >= 2)
+            continue
+
+        # The point rectangles on the front HUD include the pip's body.
+        # A filled pip has a pink core, and a depleted pip shows a dark blue-gray body.
+        area = hsv.shape[0] * hsv.shape[1]
+        if pink * 2 >= area and count == index:
+            count += 1
+        elif pink or cv2.countNonZero(cv2.inRange(hsv, (104, 12, 35), (125, 100, 115))) * 2 < area:
+            return -1
     return count
 
 
