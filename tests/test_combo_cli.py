@@ -398,6 +398,191 @@ def test_cli_replay_parses_trace_detects_stalls_and_reports_missing_signals(
     assert {'雅-落霜', '柏妮思-燃点', '苍角-涡流'} <= set(missing)
 
 
+def test_cli_replay_real_prompt_observed_dict_and_chain_hud_resumed(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    trace_file = tmp_path / 'real_prompt_and_recovery.log'
+    trace_lines = [
+        "[10:58:22.141] [button_dispatch.py 32] [INFO]: PlayCover trace hud_observed captured_at=1797220701.240 age_ms=200 front='remielle' reserves=('phoenix', 'velina') voidflare=0 windbloom=0 special_detected=None special_published=None radiance=97 pyre=105 ascension=0",
+        "[10:58:22.800] [button_dispatch.py 32] [INFO]: PlayCover trace hud_observed captured_at=1797220701.850 age_ms=180 front='remielle' reserves=('phoenix', 'velina') voidflare=0 windbloom=0 special_detected=None special_published=None radiance=97 pyre=105 ascension=0",
+        # Throttled HUD: captured_at is ~3.3s after last hud_observed, but team_observed_at is 0.68s fresh (<= 0.8s Chain limit).
+        "[10:58:25.442] [button_dispatch.py 32] [INFO]: PlayCover trace prompt_observed captured_at=1797220705.17501 targets={'按键-连携技-左': ('维琳娜', (421, 876)), '按键-连携技-右': ('菲欧妮', (1498, 876))} checked_at=1797220705.441942 offer_captured_at=1797220705.17501 offer_age_ms=267 team_observed_at=1797220704.493001 team_last_touch_at=-1 team_age_ms=949",
+        # Non-dispatchable prompt status is ignored by preset_replay.
+        "[10:58:25.550] [button_dispatch.py 32] [INFO]: PlayCover trace prompt_observed captured_at=1797220705.300 status='no_eligible_target' targets={}",
+        # Missed-Chain HUD return publishes PLAYCOVER_MISSED_CHAIN_HUD and triggers Phoenix handoff recovery.
+        "[10:58:26.500] [button_dispatch.py 32] [INFO]: PlayCover trace chain_hud_resumed in_battle=True agent_publish_done_ms=236.3 checked_at=1797220706.500 offer_captured_at=1797220705.17501 offer_age_ms=1325 team_observed_at=1797220706.200 team_last_touch_at=-1 team_age_ms=300 captured_at=1797220706.200 age_ms=300 front='remielle' reserves=('phoenix', 'velina') voidflare=0 windbloom=0 special_detected=None special_published=None radiance=97 pyre=105 ascension=0 pending_target=None",
+    ]
+    trace_file.write_text('\n'.join(trace_lines) + '\n', encoding='utf-8')
+
+    rep = run_cli_json(
+        'replay', str(trace_file), '--preset', str(REMIELLE_DESC), capsys=capsys
+    )
+    assert rep['hud_coverage']['prompt_samples_count'] == 2
+    assert rep['hud_coverage']['chain_hud_resumed_count'] == 1
+
+    pr = rep['preset_replay']
+    assert pr['replayed_step_count'] == 4
+    assert [step['source_event'] for step in pr['steps']] == [
+        'hud_observed',
+        'hud_observed',
+        'prompt_observed',
+        'chain_hud_resumed',
+    ]
+    assert pr['steps'][0]['debug_name'] == 'Check Shift after refill'
+    assert pr['steps'][1]['debug_name'] == 'Shift after refill'
+    assert pr['steps'][2]['matched'] is True
+    assert pr['steps'][2]['debug_name'] == 'Chain from 蕾米埃尔 to 菲欧妮 on right'
+    assert pr['steps'][3]['matched'] is True
+    assert pr['steps'][3]['debug_name'] == 'Recover one Phoenix handoff after missed Chain'
+
+
+def test_cli_replay_tristate_acknowledged_and_input_results(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    trace_file = tmp_path / 'inputs_trace.log'
+    trace_lines = [
+        "[12:00:00.000] [auto_battle_agent_context.py 630] [INFO]: PlayCover trace hud_observed captured_at=200.0 age_ms=10 front='remielle' reserves=('phoenix', 'velina') voidflare=0 radiance=97",
+        # Unacknowledged prompt_input must stay False and must NOT suppress stall detection.
+        "[12:00:02.000] [auto_battle_context.py 974] [INFO]: PlayCover trace prompt_input action='按键-快速支援' target='菲欧妮' captured_at=201.9 attempted_at=202.0 submitted_at=None acknowledged=False",
+        # Unknown write_unconfirmed button_input without explicit bool acknowledged -> None (not False).
+        "[12:00:03.000] [button_dispatch.py 44] [INFO]: PlayCover trace input_request input_id=10 action='按键-普通攻击' mode='tap' hold_seconds=None",
+        "[12:00:03.050] [btn_common.py 206] [INFO]: PlayCover trace button_input input_id=10 outcome='write_unconfirmed' attempted_at=203.0 returned_at=203.05",
+        "[12:00:06.500] [auto_battle_agent_context.py 630] [INFO]: PlayCover trace hud_observed captured_at=206.5 age_ms=12 front='remielle' reserves=('phoenix', 'velina') voidflare=0 radiance=97",
+        # Hold press + release_result accounting.
+        "[12:00:07.000] [button_dispatch.py 44] [INFO]: PlayCover trace input_request input_id=11 action='按键-特殊攻击' mode='press' hold_seconds=2.0",
+        "[12:00:07.100] [zzz_pc_controller.py 379] [INFO]: PlayCover trace press_result input_id=11 pressed=True submitted_at=207.08 returned_at=207.10",
+        "[12:00:09.150] [zzz_pc_controller.py 436] [INFO]: PlayCover trace release_result input_id=11 outcome='returned' requested_at=209.134 returned_at=209.135 held_seconds=2.054",
+        # Next acknowledged vs write_unconfirmed + next_state_discarded + input_error.
+        "[12:00:10.000] [button_dispatch.py 44] [INFO]: PlayCover trace input_request input_id=12 action='按键-切换角色-下一个' mode='tap' hold_seconds=None",
+        "[12:00:10.200] [auto_battle_context.py 578] [INFO]: PlayCover trace next_result input_id=12 outcome='acknowledged' requested_at=210.01 submitted_at=210.18 write_attempted_at=210.18 predicted_target='phoenix'",
+        "[12:00:11.000] [button_dispatch.py 44] [INFO]: PlayCover trace input_request input_id=13 action='按键-切换角色-下一个' mode='tap' hold_seconds=None",
+        "[12:00:11.200] [auto_battle_context.py 578] [INFO]: PlayCover trace next_result input_id=13 outcome='write_unconfirmed' requested_at=211.01 submitted_at=None write_attempted_at=211.15 predicted_target='velina'",
+        "[12:00:11.210] [auto_battle_context.py 591] [INFO]: PlayCover trace next_state_discarded input_id=13 reason='session_changed'",
+        "[12:00:12.000] [button_dispatch.py 44] [INFO]: PlayCover trace input_request input_id=14 action='按键-终结技' mode='tap' hold_seconds=None",
+        "[12:00:12.050] [button_dispatch.py 61] [INFO]: PlayCover trace input_error input_id=14 error='RuntimeError'",
+        "[12:00:12.500] [auto_battle_context.py 974] [INFO]: PlayCover trace prompt_input action='按键-快速支援' target='菲欧妮' captured_at=212.4 attempted_at=212.5 submitted_at=212.51 acknowledged=True",
+    ]
+    trace_file.write_text('\n'.join(trace_lines) + '\n', encoding='utf-8')
+
+    rep = run_cli_json(
+        'replay', str(trace_file), '--stall-seconds', '5.0', capsys=capsys
+    )
+    by_event = {(row['event'], row.get('input_id')): row for row in rep['inputs']}
+
+    prompt_rows = [row for row in rep['inputs'] if row['event'] == 'prompt_input']
+    assert [row['acknowledged'] for row in prompt_rows] == [False, True]
+    assert [row['outcome'] for row in prompt_rows] == ['unacknowledged', 'acknowledged']
+
+    assert by_event[('button_input', 10)]['acknowledged'] is None
+    assert by_event[('press_result', 11)]['acknowledged'] is True
+    assert by_event[('release_result', 11)]['held_seconds'] == 2.054
+    assert by_event[('release_result', 11)]['acknowledged'] is True
+    assert by_event[('next_result', 12)]['acknowledged'] is True
+    assert by_event[('next_result', 13)]['acknowledged'] is None
+    assert by_event[('input_error', 14)]['acknowledged'] is False
+    assert by_event[('input_error', 14)]['error'] == 'RuntimeError'
+
+    # Unacknowledged prompt_input and write_unconfirmed button_input between 200.0 and 206.5 did NOT count as activity.
+    assert len(rep['stall_windows']) == 1
+    assert rep['stall_windows'][0]['duration_seconds'] == 6.5
+
+    assert rep['release_results'] == [
+        {
+            'line': 8,
+            'input_id': 11,
+            'action': '按键-特殊攻击',
+            'requested_hold_seconds': 2.0,
+            'held_seconds': 2.054,
+            'outcome': 'returned',
+            'acknowledged': True,
+            'error': None,
+        }
+    ]
+    assert rep['next_results'] == [
+        {
+            'line': 10,
+            'input_id': 12,
+            'action': '按键-切换角色-下一个',
+            'predicted_target': 'phoenix',
+            'outcome': 'acknowledged',
+            'acknowledged': True,
+            'reason': None,
+        },
+        {
+            'line': 12,
+            'input_id': 13,
+            'action': '按键-切换角色-下一个',
+            'predicted_target': 'velina',
+            'outcome': 'write_unconfirmed',
+            'acknowledged': None,
+            'reason': None,
+        },
+    ]
+    assert rep['next_state_discarded'] == [
+        {
+            'line': 13,
+            'input_id': 13,
+            'action': '按键-切换角色-下一个',
+            'reason': 'session_changed',
+        }
+    ]
+    assert rep['input_summary'] == {
+        'total_records': 8,
+        'acknowledged_true': 4,
+        'acknowledged_false': 2,
+        'acknowledged_unknown': 2,
+        'release_count': 1,
+        'next_count': 2,
+    }
+
+
+def test_cli_replay_flags_zero_hud_and_missing_gauge_coverage(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    zero_hud_file = tmp_path / 'zero_hud.log'
+    zero_hud_file.write_text(
+        "[12:00:00.100] [auto_battle_operator.py 414] [INFO]: PlayCover trace velina_rule_miss checked_at=300.0 outcome='no_match'\n"
+        "[12:00:01.000] [auto_battle_context.py 880] [INFO]: PlayCover trace prompt_rejected action='按键-快速支援' target='菲欧妮' phase='hid_guard' reason='stale_team'\n",
+        encoding='utf-8',
+    )
+    zero_rep = run_cli_json('replay', str(zero_hud_file), capsys=capsys)
+    assert zero_rep['hud_samples_count'] == 0
+    assert zero_rep['stall_windows'] == []
+    assert zero_rep['hud_coverage']['status'] == 'no_hud_samples'
+    assert zero_rep['hud_coverage']['warnings']
+    assert any(
+        'Zero hud_observed samples' in warning
+        for warning in zero_rep['hud_coverage']['warnings']
+    )
+
+    code, text_out, text_err = run_cli('replay', str(zero_hud_file), capsys=capsys)
+    assert code == 0 and text_err == ''
+    assert 'coverage=no_hud_samples' in text_out
+    assert 'Warning: Zero hud_observed samples' in text_out
+
+    partial_hud_file = tmp_path / 'partial_hud.log'
+    partial_hud_file.write_text(
+        "[12:00:00.100] [auto_battle_agent_context.py 630] [INFO]: PlayCover trace hud_observed captured_at=400.0 age_ms=20 front='phoenix' reserves=('velina', 'remielle') voidflare=3 radiance=None pyre=112 ascension=0 windbloom=0\n",
+        encoding='utf-8',
+    )
+    partial_rep = run_cli_json('replay', str(partial_hud_file), capsys=capsys)
+    assert partial_rep['hud_coverage']['status'] == 'partial'
+    assert partial_rep['hud_coverage']['missing_gauge_samples_count'] == 1
+    assert any(
+        'None for at least one HUD gauge' in warning
+        for warning in partial_rep['hud_coverage']['warnings']
+    )
+
+    complete_hud_file = tmp_path / 'complete_hud.log'
+    complete_hud_file.write_text(
+        "[12:00:00.100] [auto_battle_agent_context.py 630] [INFO]: PlayCover trace hud_observed captured_at=500.0 age_ms=20 front='phoenix' reserves=('velina', 'remielle') voidflare=3 radiance=60 pyre=112 ascension=0 windbloom=0\n",
+        encoding='utf-8',
+    )
+    complete_rep = run_cli_json('replay', str(complete_hud_file), capsys=capsys)
+    assert complete_rep['hud_coverage']['status'] == 'complete'
+    assert complete_rep['hud_coverage']['warnings'] == []
+
+
 def test_cli_install_backup_replace_and_rollback(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

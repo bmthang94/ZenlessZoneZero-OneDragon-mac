@@ -325,9 +325,19 @@ def _cmd_replay(args: argparse.Namespace) -> tuple[dict[str, Any], str]:
         trace_path, preset=preset, stall_seconds=float(args.stall_seconds)
     )
     payload = {'ok': True, 'command': 'replay', **report}
+    summary = report['input_summary']
+    coverage = report['hud_coverage']
     lines = [
         f"Trace {trace_path}: {report['trace_events_count']} trace events across {report['total_lines']} lines",
-        f"HUD samples: {report['hud_samples_count']}, matched rules: {len(report['matched_rules'])}, inputs: {len(report['inputs'])}",
+        (
+            f"HUD samples: {report['hud_samples_count']} (coverage={coverage['status']}), "
+            f"prompts: {coverage['prompt_samples_count']}, "
+            f"matched rules: {len(report['matched_rules'])}, "
+            f"inputs: {summary['total_records']} "
+            f"(ack={summary['acknowledged_true']}, unack={summary['acknowledged_false']}, "
+            f"unknown={summary['acknowledged_unknown']}, "
+            f"releases={summary['release_count']}, next={summary['next_count']})"
+        ),
         f"Prompt rejections: {report['prompt_rejection_counts'] or 'none'}",
         f"Dodge guard blocks: {report['dodge_blocking_guard_counts'] or 'none'}",
         f"Stall windows (>={args.stall_seconds:g}s): {len(report['stall_windows'])}",
@@ -339,6 +349,8 @@ def _cmd_replay(args: argparse.Namespace) -> tuple[dict[str, Any], str]:
             f"missing trace signals ({len(pr['missing_trace_signals'])}): "
             f"{', '.join(pr['missing_trace_signals']) or 'none'}"
         )
+    for warning in coverage['warnings']:
+        lines.append(f'Warning: {warning}')
     return payload, '\n'.join(lines)
 
 

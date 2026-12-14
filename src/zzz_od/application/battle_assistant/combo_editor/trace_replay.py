@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import re
 from collections import Counter
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -18,7 +19,7 @@ from zzz_od.auto_battle.auto_battle_state import BattleStateEnum as Battle
 from zzz_od.auto_battle.playcover_prompts import PromptAction
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Mapping, Sequence
+    from collections.abc import Iterable, Sequence
     from pathlib import Path
 
 _TRACE_MARKER = 'PlayCover trace '
@@ -124,26 +125,102 @@ def parse_trace_lines(lines: Iterable[str]) -> tuple[int, list[TraceEvent]]:
     return total, events
 
 
+def _is_number(val: object) -> bool:
+    return isinstance(val, (int, float)) and not isinstance(val, bool)
+
+
 def _event_timestamp(ev: TraceEvent) -> float | None:
     for key in (
         'captured_at',
         'matched_at',
         'checked_at',
         'attempted_at',
+        'submitted_at',
+        'requested_at',
+        'write_attempted_at',
         'written_at',
         'returned_at',
+        'published_at',
     ):
         val = ev.fields.get(key)
-        if isinstance(val, (int, float)):
+        if _is_number(val):
             return float(val)
     for nested_key in ('guard', 'preflight', 'display_hud'):
         nested = ev.fields.get(nested_key)
         if isinstance(nested, dict):
             for key in ('checked_at', 'captured_at'):
                 val = nested.get(key)
-                if isinstance(val, (int, float)):
+                if _is_number(val):
                     return float(val)
     return None
+
+
+def _resolve_acknowledged(fields: Mapping[str, Any]) -> bool | None:
+    """Resolve tri-state HID/controller acknowledgement without coercing unknown to False."""
+    if 'acknowledged' in fields:
+        ack_val = fields['acknowledged']
+        if isinstance(ack_val, bool):
+            return ack_val
+        if ack_val is None:
+            return None
+    pressed = fields.get('pressed')
+    if isinstance(pressed, bool):
+        return pressed
+    outcome = fields.get('outcome')
+    if outcome in ('acknowledged', 'returned', 'confirmed'):
+        return True
+    if outcome in (
+        'rejected',
+        'cancelled',
+        'failed',
+        'timeout',
+        'touch_busy',
+        'unacknowledged',
+        'prewrite_rejected',
+        'helper_error',
+        'error',
+    ):
+        return False
+    if outcome in ('write_unconfirmed', 'unknown', None):
+        return None
+    return None
+
+
+def _iter_prompt_targets(targets: object) -> list[tuple[str, str]]:
+    """Extract (observation_prefix, agent_name) pairs from producer dict or tuple list."""
+    extracted: list[tuple[str, str]] = []
+    if isinstance(targets, Mapping):
+        for kind, raw_target in targets.items():
+            prefix = _PROMPT_OBSERVATION_PREFIX.get(str(kind))
+            if prefix is None:
+                continue
+            if isinstance(raw_target, str) and raw_target:
+                extracted.append((prefix, raw_target))
+            elif (
+                isinstance(raw_target, (list, tuple))
+                and len(raw_target) >= 1
+                and isinstance(raw_target[0], str)
+                and raw_target[0]
+            ):
+                extracted.append((prefix, raw_target[0]))
+    elif isinstance(targets, (list, tuple)):
+        for pair in targets:
+            if not isinstance(pair, (list, tuple)) or len(pair) != 2:
+                continue
+            kind, raw_target = pair
+            prefix = _PROMPT_OBSERVATION_PREFIX.get(str(kind))
+            if prefix is None:
+                continue
+            if isinstance(raw_target, str) and raw_target:
+                extracted.append((prefix, raw_target))
+            elif (
+                isinstance(raw_target, (list, tuple))
+                and len(raw_target) >= 1
+                and isinstance(raw_target[0], str)
+                and raw_target[0]
+            ):
+                extracted.append((prefix, raw_target[0]))
+    return extracted
 
 
 def _reconstructable_signals_for_team(team_names: Sequence[str]) -> set[str]:
@@ -153,6 +230,7 @@ def _reconstructable_signals_for_team(team_names: Sequence[str]) -> set[str]:
         Battle.STATUS_QUICK_ASSIST_READY.value,
         Battle.STATUS_CHAIN_READY.value,
         Battle.STATUS_SPECIAL_READY.value,
+        Battle.PLAYCOVER_MISSED_CHAIN_HUD.value,
         '维琳娜-特殊技可用',
         '闪避识别-黄光',
         '闪避识别-红光',
@@ -211,6 +289,9 @@ def replay_trace(
     matched_rules: list[dict[str, Any]] = []
     requests_by_id: dict[int, dict[str, Any]] = {}
     inputs: list[dict[str, Any]] = []
+    release_results: list[dict[str, Any]] = []
+    next_results: list[dict[str, Any]] = []
+    next_state_discarded: list[dict[str, Any]] = []
     prompt_rejections: list[dict[str, Any]] = []
     prompt_rejection_counts: Counter[str] = Counter()
     dodge_rejections: list[dict[str, Any]] = []
@@ -218,6 +299,7 @@ def replay_trace(
 
     activity_timestamps: list[float] = []
     hud_timestamps: list[float] = []
+    missing_gauge_samples_count = 0
 
     for ev in events:
         f = ev.fields
@@ -225,6 +307,8 @@ def replay_trace(
         if ev.event == 'hud_observed':
             if ts is not None:
                 hud_timestamps.append(ts)
+            if any(k in f and f[k] is None for k in _HUD_GAUGE_MAP):
+                missing_gauge_samples_count += 1
         elif ev.event == 'rule_matched':
             if ts is not None:
                 activity_timestamps.append(ts)
@@ -254,15 +338,15 @@ def replay_trace(
             req_id = f.get('input_id')
             base = requests_by_id.get(req_id, {}) if type(req_id) is int else {}
             outcome = f.get('outcome')
-            acked = bool(f.get('acknowledged', outcome == 'acknowledged'))
+            acked = _resolve_acknowledged(f)
             written = f.get('written_at')
             returned = f.get('returned_at')
             duration_ms = (
                 round((float(returned) - float(written)) * 1000, 1)
-                if isinstance(written, (int, float)) and isinstance(returned, (int, float))
+                if _is_number(written) and _is_number(returned)
                 else None
             )
-            if acked and ts is not None:
+            if acked is True and ts is not None:
                 activity_timestamps.append(ts)
             inputs.append(
                 {
@@ -278,8 +362,135 @@ def replay_trace(
                     'cue_state': f.get('cue_state'),
                 }
             )
+        elif ev.event == 'press_result':
+            req_id = f.get('input_id')
+            base = requests_by_id.get(req_id, {}) if type(req_id) is int else {}
+            acked = _resolve_acknowledged(f)
+            outcome = f.get('outcome') or (
+                'acknowledged'
+                if acked is True
+                else 'unacknowledged'
+                if acked is False
+                else 'unknown'
+            )
+            submitted = f.get('submitted_at')
+            returned = f.get('returned_at')
+            duration_ms = (
+                round((float(returned) - float(submitted)) * 1000, 1)
+                if _is_number(submitted) and _is_number(returned)
+                else None
+            )
+            if acked is True and ts is not None:
+                activity_timestamps.append(ts)
+            inputs.append(
+                {
+                    'line': ev.line_number,
+                    'event': 'press_result',
+                    'input_id': req_id,
+                    'action': f.get('action', base.get('action')),
+                    'mode': base.get('mode'),
+                    'hold_seconds': base.get('hold_seconds'),
+                    'pressed': f.get('pressed') if isinstance(f.get('pressed'), bool) else None,
+                    'outcome': outcome,
+                    'acknowledged': acked,
+                    'duration_ms': duration_ms,
+                }
+            )
+        elif ev.event == 'release_result':
+            req_id = f.get('input_id')
+            base = requests_by_id.get(req_id, {}) if type(req_id) is int else {}
+            acked = _resolve_acknowledged(f)
+            outcome = f.get('outcome')
+            raw_req_hold = base.get('hold_seconds')
+            requested_hold_seconds = float(raw_req_hold) if _is_number(raw_req_hold) else None
+            raw_held = f.get('held_seconds')
+            held_seconds = float(raw_held) if _is_number(raw_held) else None
+            action = f.get('action', base.get('action'))
+            error = f.get('error')
+            if acked is True and ts is not None:
+                activity_timestamps.append(ts)
+            inputs.append(
+                {
+                    'line': ev.line_number,
+                    'event': 'release_result',
+                    'input_id': req_id,
+                    'action': action,
+                    'mode': base.get('mode'),
+                    'hold_seconds': requested_hold_seconds,
+                    'held_seconds': held_seconds,
+                    'outcome': outcome,
+                    'acknowledged': acked,
+                    'error': error,
+                }
+            )
+            release_results.append(
+                {
+                    'line': ev.line_number,
+                    'input_id': req_id,
+                    'action': action,
+                    'requested_hold_seconds': requested_hold_seconds,
+                    'held_seconds': held_seconds,
+                    'outcome': outcome,
+                    'acknowledged': acked,
+                    'error': error,
+                }
+            )
+        elif ev.event == 'next_result':
+            req_id = f.get('input_id')
+            base = requests_by_id.get(req_id, {}) if type(req_id) is int else {}
+            acked = _resolve_acknowledged(f)
+            outcome = f.get('outcome')
+            action = f.get('action') or base.get('action') or Battle.BTN_SWITCH_NEXT.value
+            predicted_target = f.get('predicted_target')
+            reason = f.get('reason')
+            if acked is True and ts is not None:
+                activity_timestamps.append(ts)
+            inputs.append(
+                {
+                    'line': ev.line_number,
+                    'event': 'next_result',
+                    'input_id': req_id,
+                    'action': action,
+                    'mode': base.get('mode'),
+                    'hold_seconds': base.get('hold_seconds'),
+                    'predicted_target': predicted_target,
+                    'outcome': outcome,
+                    'acknowledged': acked,
+                    'reason': reason,
+                }
+            )
+            next_results.append(
+                {
+                    'line': ev.line_number,
+                    'input_id': req_id,
+                    'action': action,
+                    'predicted_target': predicted_target,
+                    'outcome': outcome,
+                    'acknowledged': acked,
+                    'reason': reason,
+                }
+            )
+        elif ev.event == 'next_state_discarded':
+            req_id = f.get('input_id')
+            base = requests_by_id.get(req_id, {}) if type(req_id) is int else {}
+            next_state_discarded.append(
+                {
+                    'line': ev.line_number,
+                    'input_id': req_id,
+                    'action': base.get('action') or Battle.BTN_SWITCH_NEXT.value,
+                    'reason': f.get('reason'),
+                }
+            )
         elif ev.event == 'prompt_input':
-            if ts is not None:
+            acked = _resolve_acknowledged(f)
+            outcome = f.get('outcome') or (
+                'acknowledged'
+                if acked is True
+                else 'unacknowledged'
+                if acked is False
+                else 'unknown'
+            )
+            if acked is True and ts is not None:
                 activity_timestamps.append(ts)
             inputs.append(
                 {
@@ -287,8 +498,8 @@ def replay_trace(
                     'event': 'prompt_input',
                     'action': f.get('action'),
                     'target': f.get('target'),
-                    'outcome': 'submitted',
-                    'acknowledged': True,
+                    'outcome': outcome,
+                    'acknowledged': acked,
                 }
             )
         elif ev.event == 'input_cancelled':
@@ -301,8 +512,25 @@ def replay_trace(
                     'input_id': req_id,
                     'action': base.get('action'),
                     'mode': base.get('mode'),
+                    'hold_seconds': base.get('hold_seconds'),
                     'outcome': 'cancelled',
                     'acknowledged': False,
+                }
+            )
+        elif ev.event == 'input_error':
+            req_id = f.get('input_id')
+            base = requests_by_id.get(req_id, {}) if type(req_id) is int else {}
+            inputs.append(
+                {
+                    'line': ev.line_number,
+                    'event': 'input_error',
+                    'input_id': req_id,
+                    'action': f.get('action', base.get('action')),
+                    'mode': base.get('mode'),
+                    'hold_seconds': base.get('hold_seconds'),
+                    'outcome': 'error',
+                    'acknowledged': False,
+                    'error': f.get('error'),
                 }
             )
         elif ev.event == 'prompt_rejected':
@@ -375,24 +603,17 @@ def replay_trace(
                 }
             )
 
-    report: dict[str, Any] = {
-        'trace_file': str(trace_path),
-        'total_lines': total_lines,
-        'trace_events_count': len(events),
-        'event_counts': dict(sorted(counts.items())),
-        'hud_samples_count': len(hud_timestamps),
-        'matched_rules': matched_rules,
-        'inputs': inputs,
-        'prompt_rejection_counts': dict(sorted(prompt_rejection_counts.items())),
-        'prompt_rejections': prompt_rejections,
-        'dodge_blocking_guard_counts': dict(sorted(dodge_guard_counts.items())),
-        'dodge_rejections': dodge_rejections,
-        'stall_windows': stall_windows,
-        'limitations': [
-            'Trace replay reflects logged observations and controller replies only; HID acknowledgement is not proof of an in-game transition unless confirmed by a subsequent HUD sample.',
-            'OD_PLAYCOVER_TRACE=1 currently logs HUD resource gauges only for Remielle, Phoenix, and Velina plus Velina special_published; non-Velina special_ready, ultimate_ready, energy, other agent gauges, and target anomaly OCR states are not emitted in hud_observed.',
-        ],
+    input_summary: dict[str, int] = {
+        'total_records': len(inputs),
+        'acknowledged_true': sum(1 for item in inputs if item.get('acknowledged') is True),
+        'acknowledged_false': sum(1 for item in inputs if item.get('acknowledged') is False),
+        'acknowledged_unknown': sum(1 for item in inputs if item.get('acknowledged') is None),
+        'release_count': len(release_results),
+        'next_count': len(next_results),
     }
+
+    missing_signals: list[str] = []
+    preset_replay_block: dict[str, Any] | None = None
 
     if preset is not None:
         expanded = expand_preset(dict(preset))
@@ -434,34 +655,60 @@ def replay_trace(
                     }
                 )
             elif (
-                ev.event == 'prompt_observed'
-                and ev.fields.get('status') == 'recognized'
+                ev.event == 'chain_hud_resumed'
+                and isinstance(ev.fields.get('front'), str)
+                and ev.fields['front'] in AGENTS
             ):
-                targets = ev.fields.get('targets') or ()
+                latest_hud_sim_ts = sim_ts
+                latest_hud_signals = _hud_signals_from_fields(ev.fields)
+                preview.clock = max(preview.clock, sim_ts)
+                age = max(0.0, preview.clock - sim_ts)
+                step_signals = {k: (age, v) for k, v in latest_hud_signals.items()}
+                step_signals[Battle.PLAYCOVER_MISSED_CHAIN_HUD.value] = (0.0, 1)
+                step_idx += 1
+                res = preview.step(step_signals, None)
+                replayed_steps.append(
+                    {
+                        'source_line': ev.line_number,
+                        'source_event': 'chain_hud_resumed',
+                        'timestamp': ts,
+                        **serialize_step_result(preview, expanded, res, step_idx),
+                    }
+                )
+            elif (
+                ev.event == 'prompt_observed'
+                and ev.fields.get('status') in (None, 'recognized')
+            ):
+                parsed_targets = _iter_prompt_targets(ev.fields.get('targets'))
                 prompt_signals: dict[str, tuple[float, int]] = {}
                 eval_clock = max(preview.clock, sim_ts)
-                if latest_hud_sim_ts is not None and eval_clock >= latest_hud_sim_ts:
-                    hud_age = eval_clock - latest_hud_sim_ts
+                if latest_hud_sim_ts is not None:
+                    base_hud_age = max(0.0, eval_clock - latest_hud_sim_ts)
+                    team_obs = ev.fields.get('team_observed_at')
+                    cap_at = ev.fields.get('captured_at')
+                    team_age: float | None = None
+                    if (
+                        _is_number(team_obs)
+                        and float(team_obs) > 0
+                        and _is_number(cap_at)
+                    ):
+                        team_age = max(0.0, float(cap_at) - float(team_obs))
                     for k, v in latest_hud_signals.items():
-                        prompt_signals[k] = (hud_age, v)
+                        if team_age is not None and k.startswith(('前台-', '后台-')):
+                            prompt_signals[k] = (team_age, v)
+                        else:
+                            prompt_signals[k] = (base_hud_age, v)
                 trigger_events: list[str] = []
-                if isinstance(targets, (list, tuple)):
-                    for pair in targets:
-                        if not isinstance(pair, (list, tuple)) or len(pair) != 2:
-                            continue
-                        kind, target_name = pair
-                        prefix = _PROMPT_OBSERVATION_PREFIX.get(str(kind))
-                        if prefix is None or not isinstance(target_name, str):
-                            continue
-                        prompt_signals[f'{prefix}-{target_name}'] = (0.0, 1)
-                        trig = (
-                            Battle.STATUS_QUICK_ASSIST_READY.value
-                            if prefix == '快速支援'
-                            else Battle.STATUS_CHAIN_READY.value
-                        )
-                        prompt_signals[trig] = (0.0, 1)
-                        if trig not in trigger_events:
-                            trigger_events.append(trig)
+                for prefix, target_name in parsed_targets:
+                    prompt_signals[f'{prefix}-{target_name}'] = (0.0, 1)
+                    trig = (
+                        Battle.STATUS_QUICK_ASSIST_READY.value
+                        if prefix == '快速支援'
+                        else Battle.STATUS_CHAIN_READY.value
+                    )
+                    prompt_signals[trig] = (0.0, 1)
+                    if trig not in trigger_events:
+                        trigger_events.append(trig)
                 if trigger_events:
                     preview.clock = eval_clock
                     step_idx += 1
@@ -475,11 +722,74 @@ def replay_trace(
                         }
                     )
 
-        report['preset_replay'] = {
+        preset_replay_block = {
             'missing_trace_signals': missing_signals,
             'replayed_step_count': len(replayed_steps),
             'matched_step_count': sum(1 for item in replayed_steps if item['matched']),
             'steps': replayed_steps,
         }
+
+    hud_warnings: list[str] = []
+    if len(hud_timestamps) == 0:
+        hud_warnings.append(
+            'Zero hud_observed samples in trace; empty stall_windows does not indicate healthy combat coverage.'
+        )
+    if missing_gauge_samples_count > 0:
+        hud_warnings.append(
+            f'{missing_gauge_samples_count} hud_observed sample(s) recorded None for at least one HUD gauge; '
+            'affected frames omit those gauge signals during replay.'
+        )
+    if preset is not None and missing_signals:
+        examples = ', '.join(missing_signals[:5])
+        if len(missing_signals) > 5:
+            examples += f', ... (+{len(missing_signals) - 5} more)'
+        hud_warnings.append(
+            f'Preset references {len(missing_signals)} signal(s) not emitted by OD_PLAYCOVER_TRACE=1 ({examples}); '
+            'rules gated on those signals cannot be verified from trace alone.'
+        )
+
+    if len(hud_timestamps) == 0:
+        coverage_status = 'no_hud_samples'
+    elif (preset is not None and bool(missing_signals)) or missing_gauge_samples_count > 0:
+        coverage_status = 'partial'
+    else:
+        coverage_status = 'complete'
+
+    hud_coverage: dict[str, Any] = {
+        'hud_samples_count': len(hud_timestamps),
+        'prompt_samples_count': counts.get('prompt_observed', 0),
+        'chain_hud_resumed_count': counts.get('chain_hud_resumed', 0),
+        'missing_gauge_samples_count': missing_gauge_samples_count,
+        'missing_preset_signals': missing_signals if preset is not None else [],
+        'status': coverage_status,
+        'warnings': hud_warnings,
+    }
+
+    report: dict[str, Any] = {
+        'trace_file': str(trace_path),
+        'total_lines': total_lines,
+        'trace_events_count': len(events),
+        'event_counts': dict(sorted(counts.items())),
+        'hud_samples_count': len(hud_timestamps),
+        'hud_coverage': hud_coverage,
+        'matched_rules': matched_rules,
+        'inputs': inputs,
+        'input_summary': input_summary,
+        'release_results': release_results,
+        'next_results': next_results,
+        'next_state_discarded': next_state_discarded,
+        'prompt_rejection_counts': dict(sorted(prompt_rejection_counts.items())),
+        'prompt_rejections': prompt_rejections,
+        'dodge_blocking_guard_counts': dict(sorted(dodge_guard_counts.items())),
+        'dodge_rejections': dodge_rejections,
+        'stall_windows': stall_windows,
+        'limitations': [
+            'Trace replay reflects logged observations and controller replies only; HID acknowledgement is not proof of an in-game transition unless confirmed by a subsequent HUD sample.',
+            'OD_PLAYCOVER_TRACE=1 currently logs HUD resource gauges only for Remielle, Phoenix, and Velina plus Velina special_published; non-Velina special_ready, ultimate_ready, energy, other agent gauges, and target anomaly OCR states are not emitted in hud_observed.',
+        ],
+    }
+
+    if preset_replay_block is not None:
+        report['preset_replay'] = preset_replay_block
 
     return report
