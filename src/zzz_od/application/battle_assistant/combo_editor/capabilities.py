@@ -112,7 +112,10 @@ def step_operation(step: Step, team: Sequence[str], path: str) -> dict[str, Any]
 
 def detectable_states(team: Sequence[str], abnormal: bool = False) -> set[str]:
     """Return native signal names for a team of agent IDs."""
-    states = {*CONDITIONS.values(), Battle.STATUS_CHAIN_READY.value, '前台-能量'}
+    states = {
+        *CONDITIONS.values(), Battle.STATUS_CHAIN_READY.value, '前台-能量',
+        Battle.PLAYCOVER_MISSED_CHAIN_HUD.value, Battle.PLAYCOVER_MISSED_CHAIN_NEXT_ATTEMPT.value,
+    }
     for entry in AgentEnum:
         agent = entry.value
         if agent.agent_id not in team:
@@ -239,6 +242,10 @@ def _check_button(op: dict[str, Any], name: str, team: list[str], path: str) -> 
         fields.add('prompt_agent')
         if len(team) < 2 or op['prompt_agent'] not in team:
             raise ValueError(f'{path}.prompt_agent: select a teammate for this prompt.')
+    elif name == Battle.BTN_SWITCH_NEXT.value and 'after_chain_target' in op:
+        fields = {'op_name', 'after_chain_target', 'post_delay'}
+        if op['after_chain_target'] not in team:
+            raise ValueError(f'{path}.after_chain_target: select the intended Next teammate.')
     elif name in BUTTONS:
         fields.add('repeat')
         if type(op.get('repeat', 1)) is not int or op.get('repeat', 1) < 1:

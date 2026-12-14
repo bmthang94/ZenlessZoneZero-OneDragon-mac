@@ -17,6 +17,7 @@ from one_dragon.base.conditional_operation.operator import (
 from one_dragon.utils import thread_utils
 from one_dragon.utils.i18_utils import gt
 from one_dragon.utils.log_utils import log
+from zzz_od.auto_battle.atomic_op.btn_common import AtomicBtnCommon
 from zzz_od.auto_battle.atomic_op.btn_lock import AtomicBtnLock
 from zzz_od.auto_battle.atomic_op.conditional_step import AtomicConditionalStep
 from zzz_od.auto_battle.atomic_op.turn import AtomicTurn
@@ -44,6 +45,7 @@ _PROMPT_TRIGGERS = frozenset((
 ))
 _REMIELLE_RECOVERY_BRANCHES = frozenset((
     'Request Phoenix', 'Retry one interrupted Shift after Chain', 'Retry one missed Phoenix handoff from fresh Remielle',
+    'Recover one Phoenix handoff after missed Chain',
 ))
 _prompt_rule_miss: ContextVar[list[PromptTiming] | None] = ContextVar('prompt_rule_miss', default=None)
 
@@ -180,6 +182,7 @@ class AutoBattleOperator(ConditionalOperator):
 
     def _match_scene(self, scene: Scene, now: float) -> tuple[ExecutionInfo | None, bool]:
         recovery = None
+        recovery_frame = None
         if (scene is self.normal_scene and self.has_targeted_prompts
                 and getattr(self.ctx.ctx, 'is_playcover_touch_ui', False)):
             in_battle = self.ctx.last_check_in_battle
@@ -192,6 +195,7 @@ class AutoBattleOperator(ConditionalOperator):
                 if recovery is not None:
                     self._trace_remielle_recovery_miss(scene, now, recovery, blocked)
                 return None, False
+            recovery_frame = self.ctx._playcover_prompts.missed_chain_hud_at
         trace_due = (
             scene is self.normal_scene and now >= self._next_velina_miss_trace
             and playcover_trace_enabled()
@@ -200,6 +204,11 @@ class AutoBattleOperator(ConditionalOperator):
         recovery_due = recovery is not None and (recovery.hud_returned, 'no_match') not in recovery.misses
         version = self.state_record_service.observation_version(scene.usage_states) if trace_due or recovery_due else None
         info, stable_miss = super()._match_scene(scene, now)
+        if info is not None and recovery_frame is not None:
+            info.op_list = [
+                op.for_recovery_frame(recovery_frame) if isinstance(op, AtomicBtnCommon) and op.after_chain_tap else op
+                for op in info.op_list
+            ]
         prompt_miss = _prompt_rule_miss.get()
         if prompt_miss is not None and stable_miss:
             prompt_miss.append(self.ctx.playcover_prompt_observation_timing(now))

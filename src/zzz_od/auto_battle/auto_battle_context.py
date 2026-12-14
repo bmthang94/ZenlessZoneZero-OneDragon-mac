@@ -37,6 +37,7 @@ from zzz_od.auto_battle.auto_battle_state_record_service import (
 )
 from zzz_od.auto_battle.auto_battle_target_context import AutoBattleTargetContext
 from zzz_od.auto_battle.playcover_prompts import (
+    MISSED_CHAIN_HUD_MAX_AGE,
     PROMPT_CONFIRM_SECONDS,
     PROMPT_MAX_AGE,
     AssistHudRefresh,
@@ -435,7 +436,12 @@ class AutoBattleContext:
         self.state_record_service.update_state(StateRecord(e, finish_time))
         self._emit_debug_action(e)
 
-    def switch_next(self, press: bool = False, press_time: float | None = None, release: bool = False) -> None:
+    def switch_next(
+        self, press: bool = False, press_time: float | None = None, release: bool = False, *,
+        after_chain_target: str | None = None, after_chain_frame: float | None = None,
+    ) -> bool | None:
+        if after_chain_target is not None and (after_chain_frame is None or press or release):
+            return False
         e = BattleStateEnum.BTN_SWITCH_NEXT.value
         if press:
             e += '-按下'
@@ -449,17 +455,35 @@ class AutoBattleContext:
         if release:
             self.ctx.controller.switch_next(press=press, press_time=press_time, release=True)
             self.state_record_service.update_state(StateRecord(e, time.time()))
-        elif not self._dispatch_next(e, check_agent=True, press=press, press_time=press_time):
-            return
+        elif not self._dispatch_next(
+            e, check_agent=True, press=press, press_time=press_time, after_chain_target=after_chain_target,
+            after_chain_frame=after_chain_frame,
+        ):
+            return False if after_chain_target is not None else None
         self._emit_debug_action(e)
+        return True if after_chain_target is not None else None
 
     def _dispatch_next(
         self, button: str, *, check_agent: bool, press: bool = False, press_time: float | None = None,
+        after_chain_target: str | None = None, after_chain_frame: float | None = None,
     ) -> bool:
         team = self.agent_context.team_info
+        service = self.state_record_service
+        tracker = self._playcover_prompts
+        session = service.started_at
         with team.update_agent_lock:
             started = time.time()
             order = team.next_agent_order()
+        recovery_frame = after_chain_frame
+        if after_chain_target is not None:
+            if (not self.ctx.is_playcover_touch_ui or not order or order[0].agent is None
+                    or order[0].agent.agent_name != after_chain_target):
+                return False
+            with tracker.lock:
+                if (recovery_frame is None or recovery_frame != tracker.missed_chain_hud_at
+                        or tracker.claimed_recovery_hud_at == recovery_frame):
+                    return False
+                tracker.claimed_recovery_hud_at = recovery_frame
 
         input_id = current_input_trace_id()
         write_attempted_at = None
@@ -467,12 +491,47 @@ class AutoBattleContext:
         def before_traced_write() -> None:
             nonlocal write_attempted_at
             check_dispatch()
+            if recovery_frame is not None:
+                with ExitStack() as held:
+                    for lock in (tracker.lock, team.update_agent_lock):
+                        if not lock.acquire(blocking=False):
+                            raise PromptExpired('recovery_observation_busy')
+                        held.callback(lock.release)
+                    if (recovery_frame != tracker.missed_chain_hud_at
+                            or tracker.sample is None or tracker.sample.captured_at != recovery_frame
+                            or recovery_frame != team.observed_at or recovery_frame <= team.last_touch_at
+                            or not 0 <= time.time() - recovery_frame <= MISSED_CHAIN_HUD_MAX_AGE
+                            or tracker.sample.targets or tracker.pending is not None
+                            or [info.agent for info in team.next_agent_order()] != [info.agent for info in order]
+                            or self._stopping or not self.last_check_in_battle
+                            or tracker is not self._playcover_prompts or team is not self.agent_context.team_info
+                            or session != service.started_at):
+                        raise PromptExpired('recovery_observation_changed_or_expired')
+                    check_dispatch()
+                    # An error after this point cannot prove the click was unsent.
+                    tracker.end_chain_recovery()
             write_attempted_at = time.time()
 
         # The submission timestamp may be absent when the helper errors after a write.
         # Keep the existing last-moment cancellation check on both paths.
-        with observe_mouse_input(before_traced_write if input_id is not None else check_dispatch) as submission:
-            result = self.ctx.controller.switch_next(press=press, press_time=press_time, release=False)
+        before_write = before_traced_write if input_id is not None or after_chain_target is not None else check_dispatch
+        try:
+            with observe_mouse_input(before_write) as submission:
+                result = self.ctx.controller.switch_next(press=press, press_time=press_time, release=False)
+        except PromptExpired as exc:
+            if recovery_frame is None:
+                raise
+            if input_id is not None:
+                trace_playcover('next_result', input_id=input_id, outcome='rejected', reason=str(exc))
+            return False
+        finally:
+            if recovery_frame is not None and write_attempted_at is not None:
+                with service.session_lock:
+                    if tracker is self._playcover_prompts and session == service.started_at:
+                        service.batch_update_states([
+                            StateRecord(BattleStateEnum.PLAYCOVER_MISSED_CHAIN_NEXT_ATTEMPT.value, write_attempted_at),
+                            StateRecord(BattleStateEnum.PLAYCOVER_MISSED_CHAIN_HUD.value, write_attempted_at, is_clear=True),
+                        ])
         if input_id is not None:
             target = order[0].agent if order else None
             outcome = (
@@ -487,11 +546,10 @@ class AutoBattleContext:
                 write_attempted_at=write_attempted_at,
                 predicted_target=target.agent_id if target is not None else None,
             )
-        if result is False:
+        if result is False or (after_chain_target is not None and result is not True):
             return False
         # Keep the original attempt time for session ownership and keyboard prediction.
         cutoff = submission.submitted_at if result is True and submission.submitted_at is not None else started
-        service = self.state_record_service
         with service.session_lock:
             if team is not self.agent_context.team_info or started < service.started_at:
                 if input_id is not None:
@@ -849,6 +907,8 @@ class AutoBattleContext:
                 tracker.consumed = True
                 attempted_at = time.time()
                 tracker.pending = agent_name, attempted_at
+                if action != PromptAction.ASSIST:
+                    tracker.chain_input_attempted = True
 
         result = False
         try:
@@ -991,6 +1051,16 @@ class AutoBattleContext:
             reserves = {info.agent.agent_name for info in team.agent_list[1:] if info.agent is not None}
             order = tuple(info.agent for info in team.agent_list) if assist_check is AgentCheckResult.INTERVAL else ()
             team_observation = (team.observed_at, team.last_touch_at) if tracing else None
+            accepted_hud = (in_battle and assist_check is AgentCheckResult.OBSERVED
+                            and team.observed_at == captured_at > team.last_touch_at
+                            and len(candidates) == len(team.agent_list) == 3)
+        if accepted_hud and tracker.last_chain_offer_at is not None:
+            # The returning lineup and its front HUD readings must come from the same frame.
+            accepted_hud = all(
+                (record := service.latest_trace_record(state.state_name)) is not None
+                and record.trigger_time == captured_at and record.value is not None and not record.is_clear
+                for state in candidates[0][0].state_list or ()
+            )
         if timing is not None:
             timing.mark(f'{stage}_team_ready_ms')
             timing.fields['team_observed_at'] = team_observation[0]
@@ -1082,6 +1152,9 @@ class AutoBattleContext:
             with tracker.lock:
                 if tracker.sample is not sample:
                     return
+                if (accepted_hud and tracker.last_chain_offer_at is not None
+                        and tracker.accept_battle_hud(captured_at, time.time(), has_assist=bool(targets))):
+                    updates.append(StateRecord(BattleStateEnum.PLAYCOVER_MISSED_CHAIN_HUD.value, captured_at))
                 if tracing:
                     recovery = self._note_chain_recovery(tracker, sample, offered, in_battle)
             service.batch_update_states(updates)

@@ -44,6 +44,8 @@ class PromptAction(StrEnum):
 TARGETED_PROMPT_ACTIONS = frozenset(action.value for action in PromptAction)
 PROMPT_MAX_AGE = 0.65
 PROMPT_CONFIRM_SECONDS = 1.6
+MISSED_CHAIN_HUD_MAX_AGE = 0.45
+_MISSED_CHAIN_MAX_GAP = 3.0
 _PROMPT_REARM_SECONDS = 0.15
 _QUICK_RECT = Rect(1638, 632, 1810, 792)
 _QUICK_CENTER = Point(1720, 709)
@@ -163,6 +165,10 @@ class PlayCoverPrompts:
         self.absent_since: float | None = None
         self.offer: tuple[tuple[PromptAction, str], ...] = ()
         self.pending: tuple[str, float] | None = None
+        self.last_chain_offer_at: float | None = None
+        self.chain_input_attempted: bool = False
+        self.missed_chain_hud_at: float | None = None
+        self.claimed_recovery_hud_at: float | None = None
         self.chain_recovery_trace: ChainRecoveryTrace | None = None
 
     def observe(self, sample: PromptSample) -> bool:
@@ -176,6 +182,10 @@ class PlayCoverPrompts:
                 self.absent_since = None
                 self.offer = ()
                 self.pending = None
+                self.last_chain_offer_at = None
+                self.chain_input_attempted = False
+                self.missed_chain_hud_at = None
+                self.claimed_recovery_hud_at = None
             if not sample.targets:
                 if self.absent_since is None:
                     self.absent_since = sample.captured_at
@@ -190,7 +200,29 @@ class PlayCoverPrompts:
                     self.offer = identity
                 self.absent_since = None
             self.sample = sample
+            if sample.dispatchable and any(action != PromptAction.ASSIST for action, _ in sample.targets):
+                self.last_chain_offer_at = sample.captured_at
+                self.missed_chain_hud_at = None
             return True
+
+    def accept_battle_hud(self, captured_at: float, now: float, *, has_assist: bool) -> bool:
+        """Offer recovery on a fresh battle frame, under the tracker lock."""
+        last_offer = self.last_chain_offer_at
+        if last_offer is None or captured_at <= last_offer:
+            return False
+        fresh = 0 <= now - captured_at <= MISSED_CHAIN_HUD_MAX_AGE
+        expired = now - last_offer > _MISSED_CHAIN_MAX_GAP
+        if expired or self.chain_input_attempted or has_assist:
+            self.end_chain_recovery()
+        if self.last_chain_offer_at is None or not fresh or self.pending is not None:
+            return False
+        self.missed_chain_hud_at = captured_at
+        return True
+
+    def end_chain_recovery(self) -> None:
+        self.last_chain_offer_at = None
+        self.chain_input_attempted = False
+        self.missed_chain_hud_at = None
 
     def eligible(self, action: PromptAction, name: str, now: float, session: float) -> PromptTarget | None:
         sample = self.sample

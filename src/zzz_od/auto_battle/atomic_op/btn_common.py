@@ -5,6 +5,7 @@ import time
 from collections.abc import Callable
 from copy import copy
 from enum import IntEnum, StrEnum
+from functools import partial
 from typing import TYPE_CHECKING, ClassVar
 
 from one_dragon.base.conditional_operation.atomic_op import AtomicOp
@@ -64,6 +65,9 @@ class AtomicBtnCommon(AtomicOp):
         self._status: BtnRunStatus = BtnRunStatus.WAIT
         self._update_lock: threading.Lock = threading.Lock()
         self._held: bool = False
+        self.after_chain_tap: bool = (
+            op_name == BattleStateEnum.BTN_SWITCH_NEXT.value and 'after_chain_target' in op_def.original_data
+        )
         self._method: Callable[[bool, float | None, bool], bool | None] = None
         self._trace_button: bool = op_name in (
             BattleStateEnum.BTN_SWITCH_NORMAL_ATTACK.value,
@@ -73,7 +77,13 @@ class AtomicBtnCommon(AtomicOp):
         if op_name == BattleStateEnum.BTN_DODGE.value:
             self._method = self.ctx.dodge
         elif op_name == BattleStateEnum.BTN_SWITCH_NEXT.value:
-            self._method = self.ctx.switch_next
+            if self.after_chain_tap:
+                target = op_def.original_data['after_chain_target']
+                if not isinstance(target, str) or not target or self.is_press or self.is_release or self.repeat_times != 1:
+                    raise ValueError('A post-Chain Next requires one tap and its expected target.')
+                self._method = partial(self.ctx.switch_next, after_chain_target=target)
+            else:
+                self._method = self.ctx.switch_next
         elif op_name == BattleStateEnum.BTN_SWITCH_PREV.value:
             self._method = self.ctx.switch_prev
         elif op_name == BattleStateEnum.BTN_SWITCH_BACKUP.value:
@@ -112,6 +122,11 @@ class AtomicBtnCommon(AtomicOp):
         action._held = False
         return action
 
+    def for_recovery_frame(self, captured_at: float) -> AtomicBtnCommon:
+        action = copy(self)
+        action._method = partial(self._method, after_chain_frame=captured_at)
+        return action
+
     def execute(self) -> bool | None:
         with self._update_lock:
             if self._status != BtnRunStatus.WAIT:
@@ -146,7 +161,7 @@ class AtomicBtnCommon(AtomicOp):
                     release=self.is_release,
                 )
                 dispatched = True
-            if self.is_press and result is False:
+            if (self.is_press or self.after_chain_tap) and result is False:
                 with self._update_lock:
                     if self._status == BtnRunStatus.RUNNING:
                         self._held = held_before

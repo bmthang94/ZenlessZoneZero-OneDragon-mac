@@ -41,6 +41,6 @@ class OperationDef:
                 "way", "press", "repeat",
                 "seconds",
                 "state", "state_list", "seconds", "seconds_add", "value", "add",
-                "agent_name", "prompt_agent"
+                "agent_name", "prompt_agent", "after_chain_target"
             ]:
                 raise ValueError(f"未知字段 {k}")

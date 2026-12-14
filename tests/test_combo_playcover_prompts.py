@@ -1109,6 +1109,157 @@ def test_automatic_builds_velina_energy_when_missed_assist_leaves_no_entry_stock
     assert pipe.positions[-1] == trace.controller.TOUCH_BUTTON_POS['special_attack'].tuple()
 
 
+@pytest.mark.parametrize('trace_enabled', [False, True])
+@pytest.mark.parametrize('case', [
+    'fresh', 'no_chain', 'old_chain', 'submitted_chain', 'missing_gauge', 'stale_hud', 'wrong_order',
+    'active_assist', 'stopped', 'late_team', 'new_chain', 'stale_at_write', 'superseded_before_start', 'denied', 'lost_ack',
+])
+def test_automatic_recovers_once_from_a_missed_chain_after_shift(
+    replay: tuple[Trace, Pipe], templates: TemplateLoader, automatic: AutoBattleOperator,
+    monkeypatch: pytest.MonkeyPatch, case: str, trace_enabled: bool,
+) -> None:
+    trace, pipe = replay
+    battle = trace.battle
+    battle.ctx.template_loader = templates
+    agent = battle.agent_context
+    agent.init_auto_op(automatic)
+    service = battle.state_record_service
+    tracker = battle._playcover_prompts
+    clock = SimpleNamespace(now=0.0)
+    wall_time = SimpleNamespace(time=lambda: clock.now)
+    monkeypatch.setattr(auto_battle_context, 'time', wall_time)
+    monkeypatch.setenv('OD_PLAYCOVER_TRACE', str(int(trace_enabled)))
+    waits = []
+    monkeypatch.setattr(btn_common, 'time', SimpleNamespace(sleep=waits.append))
+    base = time.time()
+    captured_at = base + 2.231842
+    now = base + 2.568639
+    gauge = '蕾米埃尔-浮晖'
+    attempted = Battle.PLAYCOVER_MISSED_CHAIN_NEXT_ATTEMPT.value
+
+    lineup = TEAM
+    radiance = 97
+
+    def portraits(_screen: np.ndarray) -> list[tuple[object, None]]:
+        return [(AGENTS[name], None) for name in lineup]
+
+    def readings(_screen: np.ndarray, stamp: float, *_: object) -> tuple[list, list, list, list[StateRecord]]:
+        return [], [], [], [
+            StateRecord('蕾米埃尔-虚曜', stamp, 0),
+            StateRecord(gauge, stamp, radiance, is_clear=case == 'missing_gauge' and stamp == captured_at),
+        ]
+
+    monkeypatch.setattr(agent, '_check_agent_in_parallel', portraits)
+    monkeypatch.setattr(agent, '_check_all_agent_state', readings)
+    empty = np.zeros((1080, 1920, 3), dtype=np.uint8)
+    offered = chain_screen(templates, 'velina', 'phoenix')
+    offered[869:886, 813:1082] = (211, 106, 42)
+    clock.now = base - .4
+    battle._check_playcover_agent_and_assist(empty, base - .61)
+    assert agent.team_info.observed_at == base - .61
+    if case != 'no_chain':
+        stamp = base - .6 if case == 'old_chain' else base + 1.204339
+        clock.now = stamp + .22
+        battle.last_check_in_battle = False
+        battle._observe_playcover_prompts(offered, stamp, in_battle=False)
+        assert tracker.last_chain_offer_at == stamp
+        if case == 'submitted_chain':
+            tracker.chain_input_attempted = True
+        battle._observe_playcover_prompts(empty, stamp + .15, in_battle=False)
+    service.batch_update_states([
+        StateRecord('自定义-Shift attempted', base - 1.7931578),
+        StateRecord('自定义-Shift input returned', base + .5082161),
+    ])
+    clock.now = captured_at + (.451 if case == 'stale_hud' else .315229)
+    battle.last_check_in_battle = True
+    if case == 'wrong_order':
+        lineup = [TEAM[0], TEAM[2], TEAM[1]]
+    battle._check_playcover_agent_and_assist(assist_screen(templates) if case == 'active_assist' else empty, captured_at)
+    assert agent.team_info.observed_at == captured_at
+    clock.now = max(now, clock.now)
+    info, _ = automatic._match_scene(automatic.normal_scene, clock.now)
+    denied_at_match = {'no_chain', 'old_chain', 'submitted_chain', 'missing_gauge', 'stale_hud', 'wrong_order', 'active_assist'}
+    if case in denied_at_match:
+        assert info is None or 'Recover one Phoenix handoff' not in info.expr_display
+        assert not pipe.writes
+        assert service.get_state_recorder(attempted).last_record_time <= 0
+        return
+
+    assert info is not None and 'Recover one Phoenix handoff' in info.expr_display
+    assert tracker.missed_chain_hud_at == captured_at
+    guard_cases = {'stopped', 'late_team', 'new_chain', 'stale_at_write', 'superseded_before_start'}
+    run = OperationExecutor(info.op_list, clock.now)
+    if case in guard_cases:
+        if case == 'superseded_before_start':
+            radiance = 80
+            newer_hud = captured_at + .25
+            battle._check_playcover_agent_and_assist(empty, newer_hud)
+            assert tracker.missed_chain_hud_at == newer_hud
+            future = run.run_async()
+            radiance = 97
+        else:
+            entered = pipe.block_command(monkeypatch)
+            with pipe.mouse._lock:
+                future = run.run_async()
+                assert entered.wait(2)
+                if case == 'stopped':
+                    assert not run.stop()
+                elif case == 'late_team':
+                    lineup = [TEAM[0], TEAM[2], TEAM[1]]
+                    battle._check_playcover_agent_and_assist(empty, captured_at + .25)
+                elif case == 'new_chain':
+                    battle.last_check_in_battle = False
+                    battle._observe_playcover_prompts(offered, captured_at + .25, in_battle=False)
+                else:
+                    clock.now = captured_at + .451
+        assert not future.result(3)
+        assert not pipe.writes
+        assert not waits
+        assert service.get_state_recorder(attempted).last_record_time <= 0
+        assert service.get_state_recorder('自定义-Phoenix requested').last_record_time <= 0
+        assert service.get_state_recorder('自定义-Phoenix handoff retried').last_record_time <= 0
+        lineup = TEAM
+        clock.now = base + 3.05
+        battle.last_check_in_battle = True
+        new_hud = clock.now - .25
+        battle._check_playcover_agent_and_assist(empty, new_hud)
+        fresh, _ = automatic._match_scene(automatic.normal_scene, clock.now)
+        assert fresh is not None and 'Recover one Phoenix handoff' in fresh.expr_display
+        assert OperationExecutor(fresh.op_list, clock.now).run_async().result(3)
+        assert pipe.writes == ['click 1 100']
+    else:
+        if case == 'denied':
+            pipe.response = 'ERROR locked'
+        elif case == 'lost_ack':
+            pipe.response = 'timeout'
+        assert run.run_async().result(3) is (case == 'fresh')
+        assert pipe.writes == ['click 1 100']
+        assert pipe.positions == [trace.controller.TOUCH_BUTTON_POS['switch_next'].tuple()]
+        assert (service.get_state_recorder(Battle.BTN_SWITCH_NEXT.value).last_record_time > 0) is (case == 'fresh')
+        assert tracker.missed_chain_hud_at is None
+    assert service.get_state_recorder(attempted).last_record_time > 0
+    assert waits == ([] if case in ('denied', 'lost_ack') else [0.8])
+
+    # Even a subsequent selector and good HUD cannot duplicate an attempt
+    # once the device may have received the command.
+    lineup = TEAM
+    clock.now = base + 3.25
+    battle.last_check_in_battle = False
+    battle._observe_playcover_prompts(offered, clock.now - .05, in_battle=False)
+    clock.now = base + 3.7
+    battle.last_check_in_battle = True
+    battle._check_playcover_agent_and_assist(empty, clock.now - .25)
+    assert automatic._match_scene(automatic.normal_scene, clock.now)[0] is None
+
+    # No late Shift restart or second Next, even with another fresh matching HUD.
+    lineup = TEAM
+    clock.now = base + 6
+    battle.last_check_in_battle = True
+    battle._check_playcover_agent_and_assist(empty, clock.now - .25)
+    assert automatic._match_scene(automatic.normal_scene, clock.now)[0] is None
+    assert pipe.writes == ['click 1 100']
+
+
 @pytest.mark.parametrize('release_rejected', [False, True])
 def test_fan_marks_return_after_release_and_before_settle(
     replay: tuple[Trace, Pipe], automatic: AutoBattleOperator, monkeypatch: pytest.MonkeyPatch,

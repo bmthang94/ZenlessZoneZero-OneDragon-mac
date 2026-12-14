@@ -12,7 +12,7 @@ from zzz_od.application.battle_assistant.combo_editor.storage import (
 )
 from zzz_od.application.battle_assistant.combo_editor.touch import validate_touch_preset
 from zzz_od.auto_battle.auto_battle_state import BattleStateEnum as Battle
-from zzz_od.auto_battle.playcover_prompts import PromptAction
+from zzz_od.auto_battle.playcover_prompts import MISSED_CHAIN_HUD_MAX_AGE, PromptAction
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
@@ -120,7 +120,23 @@ def derive_automatic_rotation(guide: dict[str, Any]) -> dict[str, Any]:
         'operations': [_flag(shift_retry), *deepcopy(shift['operations'])],
     })
     phoenix_retry = '自定义-Phoenix handoff retried'
-    remielle.insert(remielle.index(_find(remielle, 'Request Phoenix')) + 1, {
+    request_phoenix = remielle.index(_find(remielle, 'Request Phoenix'))
+    remielle.insert(request_phoenix + 1, {
+        'debug_name': 'Recover one Phoenix handoff after missed Chain',
+        'states': (
+            f'[{Battle.PLAYCOVER_MISSED_CHAIN_HUD.value}, 0, {MISSED_CHAIN_HUD_MAX_AGE}]'
+            f' & ![{Battle.PLAYCOVER_MISSED_CHAIN_NEXT_ATTEMPT.value}, 0, 3.5]'
+            ' & [自定义-Shift attempted, 2, 7] & [自定义-Shift input returned, 0, 3.5]'
+            ' & !([自定义-Shift attempted, 2, 4] & [自定义-Shift input returned, 0, 1.6])'
+            ' & ![自定义-Phoenix requested, 0, 999999] & ![自定义-Manual handoff needed, 0, 999999]'
+            ' & [蕾米埃尔-虚曜, 0, 0.45]{0, 0} & [蕾米埃尔-浮晖, 0, 0.45]{90, 100}'
+            ' & ![按键可用-快速支援, 0, 0.45]'
+        ),
+        'operations': [
+            {'op_name': Battle.BTN_SWITCH_NEXT.value, 'post_delay': 0.8, 'after_chain_target': PHOENIX},
+        ],
+    })
+    remielle.insert(request_phoenix + 2, {
         'debug_name': 'Retry one missed Phoenix handoff from fresh Remielle',
         'states': (
             f'[自定义-Phoenix requested, 3, 7] & ![{phoenix_retry}, 0, 999999]'
