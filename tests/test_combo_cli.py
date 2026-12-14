@@ -168,6 +168,94 @@ def test_cli_generate_and_validate_team_and_preset_files(
     assert allowed['ok'] is True and allowed['touch_checked'] is False
 
 
+def test_cli_generate_guards_same_file_existing_targets_symlinks_and_auto_battle(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    team_copy = tmp_path / 'team.yml'
+    original_team_bytes = MIYABI_DESC.read_bytes()
+    team_copy.write_bytes(original_team_bytes)
+
+    # 1. In-place `generate team.yml -o team.yml` is refused and preserves input bytes.
+    same = run_cli_json(
+        'generate', str(team_copy), '-o', str(team_copy), capsys=capsys, expect_code=1
+    )
+    assert same['ok'] is False and 'input team description' in same['error']
+    assert team_copy.read_bytes() == original_team_bytes
+
+    # 2. Case-alias and hardlink to the input team file are refused.
+    case_alias = tmp_path / 'TEAM.YML'
+    case_res = run_cli_json(
+        'generate', str(team_copy), '-o', str(case_alias), capsys=capsys, expect_code=1
+    )
+    assert case_res['ok'] is False
+    assert team_copy.read_bytes() == original_team_bytes
+
+    hardlink = tmp_path / 'hardlink_team.yml'
+    os.link(team_copy, hardlink)
+    link_res = run_cli_json(
+        'generate', str(team_copy), '-o', str(hardlink), capsys=capsys, expect_code=1
+    )
+    assert link_res['ok'] is False
+    assert team_copy.read_bytes() == original_team_bytes
+
+    # 3. Existing unrelated output file is never overwritten by generate.
+    unrelated = tmp_path / 'unrelated.yml'
+    unrelated.write_text('keep: true\n', encoding='utf-8')
+    over = run_cli_json(
+        'generate', str(team_copy), '-o', str(unrelated), capsys=capsys, expect_code=1
+    )
+    assert over['ok'] is False and 'overwrite' in over['error']
+    assert unrelated.read_text(encoding='utf-8') == 'keep: true\n'
+
+    # 4. Live symlinks and dangling symlinks are refused without creating targets.
+    missing_target = tmp_path / 'never_created.yml'
+    dangling = tmp_path / 'dangling.yml'
+    dangling.symlink_to(missing_target)
+    dang_res = run_cli_json(
+        'generate', str(team_copy), '-o', str(dangling), capsys=capsys, expect_code=1
+    )
+    assert dang_res['ok'] is False and 'symlink' in dang_res['error']
+    assert not missing_target.exists()
+
+    # 5. Any `config/auto_battle` directory (direct or via directory symlink) is refused.
+    isolated_ab = tmp_path / 'isolated-case' / 'config' / 'auto_battle'
+    isolated_ab.mkdir(parents=True)
+    existing_preset = isolated_ab / 'existing.yml'
+    existing_preset.write_text('team_list: [["蕾米埃尔"]]\n', encoding='utf-8')
+    ab_res = run_cli_json(
+        'generate',
+        str(team_copy),
+        '-o',
+        str(existing_preset),
+        capsys=capsys,
+        expect_code=1,
+    )
+    assert ab_res['ok'] is False and 'auto_battle' in ab_res['error']
+    assert existing_preset.read_text(encoding='utf-8') == 'team_list: [["蕾米埃尔"]]\n'
+
+    ab_fresh = run_cli_json(
+        'generate',
+        str(team_copy),
+        '-o',
+        str(isolated_ab / 'brand_new.yml'),
+        capsys=capsys,
+        expect_code=1,
+    )
+    assert ab_fresh['ok'] is False and 'install' in ab_fresh['error']
+
+    alias_dir = tmp_path / 'preset_alias'
+    alias_dir.symlink_to(isolated_ab)
+    alias_res = run_cli_json(
+        'generate',
+        str(team_copy),
+        '-o',
+        str(alias_dir / 'via_alias.yml'),
+        capsys=capsys,
+        expect_code=1,
+    )
+    assert alias_res['ok'] is False and 'auto_battle' in alias_res['error']
+
+
 def test_cli_simulate_single_and_multistep_states(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:

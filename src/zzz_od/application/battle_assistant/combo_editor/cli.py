@@ -5,7 +5,9 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import sys
+import unicodedata
 from contextlib import contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -167,18 +169,103 @@ def _cmd_validate(args: argparse.Namespace) -> tuple[dict[str, Any], str]:
     return payload, text
 
 
+def _norm_key(text: str) -> str:
+    return unicodedata.normalize('NFKC', text).casefold()
+
+
+def _in_managed_auto_battle(directory: Path) -> bool:
+    managed_roots = {
+        (Path(os_utils.get_work_dir()).resolve(strict=False) / 'config' / 'auto_battle'),
+        (Path.cwd().resolve(strict=False) / 'config' / 'auto_battle'),
+    }
+    for candidate in (directory, *directory.parents):
+        if candidate in managed_roots:
+            return True
+        if (
+            _norm_key(candidate.name) == 'auto_battle'
+            and _norm_key(candidate.parent.name) == 'config'
+        ):
+            return True
+    return False
+
+
+def _safe_write_generated_output(
+    team_path: Path, out_path: Path, payload_bytes: bytes
+) -> None:
+    if out_path.name in ('', '.', '..'):
+        raise ValueError(f'Expected an output file path, got: {out_path}')
+    if out_path.is_symlink():
+        raise ValueError(f'Refusing to write through symlink: {out_path}')
+
+    abs_parent = out_path.absolute().parent
+    real_parent = out_path.parent.resolve(strict=False)
+    if _in_managed_auto_battle(abs_parent) or _in_managed_auto_battle(real_parent):
+        raise ValueError(
+            f'Refusing to write directly into managed auto_battle directory: {out_path}. '
+            'Generate to a staging path and publish via "install --name <Name> [--replace]".'
+        )
+
+    real_team = team_path.resolve(strict=True)
+    team_stat = os.stat(team_path, follow_symlinks=False)
+    if (real_parent / out_path.name) == real_team or (
+        real_parent == real_team.parent
+        and _norm_key(out_path.name) == _norm_key(real_team.name)
+    ):
+        raise ValueError(
+            f'Refusing to overwrite input team description: {out_path}. '
+            'Choose a distinct output path.'
+        )
+
+    if os.path.lexists(out_path):
+        out_lstat = os.lstat(out_path)
+        if os.path.samestat(team_stat, out_lstat):
+            raise ValueError(
+                f'Refusing to overwrite input team description via hardlink or alias: {out_path}.'
+            )
+        raise ValueError(
+            f'Refusing to overwrite existing path: {out_path}. '
+            'Choose a new staging path or use "install --replace" for presets.'
+        )
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    resolved_created_parent = out_path.parent.resolve(strict=True)
+    if _in_managed_auto_battle(resolved_created_parent):
+        raise ValueError(
+            f'Refusing to write into managed auto_battle directory: {out_path}. '
+            'Use "install --name <Name> [--replace]" instead.'
+        )
+
+    target_key = _norm_key(out_path.name)
+    dir_fd = os.open(out_path.parent, os.O_DIRECTORY)
+    try:
+        for existing_name in os.listdir(dir_fd):
+            if _norm_key(existing_name) == target_key:
+                raise ValueError(
+                    f'Refusing to overwrite existing file or case-alias {existing_name!r} in {out_path.parent}.'
+                )
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0)
+        try:
+            fd = os.open(out_path.name, flags, 0o600, dir_fd=dir_fd)
+        except OSError as exc:
+            raise ValueError(f'Cannot create output file {out_path}: {exc}') from exc
+        with os.fdopen(fd, 'wb') as stream:
+            stream.write(payload_bytes)
+            stream.flush()
+            os.fsync(stream.fileno())
+    finally:
+        os.close(dir_fd)
+
+
 def _cmd_generate(args: argparse.Namespace) -> tuple[dict[str, Any], str]:
     team_path = Path(args.team_file)
     out_path = Path(args.output)
-    if out_path.exists() and out_path.is_symlink():
-        raise ValueError(f'Refusing to write through symlink: {out_path}')
     touch = not args.no_touch
     description = load_team_description(team_path)
     preset = compile_team_description(description, check_touch=touch)
     rendered = dump_preset_yaml(preset)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(rendered, encoding='utf-8')
-    digest = hashlib.sha256(rendered.encode('utf-8')).hexdigest()
+    encoded = rendered.encode('utf-8')
+    _safe_write_generated_output(team_path, out_path, encoded)
+    digest = hashlib.sha256(encoded).hexdigest()
     scenes = preset.get('scenes', [])
     leaves = sum(_leaf_count(scene.get('handlers', [])) for scene in scenes)
     payload = {

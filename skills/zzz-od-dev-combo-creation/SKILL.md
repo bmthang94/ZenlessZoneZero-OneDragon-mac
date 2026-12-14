@@ -69,7 +69,7 @@ Create `config/combo_teams/<team_slug>.combo.yml` following the schema in `docs/
 
 ## 5. Generate, validate, and simulate offline
 
-Run generation and validation through the headless CLI:
+Run generation into a fresh staging file outside `config/auto_battle/` (`generate` refuses existing files, symlinks, same-file inputs, and managed `config/auto_battle/` paths so installed presets are only modified via `install`):
 
 ```shell
 uv run --project . --no-sync python -m zzz_od.application.battle_assistant.combo_editor generate config/combo_teams/<team_slug>.combo.yml -o .debug/temp/<team_slug>.yml --json
