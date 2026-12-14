@@ -52,8 +52,8 @@ Conditions use structured clauses so boolean precedence is explicit and every st
 |---|---|
 | `swap_in` | Condition under which teammates bring this agent in via `Next`, Quick Assist, Chain, or yellow-flash parry. |
 | `moves` | Ordered first-match priority list while this agent is confirmed on field. |
-| `handoffs` | Optional explicit `Next` exit rules (`target`, `when`, `position: before_moves \| after_spend \| before_fallback`, `require_next_slot: true`). When omitted and `auto_handoff: true` (default), the generator synthesizes `Next` handoffs after spend moves using each teammate's `swap_in` gated on `[后台-1-<Target>, 0, 0.45]`. |
-| `basic_fallback` | Automatic lowest-priority Basic attack (`enabled: true`, `repeat: 1`, `post_delay: 0.5`). |
+| `handoffs` | Optional explicit `Next` exit rules (`target`, `when`, `position: before_moves \| after_spend \| before_fallback`, `phase: always \| before_first_assist \| after_assist_return`, `confirm_seconds`, `require_next_slot: true`). When omitted and `auto_handoff: true` (default), the generator synthesizes `Next` handoffs after spend moves using each teammate's `swap_in` gated on `[后台-1-<Target>, 0, 0.45]`. |
+| `basic_fallback` | Automatic lowest-priority Basic attack (`enabled: true`, `repeat: 1`, `post_delay: 0.5`, optional `only_during_rebuild: true` for off-field supports). |
 
 Each entry in `moves` supports:
 
@@ -61,14 +61,15 @@ Each entry in `moves` supports:
 - `button`: `basic`, `special`, `ultimate`, or `dodge`.
 - `hold`: positive float seconds for a continuous press (`way: "按下", press: <hold>`), or omitted for a tap.
 - `repeat`: positive integer for tap sequences (default `1`).
-- `post_delay` / `settle`: post-input wait in seconds.
-- `when`: signal predicate required to start the move.
+- `post_delay`: post-input wait in seconds.
+- `when` / `confirm_seconds`: signal predicate required to start the move, plus optional `confirm_seconds` (for example `0.5`) to synthesize a `Check` / `Confirm` / `Discard` two-sample confirmation triplet when zero- or low-gauge HUD flicker could trigger an irreversible stance shift prematurely.
+- `unless_attempted` / `require_observed`: optional intra-visit ordering and teammate-observation guards.
 - `cooldown`: float seconds (`![自定义-<flag>, 0, <cooldown>]`).
-- `per_visit`: integer limit (`1` or `2+`) per on-field visit, with optional `min_interval` seconds between consecutive uses and `resets_moves` to rearm dependent moves (such as rearming Phoenix's Ascension check after a second EX).
+- `per_visit`: integer limit (`1` or `2+`) per on-field visit, with optional `min_interval` seconds between consecutive uses, `resets_moves`, `rearm_when`, and `follow_up`.
 - `protect_hold`: wraps the press in `自定义-Hold in progress` (default `true` when `hold >= hold_protection.min_seconds`).
 - `verify_spend`: `{still_present: <predicate>, retry_after: 4.0}` — emits an automatic stall-recovery rule that clears the move's per-visit attempt flag if the resource is still unspent after `retry_after` seconds.
-- `assist_window`: `{seconds: 3.0, low_gauge: <predicate>, fallback_target: <agent_id>, rearm_moves: [...]}` — marks completion only after the hold releases and before `settle`, suppresses dodge/routine swaps during the prompt window, and recovers via `Next` (if `fallback_target.swap_in` holds) or rearms builder moves if the reverse/follow-up Quick Assist is missed.
-- `exit_handoff`: `{target: <agent_id>, retry_interrupted_after: 2.0, stalled_after: 8.0, missed_chain_recovery: true, accept_target_assist: true}` — tracks attempt and completion separately, retries once if preempted by Chain before completion, requests `Next` to `target` with bounded suppression, recovers from a missed PlayCover Chain (`after_chain_target`), and re-requests `Next` if still on field after `stalled_after` seconds.
+- `assist_window`: `{seconds: 3.0, low_gauge: <predicate>, fallback_target: <agent_id>, reverse_target: <agent_id>, confirm_return_seconds: 0.5, rearm_moves: [...]}` — marks completion only after the hold releases and before settle, confirms reverse-assist return on `reverse_target`, suppresses dodge/routine swaps during the prompt window, and recovers via `Next` or rearms builder moves if the Quick Assist is missed.
+- `exit_handoff`: `{target: <agent_id>, retry_interrupted_after: 2.0, stalled_after: 8.0, missed_chain_recovery: true, accept_target_assist: true, contradicted_by: ...}` — tracks attempt and completion separately, reconsiders once if `contradicted_by` resources reappear before handoff, retries once if preempted by Chain, requests `Next` to `target` with bounded suppression, recovers from a missed PlayCover Chain (`after_chain_target`), and re-requests `Next` if still on field after `stalled_after` seconds.
 
 ## Mapping to Native Scenes and Automatic Safeguards
 
@@ -92,7 +93,7 @@ Safeguards synthesized automatically without author-written flags:
 ### Design Alternatives Considered
 
 - **Declarative YAML vs Python builder API**: A declarative YAML format was chosen over a Python DSL so agents can inspect, diff, validate, and version-control team descriptions directly through CLI commands without writing code.
-- **Direct fresh-observation predicates vs multi-tick debounce state machines**: The hand-written Remielle Guide used multi-tick scratchpad pairs (`Check Low X` / `Discard Low X` across separate `0.5` s waits) to debounce gauge drops. The generic generator uses single-frame fresh HUD bounds (`max_age <= 0.45` s) plus bounded attempt/cooldown/retry flags instead, avoiding extra multi-tick latency and reducing custom flag count while routing to equivalent combat actions.
+- **Single-frame fresh predicates with opt-in `confirm_seconds` debounce**: Positive resource thresholds (`>= 90` bar or `>= 1` pip) evaluate safely on a single fresh frame (`max_age <= 0.45` s), whereas zero- or low-gauge checks (`== 0` pips, `== 0` reserve bar, `<= 60` post-spend bar) can briefly flicker to `0` for one frame during animations. Setting `confirm_seconds: 0.5` on zero/low-gauge moves, handoffs, or rearms synthesizes a `Check` / `Confirm` / `Discard` triplet automatically without manual scratchpad flags.
 
 ## Target Behaviour for the Next Rotation Version
 

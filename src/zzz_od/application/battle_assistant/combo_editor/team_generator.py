@@ -5,7 +5,6 @@ from __future__ import annotations
 from copy import deepcopy
 from dataclasses import dataclass
 from math import isfinite
-from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import yaml
@@ -27,6 +26,7 @@ from zzz_od.game_data.target_state import DETECTION_TASKS
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping, Sequence
+    from pathlib import Path
 
 SCHEMA_VERSION = 1
 HOLD_IN_PROGRESS_FLAG = '自定义-Hold in progress'
@@ -83,6 +83,10 @@ class AntiStallPolicy:
 
 def _flag_op(name: str, *, clear: bool = False) -> dict[str, Any]:
     return {'op_name': '清除状态' if clear else '设置状态', 'state': name}
+
+
+def _wait_op(seconds: float) -> dict[str, Any]:
+    return {'op_name': AtomicWait.OP_NAME, 'seconds': round(seconds, 4)}
 
 
 def _agent_entries() -> dict[str, Any]:
@@ -384,6 +388,44 @@ def _observed_signals_only(
     return found
 
 
+def _confirmed_triplet(
+    *,
+    name: str,
+    check_flag: str,
+    cond: str,
+    confirm_seconds: float,
+    operations: list[dict[str, Any]],
+    extra_confirm_clauses: Sequence[str] = (),
+    middle_extra: Sequence[dict[str, Any]] = (),
+) -> list[dict[str, Any]]:
+    """Build Check / Confirm / Discard handlers requiring two consistent HUD samples."""
+    window_max = round(confirm_seconds + 1.1, 4)
+    wait_sec = round(confirm_seconds + 0.05, 4)
+    confirm_clauses = [
+        f'[{check_flag}, {confirm_seconds:g}, {window_max:g}]',
+        cond,
+        *extra_confirm_clauses,
+    ]
+    return [
+        {
+            'debug_name': f'Check {name}',
+            'states': f'![{check_flag}, 0, {window_max:g}] & {cond}',
+            'operations': [_flag_op(check_flag), _wait_op(wait_sec)],
+        },
+        {
+            'debug_name': name,
+            'states': ' & '.join(confirm_clauses),
+            'operations': [*operations, _flag_op(check_flag, clear=True)],
+        },
+        *middle_extra,
+        {
+            'debug_name': f'Discard {name}',
+            'states': f'[{check_flag}, 0, {window_max:g}] & !({cond})',
+            'operations': [_flag_op(check_flag, clear=True), _wait_op(0.5)],
+        },
+    ]
+
+
 def _parse_hold_protection(raw: object) -> HoldProtectionPolicy:
     if raw is None:
         return HoldProtectionPolicy()
@@ -636,6 +678,19 @@ def load_team_description(path: Path) -> dict[str, Any]:
     return _parse(path.read_bytes())
 
 
+def _resolve_assist_ref(
+    ref: object,
+    path: str,
+    assist_by_key: Mapping[tuple[str, str], dict[str, Any]],
+) -> dict[str, Any]:
+    if not isinstance(ref, str) or '.' not in ref:
+        raise ValueError(f'{path}: use "<agent_id>.<move_id>".')
+    owner_id, move_id = ref.split('.', 1)
+    if (owner_id, move_id) not in assist_by_key:
+        raise ValueError(f'{path}: unknown assist_window move {ref!r}.')
+    return assist_by_key[(owner_id, move_id)]
+
+
 def compile_team_description(
     description: Mapping[str, Any], *, check_touch: bool = True
 ) -> dict[str, Any]:
@@ -714,6 +769,12 @@ def compile_team_description(
             {
                 'label',
                 'swap_in',
+                'observed_gauge',
+                'block_on_chain_prompt',
+                'suppress_when_requested',
+                'entry_mode',
+                'entry_name',
+                'entry_settle_seconds',
                 'auto_handoff',
                 'moves',
                 'handoffs',
@@ -725,6 +786,13 @@ def compile_team_description(
         if not isinstance(label, str) or not label.strip():
             raise ValueError(f'agents.{agent_id}.label: enter a non-empty label.')
         labels[agent_id] = label.strip()
+        entry_mode = spec.get('entry_mode', 'auto')
+        if entry_mode not in ('auto', 'on_observe', 'on_request', 'none'):
+            raise ValueError(
+                f'agents.{agent_id}.entry_mode: choose auto, on_observe, on_request, or none.'
+            )
+        settle_sec = spec.get('entry_settle_seconds', 0.0)
+        duration(settle_sec, f'agents.{agent_id}.entry_settle_seconds', allow_zero=True)
     if len(set(labels.values())) != len(team):
         raise ValueError('agents: each agent must have a distinct label.')
 
@@ -746,6 +814,7 @@ def compile_team_description(
     # First pass: collect move metadata, per-visit flags, assist windows, and exit handoffs.
     per_visit_flags: dict[str, list[str]] = {agent_id: [] for agent_id in team}
     move_flag_by_id: dict[tuple[str, str], list[str]] = {}
+    move_check_flag_by_id: dict[tuple[str, str], str] = {}
     assist_windows: list[dict[str, Any]] = []
     exit_handoffs: dict[str, list[dict[str, Any]]] = {agent_id: [] for agent_id in team}
     requested_targets: set[str] = set()
@@ -772,12 +841,17 @@ def compile_team_description(
                     'post_delay',
                     'when',
                     'stage_when',
+                    'confirm_seconds',
+                    'unless_attempted',
+                    'require_observed',
                     'cooldown',
                     'per_visit',
                     'min_interval',
                     'resets_moves',
                     'protect_hold',
                     'verify_spend',
+                    'rearm_when',
+                    'follow_up',
                     'assist_window',
                     'exit_handoff',
                 },
@@ -795,6 +869,13 @@ def compile_team_description(
                 raise ValueError(f'{mpath}: choose either per_visit or cooldown, not both.')
             if per_visit is not None and per_visit < 1:
                 raise ValueError(f'{mpath}.per_visit: enter an integer >= 1.')
+
+            confirm_sec = move.get('confirm_seconds')
+            if confirm_sec is not None:
+                duration(confirm_sec, f'{mpath}.confirm_seconds')
+                check_flag = f'自定义-{labels[agent_id]} {move_id} check'
+                move_check_flag_by_id[(agent_id, move_id)] = check_flag
+                per_visit_flags[agent_id].append(check_flag)
 
             base_key = f'{labels[agent_id]} {move_id}'
             flags: list[str] = []
@@ -816,7 +897,14 @@ def compile_team_description(
                     raise ValueError(f'{mpath}.assist_window: supply a mapping.')
                 check_fields(
                     aw,
-                    {'seconds', 'low_gauge', 'fallback_target', 'rearm_moves'},
+                    {
+                        'seconds',
+                        'low_gauge',
+                        'fallback_target',
+                        'reverse_target',
+                        'confirm_return_seconds',
+                        'rearm_moves',
+                    },
                     f'{mpath}.assist_window',
                 )
                 if move.get('hold') is None:
@@ -838,9 +926,29 @@ def compile_team_description(
                             f'{mpath}.assist_window.fallback_target: select a teammate on the team.'
                         )
                     requested_targets.add(fallback_target)
+                reverse_target = aw.get('reverse_target')
+                if reverse_target is not None and (
+                    reverse_target not in team or reverse_target == agent_id
+                ):
+                    raise ValueError(
+                        f'{mpath}.assist_window.reverse_target: select a teammate on the team.'
+                    )
+                confirm_ret = aw.get(
+                    'confirm_return_seconds', 0.5 if reverse_target is not None else 0.0
+                )
+                duration(
+                    confirm_ret,
+                    f'{mpath}.assist_window.confirm_return_seconds',
+                    allow_zero=True,
+                )
                 attempted_flag = flags[0] if flags else f'自定义-{base_key} attempted'
                 if not flags:
                     move_flag_by_id[(agent_id, move_id)] = [attempted_flag]
+                revisited_flag = (
+                    f'自定义-{labels[reverse_target]} revisited'
+                    if isinstance(reverse_target, str)
+                    else None
+                )
                 assist_windows.append(
                     {
                         'agent_id': agent_id,
@@ -850,6 +958,9 @@ def compile_team_description(
                         'seconds': float(win_seconds),
                         'low_gauge': low_gauge,
                         'fallback_target': fallback_target,
+                        'reverse_target': reverse_target,
+                        'confirm_return_seconds': float(confirm_ret),
+                        'revisited_flag': revisited_flag,
                         'rearm_moves': list(aw.get('rearm_moves') or []),
                         'attempted_flag': attempted_flag,
                         'ever_flag': f'自定义-{base_key} ever attempted',
@@ -871,6 +982,7 @@ def compile_team_description(
                         'stalled_after',
                         'missed_chain_recovery',
                         'accept_target_assist',
+                        'contradicted_by',
                     },
                     f'{mpath}.exit_handoff',
                 )
@@ -890,8 +1002,34 @@ def compile_team_description(
                 returned_flag = f'自定义-{base_key} input returned'
                 retry_flag = f'自定义-{base_key} interrupted retried'
                 handoff_retry = f'自定义-{labels[target]} handoff retried'
+                reconsidered_flag = f'自定义-{base_key} reconsidered'
+                manual_flag = f'自定义-{base_key} manual handoff needed'
                 per_visit_flags[agent_id].extend([attempted_flag, returned_flag])
                 handoff_retry_flags[target].extend([handoff_retry, retry_flag])
+
+                contradiction_info: dict[str, Any] | None = None
+                if eh.get('contradicted_by') is not None:
+                    cb = eh['contradicted_by']
+                    if not isinstance(cb, dict):
+                        raise ValueError(f'{mpath}.exit_handoff.contradicted_by: supply a mapping.')
+                    check_fields(cb, {'when', 'reset_moves'}, f'{mpath}.exit_handoff.contradicted_by')
+                    cb_expr = _compile_condition(
+                        cb.get('when'),
+                        f'{mpath}.exit_handoff.contradicted_by.when',
+                        allowed_signals=allowed_signals,
+                        aliases=aliases,
+                        default_freshness=freshness,
+                        used_signals=used_signals,
+                    )
+                    reset_moves = list(cb.get('reset_moves') or [])
+                    per_visit_flags[agent_id].extend([reconsidered_flag, manual_flag])
+                    contradiction_info = {
+                        'expr': cb_expr,
+                        'reset_moves': reset_moves,
+                        'reconsidered_flag': reconsidered_flag,
+                        'manual_flag': manual_flag,
+                    }
+
                 exit_handoffs[agent_id].append(
                     {
                         'move_id': move_id,
@@ -913,10 +1051,10 @@ def compile_team_description(
                         'returned_flag': returned_flag,
                         'retry_flag': retry_flag,
                         'handoff_retry_flag': handoff_retry,
+                        'contradiction': contradiction_info,
                     }
                 )
 
-        # Collect explicit or automatic handoff targets so swap suppression flags are known up front.
         explicit_handoffs = raw_agents[agent_id].get('handoffs')
         if explicit_handoffs is not None:
             if not isinstance(explicit_handoffs, list):
@@ -931,6 +1069,12 @@ def compile_team_description(
             for candidate in team:
                 if candidate != agent_id and candidate in swap_in_expr:
                     requested_targets.add(candidate)
+
+    for slot_idx, agent_id in enumerate(team):
+        next_default = team[(slot_idx + 1) % len(team)] if len(team) > 1 else None
+        for w in assist_windows:
+            if w['agent_id'] != agent_id and w['when_raw'] is not None and next_default == w['agent_id']:
+                requested_targets.add(w['agent_id'])
 
     if dodge_policy.enabled and dodge_policy.mode == 'parry_yellow_dodge_red' and len(team) > 1:
         for candidate in team:
@@ -953,6 +1097,23 @@ def compile_team_description(
             if info['accept_target_assist']:
                 requested_targets.add(info['target'])
 
+    assist_window_by_key: dict[tuple[str, str], dict[str, Any]] = {
+        (item['agent_id'], item['move_id']): item for item in assist_windows
+    }
+    exit_by_agent_move: dict[tuple[str, str], dict[str, Any]] = {
+        (agent_id, item['move_id']): item
+        for agent_id, items in exit_handoffs.items()
+        for item in items
+    }
+
+    # Determine which agents' `observed` flags will actually be written so predicates only reference written flags.
+    agents_writing_observed: set[str] = set()
+    if len(team) > 1:
+        for agent_id in team:
+            entry_mode = raw_agents[agent_id].get('entry_mode', 'auto')
+            if entry_mode in ('auto', 'on_observe'):
+                agents_writing_observed.add(agent_id)
+
     # Second pass: build Routine handlers (Opener + per-agent sub_handlers).
     routine_handlers: list[dict[str, Any]] = []
     if 'opener' in description and description['opener'] is not None:
@@ -969,19 +1130,13 @@ def compile_team_description(
             )
         )
 
-    assist_window_by_agent_move: dict[tuple[str, str], dict[str, Any]] = {
-        (item['agent_id'], item['move_id']): item for item in assist_windows
-    }
-    exit_by_agent_move: dict[tuple[str, str], dict[str, Any]] = {
-        (agent_id, item['move_id']): item
-        for agent_id, items in exit_handoffs.items()
-        for item in items
-    }
-
     for slot_idx, agent_id in enumerate(team):
         spec = raw_agents[agent_id]
         label = labels[agent_id]
         observed_flag = f'自定义-{label} observed'
+        entry_mode = spec.get('entry_mode', 'auto')
+        entry_settle = float(spec.get('entry_settle_seconds', 0.0))
+        write_self_observed = agent_id in agents_writing_observed
         children: list[dict[str, Any]] = []
 
         agent_assist_windows = [w for w in assist_windows if w['agent_id'] == agent_id]
@@ -994,15 +1149,8 @@ def compile_team_description(
             if w['fallback_target'] is not None
         ]
 
-        # 1. Observe <Agent> visit-reset handler when switching between teammates.
-        if len(team) > 1:
-            observe_triggers = [
-                f'[自定义-{labels[other]} observed, 0, 999999]'
-                for other in team
-                if other != agent_id
-            ]
-            if agent_id in requested_targets:
-                observe_triggers.append(f'[自定义-{label} requested, 0, 999999]')
+        # 1. Entry / Observe handler.
+        if len(team) > 1 and entry_mode != 'none':
             clear_flags: list[str] = []
             if agent_id in requested_targets:
                 clear_flags.append(f'自定义-{label} requested')
@@ -1012,15 +1160,17 @@ def compile_team_description(
             for other in team:
                 if other == agent_id:
                     continue
-                clear_flags.append(f'自定义-{labels[other]} observed')
+                if entry_mode == 'auto' and other in agents_writing_observed:
+                    clear_flags.append(f'自定义-{labels[other]} observed')
                 for flag in per_visit_flags[other]:
                     if flag not in clear_flags:
                         clear_flags.append(flag)
-            for flag in per_visit_flags[agent_id]:
-                if flag not in clear_flags:
-                    clear_flags.append(flag)
+            if entry_mode == 'auto':
+                for flag in per_visit_flags[agent_id]:
+                    if flag not in clear_flags:
+                        clear_flags.append(flag)
             for w in assist_windows:
-                if w['agent_id'] == agent_id:
+                if w['agent_id'] == agent_id and entry_mode == 'auto':
                     for flag in (
                         w['attempted_flag'],
                         w['returned_flag'],
@@ -1029,23 +1179,130 @@ def compile_team_description(
                     ):
                         if flag not in clear_flags:
                             clear_flags.append(flag)
-                elif w['fallback_target'] == agent_id:
+                elif w['fallback_target'] == agent_id or entry_mode == 'on_request':
                     for flag in (w['returned_flag'], w['recovery_flag'], w['rebuild_flag']):
                         if flag not in clear_flags:
                             clear_flags.append(flag)
 
-            observe_ops = [_flag_op(observed_flag)] + [
-                _flag_op(flag, clear=True) for flag in clear_flags
-            ]
+            if entry_mode == 'on_request':
+                if agent_id not in requested_targets:
+                    raise ValueError(
+                        f'agents.{agent_id}.entry_mode: on_request requires a handoff targeting {agent_id}.'
+                    )
+                entry_states = f'[自定义-{label} requested, 0, 999999]'
+                entry_ops = [_flag_op(f, clear=True) for f in clear_flags]
+                if entry_settle > 0:
+                    entry_ops.append(_wait_op(entry_settle))
+                default_entry_name = (
+                    'Settle after entry' if entry_settle > 0 else f'Observe {label}'
+                )
+            elif entry_mode == 'on_observe':
+                prev_agent = team[(slot_idx - 1) % len(team)]
+                prev_triggers = [f'![{observed_flag}, 0, 999999]']
+                for flag in per_visit_flags[prev_agent]:
+                    if not flag.endswith(' check'):
+                        prev_triggers.append(f'[{flag}, 0, 999999]')
+                entry_states = ' | '.join(prev_triggers)
+                entry_ops = [_flag_op(observed_flag)] + [
+                    _flag_op(f, clear=True) for f in clear_flags
+                ]
+                if entry_settle > 0:
+                    entry_ops.append(_wait_op(entry_settle))
+                default_entry_name = f'Observe {label}'
+            else:
+                observe_triggers = [
+                    f'[自定义-{labels[other]} observed, 0, 999999]'
+                    for other in team
+                    if other != agent_id and other in agents_writing_observed
+                ]
+                if agent_id in requested_targets:
+                    observe_triggers.append(f'[自定义-{label} requested, 0, 999999]')
+                entry_states = f'({" | ".join(observe_triggers)})'
+                entry_ops = [_flag_op(observed_flag)] + [
+                    _flag_op(f, clear=True) for f in clear_flags
+                ]
+                if entry_settle > 0:
+                    entry_ops.append(_wait_op(entry_settle))
+                default_entry_name = f'Observe {label}'
+
             children.append(
                 {
-                    'debug_name': f'Observe {label}',
-                    'states': f'({" | ".join(observe_triggers)})',
-                    'operations': observe_ops,
+                    'debug_name': str(spec.get('entry_name', default_entry_name)),
+                    'states': entry_states,
+                    'operations': entry_ops,
                 }
             )
 
-        # 1b. Return to teammate if an assist-window hold was interrupted before spending gauge.
+        # 1b. Confirm reverse-assist return on this agent when configured on a teammate's assist_window.
+        for w in assist_windows:
+            if w['reverse_target'] != agent_id:
+                continue
+            revisited_flag = w['revisited_flag']
+            assert isinstance(revisited_flag, str)
+            owner_id = w['agent_id']
+            ret_cond = f'[{w["attempted_flag"]}, 0, 999999] & {w["low_gauge"]}'
+            ret_ops: list[dict[str, Any]] = [
+                _flag_op(w['returned_flag'], clear=True),
+                _flag_op(w['recovery_flag'], clear=True),
+                _flag_op(w['rebuild_flag'], clear=True),
+                _flag_op(revisited_flag),
+                _flag_op(w['attempted_flag'], clear=True),
+            ]
+            for rearm_id in w['rearm_moves']:
+                for rflag in move_flag_by_id.get((owner_id, rearm_id), ()):
+                    ret_ops.append(_flag_op(rflag, clear=True))
+            confirm_name = f'Confirm {label} return after {w["move_name"]}'
+            if w['confirm_return_seconds'] > 0:
+                ret_ops.append(_wait_op(0.5))
+                children.extend(
+                    _confirmed_triplet(
+                        name=confirm_name,
+                        check_flag=f'自定义-{label} {w["move_id"]} return check',
+                        cond=ret_cond,
+                        confirm_seconds=w['confirm_return_seconds'],
+                        operations=ret_ops,
+                    )
+                )
+            else:
+                children.append(
+                    {
+                        'debug_name': confirm_name,
+                        'states': f'![{revisited_flag}, 0, 999999] & {ret_cond}',
+                        'operations': ret_ops,
+                    }
+                )
+
+        # 1c. Contradicted exit_handoff reconsideration (runs once before moves if resources reappear).
+        for eh_item in exit_handoffs[agent_id]:
+            cb = eh_item['contradiction']
+            if cb is None:
+                continue
+            target_label = labels[eh_item['target']]
+            reconsider_ops: list[dict[str, Any]] = [_flag_op(cb['reconsidered_flag'])]
+            for reset_id in cb['reset_moves']:
+                for rflag in move_flag_by_id.get((agent_id, reset_id), ()):
+                    reconsider_ops.append(_flag_op(rflag, clear=True))
+            reconsider_ops.extend(
+                [
+                    _flag_op(eh_item['attempted_flag'], clear=True),
+                    _flag_op(f'自定义-{target_label} requested', clear=True),
+                    _flag_op(eh_item['returned_flag'], clear=True),
+                    _wait_op(0.55),
+                ]
+            )
+            children.append(
+                {
+                    'debug_name': f'Reconsider a contradicted {eh_item["move_name"]} once',
+                    'states': (
+                        f'{cb["expr"]} & [{eh_item["attempted_flag"]}, 0, 999999]'
+                        f' & ![{cb["reconsidered_flag"]}, 0, 999999]'
+                        f' & ![自定义-{target_label} requested, 0, 999999]'
+                    ),
+                    'operations': reconsider_ops,
+                }
+            )
+
+        # 1d. Return to teammate if an assist-window hold was interrupted before spending gauge.
         next_default = team[(slot_idx + 1) % len(team)] if len(team) > 1 else None
         for w in assist_windows:
             owner = w['agent_id']
@@ -1061,7 +1318,6 @@ def compile_team_description(
             )
             owner_label = labels[owner]
             owner_name = AGENTS[owner]
-            requested_targets.add(owner)
             children.append(
                 {
                     'debug_name': f'Return to {owner_label} after an interrupted {w["move_name"]} without gauge spend',
@@ -1080,7 +1336,8 @@ def compile_team_description(
                 }
             )
 
-        # 2. Post-assist-window recovery & rearm handlers for this agent's own assist-window moves.
+        # Build post-assist-window recovery + before_moves handoffs (placed after any leading Ultimate on this agent).
+        pre_move_blocks: list[dict[str, Any]] = []
         for w in agent_assist_windows:
             target = w['fallback_target']
             no_assist = f'![{Battle.STATUS_QUICK_ASSIST_READY.value}, 0, 0.45]'
@@ -1093,7 +1350,7 @@ def compile_team_description(
                     f' & {w["low_gauge"]} & [后台-1-{target_name}, 0, {freshness:g}]'
                     f' & {target_ready} & {no_assist}'
                 )
-                children.append(
+                pre_move_blocks.append(
                     {
                         'debug_name': f'Recover via eligible {target_label} after {w["move_name"]}',
                         'states': f'{base_recovery} & ![{w["recovery_flag"]}, 0, 999999]',
@@ -1104,7 +1361,7 @@ def compile_team_description(
                         ],
                     }
                 )
-                children.append(
+                pre_move_blocks.append(
                     {
                         'debug_name': f'Retry one missed {target_label} recovery after {w["move_name"]}',
                         'states': (
@@ -1126,7 +1383,7 @@ def compile_team_description(
                 for rearm_id in w['rearm_moves']:
                     for flag in move_flag_by_id.get((agent_id, rearm_id), ()):
                         rearm_clears.append(_flag_op(flag, clear=True))
-                children.append(
+                pre_move_blocks.append(
                     {
                         'debug_name': f'Rearm {label} after a missed reverse assist',
                         'states': (
@@ -1140,8 +1397,7 @@ def compile_team_description(
                         'operations': [_flag_op(w['rebuild_flag']), *rearm_clears],
                     }
                 )
-
-        children.extend(
+        pre_move_blocks.extend(
             _compile_handoffs_for_position(
                 'before_moves',
                 agent_id=agent_id,
@@ -1149,9 +1405,10 @@ def compile_team_description(
                 team=team,
                 labels=labels,
                 swap_in_expr=swap_in_expr,
-                observed_flag=observed_flag,
+                observed_flag=observed_flag if write_self_observed else None,
                 recent_assist_clauses=recent_assist_clauses,
                 recovery_guard_clauses=recovery_guard_clauses,
+                assist_by_key=assist_window_by_key,
                 anti_stall=anti_stall,
                 allowed_signals=allowed_signals,
                 aliases=aliases,
@@ -1159,17 +1416,76 @@ def compile_team_description(
                 used_signals=used_signals,
             )
         )
+        post_assist_and_before_moves_inserted = False
 
-        # 3. Compile prioritized moves (inserting after_spend handoffs after hold/ultimate/spend moves if requested).
+        # Pre-emit unphased move rearms (e.g. Low Pyre on Phoenix) before Ultimate/spend moves.
         raw_moves = spec.get('moves', [])
+        for idx, move in enumerate(raw_moves, 1):
+            rw = move.get('rearm_when')
+            if rw is not None and not (isinstance(rw, dict) and rw.get('assist_ref')):
+                children.extend(
+                    _compile_move_rearm(
+                        rw,
+                        f'agents.{agent_id}.moves[{idx}].rearm_when',
+                        agent_id=agent_id,
+                        move=move,
+                        labels=labels,
+                        move_flag_by_id=move_flag_by_id,
+                        assist_by_key=assist_window_by_key,
+                        recent_assist_clauses=recent_assist_clauses,
+                        allowed_signals=allowed_signals,
+                        aliases=aliases,
+                        freshness=freshness,
+                        used_signals=used_signals,
+                    )
+                )
+
+        if not raw_moves or raw_moves[0].get('button') != 'ultimate':
+            children.extend(pre_move_blocks)
+            post_assist_and_before_moves_inserted = True
+
+        # 3. Compile prioritized moves.
         after_spend_inserted = False
         stalled_exit_trailers: list[dict[str, Any]] = []
+        later_check_flags_by_idx: dict[int, list[str]] = {}
+        for idx in range(len(raw_moves)):
+            later_checks = [
+                move_check_flag_by_id[(agent_id, raw_moves[j]['id'])]
+                for j in range(idx + 1, len(raw_moves))
+                if (agent_id, raw_moves[j]['id']) in move_check_flag_by_id
+            ]
+            later_check_flags_by_idx[idx] = later_checks
 
         for idx, move in enumerate(raw_moves, 1):
             mpath = f'agents.{agent_id}.moves[{idx}]'
             move_id = move['id']
             move_name = str(move.get('name', move_id))
             button = move.get('button')
+
+            if idx > 1 and not post_assist_and_before_moves_inserted and button != 'ultimate':
+                children.extend(pre_move_blocks)
+                post_assist_and_before_moves_inserted = True
+
+            # Phased rearm (e.g. Low Windbloom after Phoenix return) sits right before the move it rearms.
+            rw = move.get('rearm_when')
+            if isinstance(rw, dict) and rw.get('assist_ref'):
+                children.extend(
+                    _compile_move_rearm(
+                        rw,
+                        f'{mpath}.rearm_when',
+                        agent_id=agent_id,
+                        move=move,
+                        labels=labels,
+                        move_flag_by_id=move_flag_by_id,
+                        assist_by_key=assist_window_by_key,
+                        recent_assist_clauses=recent_assist_clauses,
+                        allowed_signals=allowed_signals,
+                        aliases=aliases,
+                        freshness=freshness,
+                        used_signals=used_signals,
+                    )
+                )
+
             is_builder = (
                 button in ('basic', 'special')
                 and move.get('hold') is None
@@ -1186,9 +1502,10 @@ def compile_team_description(
                         team=team,
                         labels=labels,
                         swap_in_expr=swap_in_expr,
-                        observed_flag=observed_flag,
+                        observed_flag=observed_flag if write_self_observed else None,
                         recent_assist_clauses=recent_assist_clauses,
                         recovery_guard_clauses=recovery_guard_clauses,
+                        assist_by_key=assist_window_by_key,
                         anti_stall=anti_stall,
                         allowed_signals=allowed_signals,
                         aliases=aliases,
@@ -1210,9 +1527,85 @@ def compile_team_description(
                 if move.get('when') is not None
                 else ''
             )
+
+            extra_gate_clauses: list[str] = []
+            for blocked_id in move.get('unless_attempted') or ():
+                if (agent_id, blocked_id) not in move_flag_by_id and (
+                    agent_id,
+                    blocked_id,
+                ) not in exit_by_agent_move:
+                    raise ValueError(
+                        f'{mpath}.unless_attempted: unknown move id {blocked_id!r} on {agent_id}.'
+                    )
+                if (agent_id, blocked_id) in exit_by_agent_move:
+                    extra_gate_clauses.append(
+                        f'![{exit_by_agent_move[(agent_id, blocked_id)]["attempted_flag"]}, 0, 999999]'
+                    )
+                else:
+                    for bflag in move_flag_by_id[(agent_id, blocked_id)]:
+                        extra_gate_clauses.append(f'![{bflag}, 0, 999999]')
+
+            req_obs = move.get('require_observed')
+            if req_obs is not None:
+                if (
+                    not isinstance(req_obs, str)
+                    or req_obs not in team
+                    or req_obs not in agents_writing_observed
+                ):
+                    raise ValueError(
+                        f'{mpath}.require_observed: select a teammate that records an observed flag.'
+                    )
+                extra_gate_clauses.append(
+                    f'[自定义-{labels[req_obs]} observed, 0, 999999]'
+                )
+
+            # Cycle-phase gate for reverse-assist windows (and their rearm_moves).
+            for w in agent_assist_windows:
+                if w['revisited_flag'] is not None and (
+                    move_id == w['move_id'] or move_id in w['rearm_moves']
+                ):
+                    extra_gate_clauses.append(
+                        f'(![{w["ever_flag"]}, 0, 999999]'
+                        f' | [{w["revisited_flag"]}, 0, 999999]'
+                        f' | [{w["rebuild_flag"]}, 0, 999999])'
+                    )
+
+            follow_up_flag: str | None = None
+            if move.get('follow_up') is not None:
+                fu = move['follow_up']
+                if not isinstance(fu, dict):
+                    raise ValueError(f'{mpath}.follow_up: supply a mapping.')
+                check_fields(
+                    fu,
+                    {'name', 'button', 'min_age', 'max_age', 'post_delay'},
+                    f'{mpath}.follow_up',
+                )
+                fu_min = fu.get('min_age', 1.5)
+                fu_max = fu.get('max_age', 3.5)
+                duration(fu_min, f'{mpath}.follow_up.min_age')
+                duration(fu_max, f'{mpath}.follow_up.max_age')
+                if float(fu_max) < float(fu_min):
+                    raise ValueError(f'{mpath}.follow_up: max_age must be >= min_age.')
+                fu_action = _button_operation(
+                    fu.get('button', 'basic'),
+                    None,
+                    1,
+                    fu.get('post_delay', 0.55),
+                    f'{mpath}.follow_up',
+                )
+                follow_up_flag = f'自定义-{label} {move_id} follow_up pending'
+                per_visit_flags[agent_id].append(follow_up_flag)
+                children.append(
+                    {
+                        'debug_name': str(fu.get('name', f'Follow-up after {move_name}')),
+                        'states': f'[{follow_up_flag}, {float(fu_min):g}, {float(fu_max):g}]',
+                        'operations': [_flag_op(follow_up_flag, clear=True), fu_action],
+                    }
+                )
+
             protect = _bool_field(move, 'protect_hold', True, mpath)
             default_delay = 1.5 if button == 'ultimate' else 0.1
-            aw_info = assist_window_by_agent_move.get((agent_id, move_id))
+            aw_info = assist_window_by_key.get((agent_id, move_id))
             eh_info = exit_by_agent_move.get((agent_id, move_id))
             action = _button_operation(
                 button,
@@ -1223,10 +1616,15 @@ def compile_team_description(
                 omit_post_delay=aw_info is not None,
             )
             core_ops = _wrap_hold_operations([action], hold_policy, protect=protect)
+            trailing_clears = [
+                _flag_op(cflag, clear=True)
+                for cflag in later_check_flags_by_idx[idx - 1]
+            ]
 
             flags = move_flag_by_id[(agent_id, move_id)]
             per_visit = _int_field(move, 'per_visit', mpath)
             cooldown = move.get('cooldown')
+            confirm_sec = move.get('confirm_seconds')
 
             if eh_info is not None:
                 if not when_expr:
@@ -1234,38 +1632,77 @@ def compile_team_description(
                 target = eh_info['target']
                 target_label = labels[target]
                 target_name = AGENTS[target]
+                cb = eh_info['contradiction']
+                no_manual = (
+                    f' & ![{cb["manual_flag"]}, 0, 999999]' if cb is not None else ''
+                )
                 move_ops = [
-                    *([_flag_op(observed_flag)] if len(team) > 1 else []),
+                    *([_flag_op(observed_flag)] if write_self_observed else []),
                     _flag_op(eh_info['attempted_flag']),
                     *core_ops,
                     _flag_op(eh_info['returned_flag']),
+                    *trailing_clears,
                 ]
-                clauses = [
-                    when_expr,
-                    f'![{eh_info["attempted_flag"]}, 0, 999999]',
-                    f'![{Battle.STATUS_QUICK_ASSIST_READY.value}, 0, 0.45]',
-                ]
-                children.append(
-                    {
-                        'debug_name': move_name,
-                        'states': ' & '.join(clauses),
-                        'operations': move_ops,
-                    }
-                )
-                children.append(
-                    {
-                        'debug_name': f'Retry one interrupted {move_name} after Chain',
-                        'states': (
-                            f'[{eh_info["attempted_flag"]}, {eh_info["retry_interrupted_after"]:g}, 999999]'
-                            f' & ![{eh_info["returned_flag"]}, 0, 999999]'
-                            f' & ![{eh_info["retry_flag"]}, 0, 999999]'
-                            f' & ![自定义-{target_label} requested, 0, 999999]'
-                            f' & {when_expr}'
-                            f' & ![{Battle.STATUS_QUICK_ASSIST_READY.value}, 0, 0.45]'
+                retry_handler = {
+                    'debug_name': f'Retry one interrupted {move_name} after Chain',
+                    'states': (
+                        f'[{eh_info["attempted_flag"]}, {eh_info["retry_interrupted_after"]:g}, 999999]'
+                        f' & ![{eh_info["returned_flag"]}, 0, 999999]'
+                        f' & ![{eh_info["retry_flag"]}, 0, 999999]'
+                        f' & ![自定义-{target_label} requested, 0, 999999]'
+                        f' & {when_expr}'
+                        f' & ![{Battle.STATUS_QUICK_ASSIST_READY.value}, 0, 0.45]'
+                    ),
+                    'operations': [
+                        _flag_op(eh_info['retry_flag']),
+                        *deepcopy(move_ops),
+                        *(
+                            [
+                                _flag_op(
+                                    move_check_flag_by_id[(agent_id, move_id)],
+                                    clear=True,
+                                )
+                            ]
+                            if (agent_id, move_id) in move_check_flag_by_id
+                            else []
                         ),
-                        'operations': [_flag_op(eh_info['retry_flag']), *deepcopy(move_ops)],
-                    }
-                )
+                    ],
+                }
+                if confirm_sec is not None:
+                    base_cond = (
+                        f'![{eh_info["attempted_flag"]}, 0, 999999]'
+                        + ''.join(f' & {c}' for c in extra_gate_clauses)
+                        + f' & {when_expr}'
+                    )
+                    children.extend(
+                        _confirmed_triplet(
+                            name=move_name,
+                            check_flag=move_check_flag_by_id[(agent_id, move_id)],
+                            cond=base_cond,
+                            confirm_seconds=float(confirm_sec),
+                            operations=move_ops,
+                            extra_confirm_clauses=[
+                                f'![{Battle.STATUS_QUICK_ASSIST_READY.value}, 0, 0.45]'
+                            ],
+                            middle_extra=[retry_handler],
+                        )
+                    )
+                else:
+                    clauses = [
+                        when_expr,
+                        *extra_gate_clauses,
+                        f'![{eh_info["attempted_flag"]}, 0, 999999]',
+                        f'![{Battle.STATUS_QUICK_ASSIST_READY.value}, 0, 0.45]',
+                    ]
+                    children.append(
+                        {
+                            'debug_name': move_name,
+                            'states': ' & '.join(clauses),
+                            'operations': move_ops,
+                        }
+                    )
+                    children.append(retry_handler)
+
                 hold_sec = eh_info['hold']
                 immediate_window = (
                     f'[{eh_info["attempted_flag"]}, {hold_sec:g}, {hold_sec + 2:g}]'
@@ -1278,6 +1715,7 @@ def compile_team_description(
                             f'{immediate_window}'
                             f' & [后台-1-{target_name}, 0, {freshness:g}]'
                             f' & ![自定义-{target_label} requested, 0, {anti_stall.swap_retry_seconds:g}]'
+                            f'{no_manual}'
                             f' & {when_expr}'
                             f' & ![{Battle.STATUS_QUICK_ASSIST_READY.value}, 0, 0.45]'
                         ),
@@ -1299,6 +1737,7 @@ def compile_team_description(
                                 f' & !({immediate_window})'
                                 f' & [后台-1-{target_name}, 0, {freshness:g}]'
                                 f' & ![自定义-{target_label} requested, 0, 999999]'
+                                f'{no_manual}'
                                 f' & {when_expr}'
                                 f' & ![{Battle.STATUS_QUICK_ASSIST_READY.value}, 0, 0.45]'
                             ),
@@ -1328,6 +1767,20 @@ def compile_team_description(
                         ],
                     }
                 )
+                if cb is not None:
+                    stalled_exit_trailers.append(
+                        {
+                            'debug_name': 'Pause after a second contradiction',
+                            'states': (
+                                f'[{eh_info["attempted_flag"]}, 0, 999999]'
+                                f' & [{cb["reconsidered_flag"]}, 0, 999999]'
+                                f' & {cb["expr"]}'
+                                f' & ![{cb["manual_flag"]}, 0, 999999]'
+                                f' & ![自定义-{target_label} requested, 0, 999999]'
+                            ),
+                            'operations': [_flag_op(cb['manual_flag']), _wait_op(0.5)],
+                        }
+                    )
                 stalled_exit_trailers.append(
                     {
                         'debug_name': f'Request {target_label} again after a stalled {move_name}',
@@ -1336,6 +1789,7 @@ def compile_team_description(
                             f' & [{eh_info["returned_flag"]}, 0, 999999]'
                             f' & [后台-1-{target_name}, 0, {freshness:g}]'
                             f' & ![自定义-{target_label} requested, 0, 4]'
+                            f'{no_manual}'
                             f' & ![{Battle.STATUS_QUICK_ASSIST_READY.value}, 0, 0.45]'
                         ),
                         'operations': [
@@ -1352,10 +1806,11 @@ def compile_team_description(
                 clauses = [
                     *([when_expr] if when_expr else []),
                     f'![{aw_info["attempted_flag"]}, 0, 999999]',
+                    *extra_gate_clauses,
                     f'![{Battle.STATUS_QUICK_ASSIST_READY.value}, 0, 0.45]',
                 ]
                 ops = [
-                    *([_flag_op(observed_flag)] if len(team) > 1 else []),
+                    *([_flag_op(observed_flag)] if write_self_observed else []),
                     _flag_op(aw_info['recovery_flag'], clear=True),
                     _flag_op(aw_info['rebuild_flag'], clear=True),
                     _flag_op(aw_info['returned_flag'], clear=True),
@@ -1363,9 +1818,10 @@ def compile_team_description(
                     _flag_op(aw_info['ever_flag']),
                     *core_ops,
                     _flag_op(aw_info['returned_flag']),
+                    *trailing_clears,
                 ]
                 if settle > 0:
-                    ops.append({'op_name': AtomicWait.OP_NAME, 'seconds': settle})
+                    ops.append(_wait_op(settle))
                 children.append(
                     {
                         'debug_name': move_name,
@@ -1428,11 +1884,12 @@ def compile_team_description(
                     clauses.append(f'![{flag}, 0, 999999]')
                     if stage_cond:
                         clauses.append(stage_cond)
+                    clauses.extend(extra_gate_clauses)
                     for clause in recent_assist_clauses:
                         clauses.append(f'!{clause}')
                     clauses.append(f'![{Battle.STATUS_QUICK_ASSIST_READY.value}, 0, 0.45]')
                     stage_ops = [
-                        *([_flag_op(observed_flag)] if len(team) > 1 else []),
+                        *([_flag_op(observed_flag)] if write_self_observed else []),
                         _flag_op(flag),
                         *(
                             [_flag_op(rflag, clear=True) for rflag in reset_flags]
@@ -1440,6 +1897,7 @@ def compile_team_description(
                             else []
                         ),
                         *deepcopy(core_ops),
+                        *trailing_clears,
                     ]
                     children.append(
                         {
@@ -1450,11 +1908,11 @@ def compile_team_description(
                     )
                 continue
 
-            clauses = []
+            clauses = [*extra_gate_clauses]
             if when_expr:
                 clauses.append(when_expr)
             ops_prefix: list[dict[str, Any]] = (
-                [_flag_op(observed_flag)] if len(team) > 1 else []
+                [_flag_op(observed_flag)] if write_self_observed else []
             )
             if per_visit == 1:
                 clauses.append(f'![{flags[0]}, 0, 999999]')
@@ -1462,17 +1920,31 @@ def compile_team_description(
             elif cooldown is not None:
                 clauses.append(f'![{flags[0]}, 0, {float(cooldown):g}]')
                 ops_prefix.append(_flag_op(flags[0]))
+            if follow_up_flag is not None:
+                ops_prefix.append(_flag_op(follow_up_flag))
             for clause in recent_assist_clauses:
                 clauses.append(f'!{clause}')
             clauses.append(f'![{Battle.STATUS_QUICK_ASSIST_READY.value}, 0, 0.45]')
 
-            children.append(
-                {
-                    'debug_name': move_name,
-                    'states': ' & '.join(clauses),
-                    'operations': [*ops_prefix, *core_ops],
-                }
-            )
+            full_move_ops = [*ops_prefix, *core_ops, *trailing_clears]
+            if confirm_sec is not None:
+                children.extend(
+                    _confirmed_triplet(
+                        name=move_name,
+                        check_flag=move_check_flag_by_id[(agent_id, move_id)],
+                        cond=' & '.join(clauses),
+                        confirm_seconds=float(confirm_sec),
+                        operations=full_move_ops,
+                    )
+                )
+            else:
+                children.append(
+                    {
+                        'debug_name': move_name,
+                        'states': ' & '.join(clauses),
+                        'operations': full_move_ops,
+                    }
+                )
 
             if move.get('verify_spend') is not None:
                 vs = move['verify_spend']
@@ -1505,13 +1977,13 @@ def compile_team_description(
                             vs.get('name', f'Retry a spend that left {move_name}')
                         ),
                         'states': ' & '.join(vs_clauses),
-                        'operations': [
-                            _flag_op(flags[0], clear=True),
-                            {'op_name': AtomicWait.OP_NAME, 'seconds': 0.1},
-                        ],
+                        'operations': [_flag_op(flags[0], clear=True), _wait_op(0.1)],
                     }
                 )
 
+        if not post_assist_and_before_moves_inserted:
+            children.extend(pre_move_blocks)
+            post_assist_and_before_moves_inserted = True
         if not after_spend_inserted:
             children.extend(
                 _compile_handoffs_for_position(
@@ -1521,9 +1993,10 @@ def compile_team_description(
                     team=team,
                     labels=labels,
                     swap_in_expr=swap_in_expr,
-                    observed_flag=observed_flag,
+                    observed_flag=observed_flag if write_self_observed else None,
                     recent_assist_clauses=recent_assist_clauses,
                     recovery_guard_clauses=recovery_guard_clauses,
+                    assist_by_key=assist_window_by_key,
                     anti_stall=anti_stall,
                     allowed_signals=allowed_signals,
                     aliases=aliases,
@@ -1539,9 +2012,10 @@ def compile_team_description(
                 team=team,
                 labels=labels,
                 swap_in_expr=swap_in_expr,
-                observed_flag=observed_flag,
+                observed_flag=observed_flag if write_self_observed else None,
                 recent_assist_clauses=recent_assist_clauses,
                 recovery_guard_clauses=recovery_guard_clauses,
+                assist_by_key=assist_window_by_key,
                 anti_stall=anti_stall,
                 allowed_signals=allowed_signals,
                 aliases=aliases,
@@ -1557,7 +2031,7 @@ def compile_team_description(
             raise ValueError(f'agents.{agent_id}.basic_fallback: supply a mapping.')
         check_fields(
             fb_raw,
-            {'enabled', 'name', 'repeat', 'post_delay', 'when'},
+            {'enabled', 'name', 'repeat', 'post_delay', 'when', 'only_during_rebuild'},
             f'agents.{agent_id}.basic_fallback',
         )
         if _bool_field(fb_raw, 'enabled', True, f'agents.{agent_id}.basic_fallback'):
@@ -1571,14 +2045,22 @@ def compile_team_description(
                 f'agents.{agent_id}.basic_fallback',
             )
             fb_clauses: list[str] = []
+            if _bool_field(
+                fb_raw, 'only_during_rebuild', False, f'agents.{agent_id}.basic_fallback'
+            ):
+                if not agent_assist_windows:
+                    raise ValueError(
+                        f'agents.{agent_id}.basic_fallback.only_during_rebuild: requires an assist_window move on {agent_id}.'
+                    )
+                w0 = agent_assist_windows[0]
+                fb_clauses.append(f'[{w0["rebuild_flag"]}, 0, 999999]')
+                fb_clauses.append(f'![{w0["attempted_flag"]}, 0, 999999]')
             for eh_item in exit_handoffs[agent_id]:
                 target_label = labels[eh_item['target']]
                 fb_clauses.append(f'![{eh_item["attempted_flag"]}, 0, 999999]')
                 fb_clauses.append(f'![自定义-{target_label} requested, 0, 999999]')
             for w in agent_assist_windows:
                 fb_clauses.append(f'![{w["returned_flag"]}, 0, {w["seconds"]:g}]')
-            if len(team) > 1:
-                fb_clauses.append(f'![{Battle.STATUS_QUICK_ASSIST_READY.value}, 0, 0.45]')
             if fb_raw.get('when') is not None:
                 fb_clauses.append(
                     _compile_condition(
@@ -1590,6 +2072,8 @@ def compile_team_description(
                         used_signals=used_signals,
                     )
                 )
+            if len(team) > 1:
+                fb_clauses.append(f'![{Battle.STATUS_QUICK_ASSIST_READY.value}, 0, 0.45]')
             children.append(
                 {
                     'debug_name': str(
@@ -1597,7 +2081,7 @@ def compile_team_description(
                     ),
                     'states': ' & '.join(fb_clauses),
                     'operations': [
-                        *([_flag_op(observed_flag)] if len(team) > 1 else []),
+                        *([_flag_op(observed_flag)] if write_self_observed else []),
                         fb_op,
                     ],
                 }
@@ -1607,11 +2091,39 @@ def compile_team_description(
             raise ValueError(f'agents.{agent_id}: add at least one move or enable basic_fallback.')
 
         parent_clauses = [_lineup_predicate(agent_id, team, freshness)]
-        for other in team:
-            if other != agent_id and other in requested_targets:
-                parent_clauses.append(
-                    f'![自定义-{labels[other]} requested, 0, {anti_stall.swap_retry_seconds:g}]'
+        if spec.get('observed_gauge') is not None:
+            parent_clauses.append(
+                _compile_condition(
+                    spec['observed_gauge'],
+                    f'agents.{agent_id}.observed_gauge',
+                    allowed_signals=allowed_signals,
+                    aliases=aliases,
+                    default_freshness=freshness,
+                    used_signals=used_signals,
                 )
+            )
+        raw_suppress = spec.get('suppress_when_requested')
+        if raw_suppress is None:
+            suppress_targets = [
+                other for other in team if other != agent_id and other in requested_targets
+            ]
+        else:
+            if not isinstance(raw_suppress, list) or not all(
+                isinstance(t, str) and t in team and t != agent_id for t in raw_suppress
+            ):
+                raise ValueError(
+                    f'agents.{agent_id}.suppress_when_requested: list valid teammate IDs.'
+                )
+            suppress_targets = [t for t in raw_suppress if t in requested_targets]
+        for other in suppress_targets:
+            parent_clauses.append(
+                f'![自定义-{labels[other]} requested, 0, {anti_stall.swap_retry_seconds:g}]'
+            )
+        if len(team) > 1 and _bool_field(
+            spec, 'block_on_chain_prompt', True, f'agents.{agent_id}'
+        ):
+            parent_clauses.append(f'![{Battle.STATUS_CHAIN_READY.value}]')
+
         routine_handlers.append(
             {
                 'debug_name': label,
@@ -1629,7 +2141,6 @@ def compile_team_description(
         }
     ]
 
-    # Collect which custom flags actually have a 设置状态 writer in the compiled preset so far + prompt scenes.
     if len(team) > 1:
         chain_scene = _build_chain_scene(
             description.get('chain_policy'),
@@ -1706,6 +2217,77 @@ def compile_team_description(
     return preset
 
 
+def _compile_move_rearm(
+    raw: object,
+    path: str,
+    *,
+    agent_id: str,
+    move: Mapping[str, Any],
+    labels: Mapping[str, str],
+    move_flag_by_id: Mapping[tuple[str, str], list[str]],
+    assist_by_key: Mapping[tuple[str, str], dict[str, Any]],
+    recent_assist_clauses: Sequence[str],
+    allowed_signals: set[str],
+    aliases: Mapping[str, str],
+    freshness: float,
+    used_signals: set[str],
+) -> list[dict[str, Any]]:
+    if not isinstance(raw, dict):
+        raise ValueError(f'{path}: supply a mapping.')
+    check_fields(
+        raw, {'name', 'when', 'confirm_seconds', 'assist_ref'}, path
+    )
+    move_id = move['id']
+    flags = move_flag_by_id.get((agent_id, move_id), [])
+    if not flags:
+        raise ValueError(f'{path}: requires a per_visit or assist_window move.')
+    when_expr = _compile_condition(
+        raw.get('when'),
+        f'{path}.when',
+        allowed_signals=allowed_signals,
+        aliases=aliases,
+        default_freshness=freshness,
+        used_signals=used_signals,
+    )
+    clauses = [f'[{flags[0]}, 0, 999999]']
+    if raw.get('assist_ref') is not None:
+        aw_ref = _resolve_assist_ref(raw['assist_ref'], f'{path}.assist_ref', assist_by_key)
+        if aw_ref['revisited_flag'] is None:
+            raise ValueError(
+                f'{path}.assist_ref: referenced assist_window must define reverse_target.'
+            )
+        clauses.append(f'[{aw_ref["revisited_flag"]}, 0, 999999]')
+    clauses.append(when_expr)
+    clears: list[dict[str, Any]] = [_flag_op(f, clear=True) for f in flags]
+    aw_self = assist_by_key.get((agent_id, move_id))
+    if aw_self is not None:
+        for rearm_id in aw_self['rearm_moves']:
+            for rflag in move_flag_by_id.get((agent_id, rearm_id), ()):
+                clears.append(_flag_op(rflag, clear=True))
+
+    rearm_name = str(raw.get('name', f'Rearm {move.get("name", move_id)}'))
+    confirm_sec = raw.get('confirm_seconds')
+    if confirm_sec is not None:
+        duration(confirm_sec, f'{path}.confirm_seconds')
+        clears.append(_wait_op(0.5))
+        return _confirmed_triplet(
+            name=rearm_name,
+            check_flag=f'自定义-{labels[agent_id]} {move_id} rearm check',
+            cond=' & '.join(clauses),
+            confirm_seconds=float(confirm_sec),
+            operations=clears,
+            extra_confirm_clauses=[f'!{c}' for c in recent_assist_clauses],
+        )
+    clauses.extend(f'!{c}' for c in recent_assist_clauses)
+    return [
+        {
+            'debug_name': rearm_name,
+            'states': ' & '.join(clauses),
+            'operations': clears,
+        }
+    ]
+
+
 def _compile_handoffs_for_position(
     position: str,
     *,
@@ -1714,9 +2296,10 @@ def _compile_handoffs_for_position(
     team: Sequence[str],
     labels: Mapping[str, str],
     swap_in_expr: Mapping[str, str],
-    observed_flag: str,
+    observed_flag: str | None,
     recent_assist_clauses: Sequence[str],
     recovery_guard_clauses: Sequence[str],
+    assist_by_key: Mapping[tuple[str, str], dict[str, Any]],
     anti_stall: AntiStallPolicy,
     allowed_signals: set[str],
     aliases: Mapping[str, str],
@@ -1730,7 +2313,17 @@ def _compile_handoffs_for_position(
             hpath = f'agents.{agent_id}.handoffs[{hidx}]'
             check_fields(
                 item,
-                {'name', 'target', 'when', 'position', 'require_next_slot', 'post_delay'},
+                {
+                    'name',
+                    'target',
+                    'when',
+                    'position',
+                    'phase',
+                    'assist_ref',
+                    'confirm_seconds',
+                    'require_next_slot',
+                    'post_delay',
+                },
                 hpath,
             )
             pos = item.get('position', 'after_spend')
@@ -1743,8 +2336,27 @@ def _compile_handoffs_for_position(
             target = item['target']
             target_label = labels[target]
             target_name = AGENTS[target]
-            require_slot = _bool_field(item, 'require_next_slot', True, hpath)
+            phase = item.get('phase', 'always')
+            if phase not in ('always', 'before_first_assist', 'after_assist_return'):
+                raise ValueError(
+                    f'{hpath}.phase: choose always, before_first_assist, or after_assist_return.'
+                )
+
             clauses: list[str] = []
+            if phase != 'always':
+                aw_ref = _resolve_assist_ref(
+                    item.get('assist_ref'), f'{hpath}.assist_ref', assist_by_key
+                )
+                if phase == 'before_first_assist':
+                    clauses.append(f'![{aw_ref["ever_flag"]}, 0, 999999]')
+                else:
+                    if aw_ref['revisited_flag'] is None:
+                        raise ValueError(
+                            f'{hpath}.assist_ref: referenced assist_window must define reverse_target.'
+                        )
+                    clauses.append(f'[{aw_ref["revisited_flag"]}, 0, 999999]')
+
+            require_slot = _bool_field(item, 'require_next_slot', True, hpath)
             if require_slot:
                 clauses.append(f'[后台-1-{target_name}, 0, {freshness:g}]')
             if 'when' in item and item['when'] is not None:
@@ -1768,22 +2380,39 @@ def _compile_handoffs_for_position(
                 f'![自定义-{target_label} requested, 0, {anti_stall.swap_retry_seconds:g}]'
             )
             clauses.append(f'![{Battle.STATUS_QUICK_ASSIST_READY.value}, 0, 0.45]')
-            for clause in recent_assist_clauses:
-                clauses.append(f'!{clause}')
             clauses.extend(recovery_guard_clauses)
+
             delay = item.get('post_delay', 0.8)
             duration(delay, f'{hpath}.post_delay', allow_zero=True)
-            result_rows.append(
-                {
-                    'debug_name': str(item.get('name', f'Request {target_label}')),
-                    'states': ' & '.join(clauses),
-                    'operations': [
-                        *([_flag_op(observed_flag)] if len(team) > 1 else []),
-                        _flag_op(f'自定义-{target_label} requested'),
-                        {'op_name': Battle.BTN_SWITCH_NEXT.value, 'post_delay': float(delay)},
-                    ],
-                }
-            )
+            handoff_name = str(item.get('name', f'Request {target_label}'))
+            ops = [
+                *([_flag_op(observed_flag)] if observed_flag is not None else []),
+                _flag_op(f'自定义-{target_label} requested'),
+                {'op_name': Battle.BTN_SWITCH_NEXT.value, 'post_delay': float(delay)},
+            ]
+            confirm_sec = item.get('confirm_seconds')
+            if confirm_sec is not None:
+                duration(confirm_sec, f'{hpath}.confirm_seconds')
+                result_rows.extend(
+                    _confirmed_triplet(
+                        name=handoff_name,
+                        check_flag=f'自定义-{labels[agent_id]} handoff {hidx} check',
+                        cond=' & '.join(clauses),
+                        confirm_seconds=float(confirm_sec),
+                        operations=ops,
+                        extra_confirm_clauses=[f'!{c}' for c in recent_assist_clauses],
+                    )
+                )
+            else:
+                for clause in recent_assist_clauses:
+                    clauses.append(f'!{clause}')
+                result_rows.append(
+                    {
+                        'debug_name': handoff_name,
+                        'states': ' & '.join(clauses),
+                        'operations': ops,
+                    }
+                )
     elif (
         position == 'before_fallback'
         and _bool_field(spec, 'auto_handoff', True, f'agents.{agent_id}')
@@ -1807,7 +2436,7 @@ def _compile_handoffs_for_position(
                     'debug_name': f'Request {target_label}',
                     'states': ' & '.join(clauses),
                     'operations': [
-                        _flag_op(observed_flag),
+                        *([_flag_op(observed_flag)] if observed_flag is not None else []),
                         _flag_op(f'自定义-{target_label} requested'),
                         {'op_name': Battle.BTN_SWITCH_NEXT.value, 'post_delay': 0.8},
                     ],
@@ -1949,7 +2578,7 @@ def _build_assist_scene(
     duration(interval, 'quick_assist_policy.interval')
 
     common = f'[{Battle.STATUS_QUICK_ASSIST_READY.value}, 0, 0.45]'
-    aw_by_key = {(w['agent_id'], w['move_id']): w for w in assist_windows}
+    aw_by_key = {(w['agent_id'], w['move_id']): dict(w) for w in assist_windows}
     handlers: list[dict[str, Any]] = []
 
     raw_rules = cfg.get('rules')
@@ -1970,6 +2599,7 @@ def _build_assist_scene(
                     'when',
                     'require_assist_window',
                     'exclude_assist_window',
+                    'require_assist_return',
                     'mark_target_requested',
                 },
                 rpath,
@@ -1994,33 +2624,33 @@ def _build_assist_scene(
             elif from_front is None:
                 clauses.append(f'[后台-{target_name}, 0, {freshness:g}]')
 
+            if rule.get('require_assist_return') is not None:
+                aw_ret = _resolve_assist_ref(
+                    rule['require_assist_return'],
+                    f'{rpath}.require_assist_return',
+                    aw_by_key,
+                )
+                if aw_ret['revisited_flag'] is None:
+                    raise ValueError(
+                        f'{rpath}.require_assist_return: referenced assist_window must define reverse_target.'
+                    )
+                clauses.append(f'[{aw_ret["revisited_flag"]}, 0, 999999]')
+
             if rule.get('require_assist_window') is not None:
-                ref = rule['require_assist_window']
-                if not isinstance(ref, str) or '.' not in ref:
-                    raise ValueError(
-                        f'{rpath}.require_assist_window: use "<agent_id>.<move_id>".'
-                    )
-                owner_id, move_id = ref.split('.', 1)
-                if (owner_id, move_id) not in aw_by_key:
-                    raise ValueError(
-                        f'{rpath}.require_assist_window: unknown assist_window move {ref!r}.'
-                    )
-                aw = aw_by_key[(owner_id, move_id)]
+                aw = _resolve_assist_ref(
+                    rule['require_assist_window'],
+                    f'{rpath}.require_assist_window',
+                    aw_by_key,
+                )
                 clauses.append(f'[{aw["returned_flag"]}, 0, {aw["seconds"]:g}]')
                 clauses.append(aw['low_gauge'])
 
             if rule.get('exclude_assist_window') is not None:
-                ref = rule['exclude_assist_window']
-                if not isinstance(ref, str) or '.' not in ref:
-                    raise ValueError(
-                        f'{rpath}.exclude_assist_window: use "<agent_id>.<move_id>".'
-                    )
-                owner_id, move_id = ref.split('.', 1)
-                if (owner_id, move_id) not in aw_by_key:
-                    raise ValueError(
-                        f'{rpath}.exclude_assist_window: unknown assist_window move {ref!r}.'
-                    )
-                aw = aw_by_key[(owner_id, move_id)]
+                aw = _resolve_assist_ref(
+                    rule['exclude_assist_window'],
+                    f'{rpath}.exclude_assist_window',
+                    aw_by_key,
+                )
                 clauses.append(f'![{aw["returned_flag"]}, 0, {aw["seconds"]:g}]')
 
             if rule.get('when') is not None:
@@ -2065,7 +2695,6 @@ def _build_assist_scene(
                 }
             )
 
-    # Automatically append exit_handoff post-Shift Quick Assist handlers unless already covered.
     existing_names = {h['debug_name'] for h in handlers}
     for agent_id, items in exit_handoffs.items():
         for eh in items:

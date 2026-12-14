@@ -21,10 +21,11 @@ Following `zzz-od-dev-skill-guide` and `AGENTS.local.md`:
 
 ## Why Live Trace Checks Require Post-Input HUD Evidence
 
-Live verification of the Remielle M2 - Phoenix - Velina preset showed three recurring failure modes that offline simulation cannot catch on its own:
+Live verification and offline replay of the Remielle M2 - Phoenix - Velina preset showed four recurring failure modes that naive single-frame rules miss:
 
 1. Virtual HID can acknowledge a click or press while the game ignores it during hitstun, animation lock, or an expiring Chain selector, leaving a naive `per_visit` flag set forever.
 2. An unprotected priority-50 dodge scene preempts a priority-10 routine hold mid-charge and releases the touch before the charged finisher fires.
 3. If Chain (priority 100) interrupts a hold before its trailing `清除状态` runs, an unbounded hold marker would mute dodging for the rest of combat unless bounded by `max_marker_age` (`3.0` s).
+4. Single-frame `0` or low-gauge readings on connected-blob pip counters (`COLOR_RANGE_CONNECT`) or reserve bars can appear briefly during screen flashes while pips remain stocked; zero/low-gauge stance shifts, depletion swaps, and rearms use opt-in two-sample confirmation (`confirm_seconds: 0.5`) so transient flicker never triggers an irreversible move prematurely.
 
-`SKILL.md` encodes those four lessons as mandatory authoring and simulation checks, and requires post-input HUD transition evidence before claiming live combo success.
+`SKILL.md` encodes those lessons as mandatory authoring and simulation checks, keeps `generate` outputs strictly on fresh staging files outside `config/auto_battle/` so managed presets update only via `install`, and requires post-input HUD transition evidence before claiming live combo success.

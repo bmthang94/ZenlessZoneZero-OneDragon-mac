@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import hashlib
 import time
 from copy import deepcopy
 from pathlib import Path
 from threading import Event
 
 import pytest
+import yaml
 from test_combo_hid_submission import Pipe
 from test_combo_switch_confirmation import frame, match
 from test_combo_touch import TEAM, Trace
@@ -18,7 +20,13 @@ from one_dragon.base.geometry.point import Point
 from one_dragon.base.geometry.rectangle import Rect
 from one_dragon.base.screen.template_loader import TemplateLoader
 from one_dragon.utils import os_utils
+from zzz_od.application.battle_assistant.combo_editor.remielle_automatic import (
+    GUIDE_NAME,
+    GUIDE_SHA256,
+    derive_automatic_rotation,
+)
 from zzz_od.application.battle_assistant.combo_editor.rules import validate_preset
+from zzz_od.application.battle_assistant.combo_editor.simulation import Preview
 from zzz_od.application.battle_assistant.combo_editor.storage import (
     load_draft,
     save_new,
@@ -428,7 +436,23 @@ def test_remielle_parity_fresh_entry_stock_matrix(
 ) -> None:
     trace, _pipe = replay
     service = trace.battle.state_record_service
-    if not assist:
+    if assist:
+        capture = frame(trace, 2)
+        service.batch_update_states(
+            [
+                StateRecord('维琳娜-风华', capture, 0),
+                StateRecord('蕾米埃尔-虚曜', capture, 3),
+                StateRecord('蕾米埃尔-浮晖', capture, 50),
+            ]
+        )
+        trace.observe(ASSIST)
+        trace.observe(f'快速支援-{TEAM[0]}')
+        premature, _ = generated_remielle._match_scene(
+            generated_remielle.trigger_2_scene[ASSIST], time.time()
+        )
+        assert premature is None
+        trace.observe('自定义-Phoenix revisited')
+    else:
         past = time.time() - 4.0
         service.batch_update_states(
             [
@@ -575,7 +599,10 @@ def test_remielle_parity_spend_recovery_shift_chain_and_phoenix_stages(
     info = generated_remielle.normal_scene.match_execution(retry_at)
     assert info is not None and 'Spend observed Voidflare' in info.expr_display
 
-    # 2. Interrupted Shift retry -> Request Phoenix -> Phoenix Assist after Shift -> Stalled Shift retry.
+    # 2. Two-sample Shift confirmation -> Interrupted Shift retry -> Request Phoenix -> Assist -> Stalled retry.
+    now = frame(trace, 0)
+    write_states(generated_remielle, now, {'蕾米埃尔-虚曜': 0, '蕾米埃尔-浮晖': 97})
+    assert match(generated_remielle, 'Check Shift after refill').run_async().result(timeout=3)
     now = frame(trace, 0)
     write_states(generated_remielle, now, {'蕾米埃尔-虚曜': 0, '蕾米埃尔-浮晖': 97})
     started = Event()
@@ -675,6 +702,7 @@ def test_remielle_parity_spend_recovery_shift_chain_and_phoenix_stages(
 
     # 3. Phoenix staged EX: 1st -> waits < 1 s -> 2nd at 1.5 s -> Basic fallback after 2nd.
     now = frame(trace, 1)
+    write_states(generated_remielle, now, {'菲欧妮-燔焰': 0})
     assert match(generated_remielle, 'Observe Phoenix').run_async().result(timeout=3)
     now = frame(trace, 1)
     write_states(
@@ -769,10 +797,12 @@ def test_remielle_parity_chain_and_dodge_hold_protection(
         {
             '蕾米埃尔-虚曜': 0,
             '蕾米埃尔-浮晖': 97,
+            '自定义-Remielle shift check': 1,
             '自定义-Remielle shift attempted': None,
             '自定义-Remielle shift input returned': None,
             '自定义-Phoenix requested': None,
         },
+        {'自定义-Remielle shift check': 0.6},
     )
     info = generated_remielle.normal_scene.match_execution(time.time())
     assert info is not None and 'Shift after refill' in info.expr_display
@@ -925,3 +955,336 @@ def test_second_team_miyabi_burnice_soukaku_validates_and_routes(
         assert red_dodge is not None and 'Dodge attack flash outside holds' in red_dodge.expr_display
     finally:
         op.dispose()
+
+
+def _physical_ops(operations: list[dict[str, object]]) -> list[tuple[object, ...]]:
+    return [
+        (
+            op.get('op_name'),
+            op.get('press'),
+            op.get('seconds'),
+            op.get('post_delay'),
+            op.get('prompt_agent'),
+            op.get('after_chain_target'),
+        )
+        for op in operations
+        if 'state' not in op and 'state_list' not in op
+    ]
+
+
+def _load_verified_guide_bytes() -> bytes | None:
+    candidates = (
+        ROOT / 'config' / 'auto_battle' / f'{GUIDE_NAME}.yml',
+        Path(
+            '/Users/thangbui/.orca/bots/ceo/plans/261212-12-combo-editor/guide-revised'
+        )
+        / f'{GUIDE_NAME}.yml',
+    )
+    for candidate in candidates:
+        if candidate.is_file() and not candidate.is_symlink():
+            raw = candidate.read_bytes()
+            if hashlib.sha256(raw).hexdigest() == GUIDE_SHA256:
+                return raw
+    return None
+
+
+def test_remielle_declarative_prevents_flicker_and_premature_fresh_swaps() -> None:
+    preset = compile_team_description(load_team_description(REMIELLE_DESC))
+
+    # 1. Flicker profiles: (0,95)->(1,95) waits 0.55 s then holds Basic 2.0 s; (0,95)->(0,95) shifts on sample 2.
+    flicker_expected = [
+        ([(0, 95), (1, 95)], [['等待秒数0.55'], ['按键-普通攻击2.0']]),
+        ([(0, 95), (0, 95)], [['等待秒数0.55'], ['按键-特殊攻击2.0']]),
+        ([(1, 0), (1, 0)], [['按键-普通攻击2.0'], ['按键-普通攻击']]),
+    ]
+    for profile, expected in flicker_expected:
+        preview = Preview(preset)
+        observed: list[list[str]] = []
+        for stock, radiance in profile:
+            snap = {
+                '前台-蕾米埃尔': (0.01, 1),
+                '后台-1-菲欧妮': (0.01, 1),
+                '后台-2-维琳娜': (0.01, 1),
+                '蕾米埃尔-虚曜': (0.01, stock),
+                '蕾米埃尔-浮晖': (0.01, radiance),
+            }
+            step = preview.step(snap, None)
+            observed.append(
+                [
+                    f"{op['op_name']}{op.get('press', op.get('seconds', ''))}"
+                    for op in step.operations
+                    if 'state' not in op
+                ]
+            )
+        assert observed == expected, profile
+
+    # 2. Fresh Velina with Voidflare 1 / Radiance 0 / Windbloom 0 and no prior flags sends nothing.
+    velina_preview = Preview(preset)
+    for _ in range(3):
+        res = velina_preview.step(
+            {
+                '前台-维琳娜': (0.01, 1),
+                '后台-1-蕾米埃尔': (0.01, 1),
+                '后台-2-菲欧妮': (0.01, 1),
+                '蕾米埃尔-虚曜': (0.01, 1),
+                '蕾米埃尔-浮晖': (0.01, 0),
+                '维琳娜-风华': (0.01, 0),
+            },
+            None,
+        )
+        assert _physical_ops(res.operations) == []
+        velina_preview.clock += 0.6
+
+    # 3. Fresh Phoenix with depleted Remielle reserve and no prior fan settles then builds Pyre with Basic.
+    phoenix_preview = Preview(preset)
+    phoenix_steps: list[list[tuple[object, ...]]] = []
+    for _ in range(3):
+        res = phoenix_preview.step(
+            {
+                '前台-菲欧妮': (0.01, 1),
+                '后台-1-维琳娜': (0.01, 1),
+                '后台-2-蕾米埃尔': (0.01, 1),
+                '蕾米埃尔-虚曜': (0.01, 1),
+                '蕾米埃尔-浮晖': (0.01, 0),
+                '菲欧妮-燔焰': (0.01, 20),
+                '维琳娜-风华': (0.01, 0),
+            },
+            None,
+        )
+        phoenix_steps.append(_physical_ops(res.operations))
+        phoenix_preview.clock += 0.6
+    assert phoenix_steps == [
+        [('等待秒数', None, 0.5, None, None, None)],
+        [('按键-普通攻击', None, None, 0.5, None, None)],
+        [('按键-普通攻击', None, None, 0.5, None, None)],
+    ]
+
+
+def test_side_by_side_behavioral_parity_against_pinned_guide(
+    replay: tuple[Trace, Pipe],
+) -> None:
+    guide_bytes = _load_verified_guide_bytes()
+    if guide_bytes is None:
+        pytest.skip('SHA-pinned Remielle Guide YAML is not present on this machine.')
+
+    old_preset = derive_automatic_rotation(yaml.safe_load(guide_bytes))
+    new_preset = compile_team_description(load_team_description(REMIELLE_DESC))
+    validate_preset(old_preset)
+    validate_touch_preset(old_preset)
+    validate_preset(new_preset)
+    validate_touch_preset(new_preset)
+
+    # 1. Exact side-by-side equivalence on flicker profiles.
+    for profile in ([(0, 95), (1, 95)], [(0, 95), (0, 95)], [(1, 0), (1, 0)]):
+        p_old, p_new = Preview(old_preset), Preview(new_preset)
+        for stock, radiance in profile:
+            snap = {
+                '前台-蕾米埃尔': (0.01, 1),
+                '后台-1-菲欧妮': (0.01, 1),
+                '后台-2-维琳娜': (0.01, 1),
+                '蕾米埃尔-虚曜': (0.01, stock),
+                '蕾米埃尔-浮晖': (0.01, radiance),
+            }
+            assert _physical_ops(p_new.step(snap, None).operations) == _physical_ops(
+                p_old.step(snap, None).operations
+            )
+
+    # 2. Exact side-by-side equivalence on all 4 multi-tick compare profiles.
+    compare_cases = [
+        (
+            'Remielle 0/95',
+            {
+                '前台-蕾米埃尔': 1,
+                '后台-1-菲欧妮': 1,
+                '后台-2-维琳娜': 1,
+                '蕾米埃尔-虚曜': 0,
+                '蕾米埃尔-浮晖': 95,
+            },
+        ),
+        (
+            'Remielle 1/0',
+            {
+                '前台-蕾米埃尔': 1,
+                '后台-1-菲欧妮': 1,
+                '后台-2-维琳娜': 1,
+                '蕾米埃尔-虚曜': 1,
+                '蕾米埃尔-浮晖': 0,
+            },
+        ),
+        (
+            'Phoenix reserve depleted',
+            {
+                '前台-菲欧妮': 1,
+                '后台-1-维琳娜': 1,
+                '后台-2-蕾米埃尔': 1,
+                '蕾米埃尔-虚曜': 1,
+                '蕾米埃尔-浮晖': 0,
+                '菲欧妮-燔焰': 20,
+                '维琳娜-风华': 0,
+            },
+        ),
+        (
+            'Velina with stock',
+            {
+                '前台-维琳娜': 1,
+                '后台-1-蕾米埃尔': 1,
+                '后台-2-菲欧妮': 1,
+                '蕾米埃尔-虚曜': 1,
+                '蕾米埃尔-浮晖': 0,
+                '维琳娜-风华': 0,
+            },
+        ),
+    ]
+    for desc, raw_states in compare_cases:
+        p_old, p_new = Preview(old_preset), Preview(new_preset)
+        for tick in range(3):
+            snap = {k: (0.01, v) for k, v in raw_states.items()}
+            old_ops = _physical_ops(p_old.step(snap, None).operations)
+            new_ops = _physical_ops(p_new.step(snap, None).operations)
+            assert new_ops == old_ops, (desc, tick, old_ops, new_ops)
+            p_old.clock += 0.6
+            p_new.clock += 0.6
+
+    # 3. Full end-to-end rotation trace: opener -> Shift -> Phoenix -> Velina fan -> reverse Assist ->
+    #    post-fan return confirm -> Reserve depletion -> Entry depletion -> Velina Ultimate priority ->
+    #    Remielle re-entry Ultimate priority -> Contradicted Shift reconsideration & second pause.
+    rem_front = {'前台-蕾米埃尔': 1, '后台-1-菲欧妮': 1, '后台-2-维琳娜': 1}
+    phx_front = {'前台-菲欧妮': 1, '后台-1-维琳娜': 1, '后台-2-蕾米埃尔': 1}
+    vel_front = {'前台-维琳娜': 1, '后台-1-蕾米埃尔': 1, '后台-2-菲欧妮': 1}
+
+    full_sequence: list[tuple[str, dict[str, int], list[str] | None, float]] = [
+        ('opener spend', {**rem_front, '蕾米埃尔-虚曜': 3, '蕾米埃尔-浮晖': 100}, None, 0.0),
+        ('check empty pips', {**rem_front, '蕾米埃尔-虚曜': 0, '蕾米埃尔-浮晖': 96}, None, 0.0),
+        ('shift after refill', {**rem_front, '蕾米埃尔-虚曜': 0, '蕾米埃尔-浮晖': 96}, None, 0.0),
+        ('contradict shift 1st', {**rem_front, '蕾米埃尔-虚曜': 1, '蕾米埃尔-浮晖': 96}, None, 0.0),
+        ('spend reconsidered pip', {**rem_front, '蕾米埃尔-虚曜': 1, '蕾米埃尔-浮晖': 96}, None, 0.0),
+        ('check empty again', {**rem_front, '蕾米埃尔-虚曜': 0, '蕾米埃尔-浮晖': 96}, None, 0.0),
+        ('shift again', {**rem_front, '蕾米埃尔-虚曜': 0, '蕾米埃尔-浮晖': 96}, None, 0.0),
+        ('request phoenix', {**rem_front, '蕾米埃尔-虚曜': 0, '蕾米埃尔-浮晖': 96}, None, 0.0),
+        ('observe phoenix', {**phx_front, '菲欧妮-燔焰': 100, '维琳娜-风华': 0}, None, 0.0),
+        ('phoenix ultimate', {**phx_front, '菲欧妮-燔焰': 100, '菲欧妮-终结技可用': 1}, None, 0.2),
+        ('phoenix delayed basic', {**phx_front, '菲欧妮-燔焰': 100}, None, 0.0),
+        ('purifying flame', {**phx_front, '菲欧妮-燔焰': 100, '目标-异常-灼烧': 1}, None, 0.0),
+        ('ascension', {**phx_front, '菲欧妮-燔焰': 40, '菲欧妮-升变': 1, '菲欧妮-特殊技可用': 1}, None, 0.0),
+        ('ex 1', {**phx_front, '菲欧妮-燔焰': 40, '菲欧妮-特殊技可用': 1}, None, 0.3),
+        ('ex 2', {**phx_front, '菲欧妮-燔焰': 40, '菲欧妮-特殊技可用': 1}, None, 0.0),
+        ('setup velina', {**phx_front, '菲欧妮-燔焰': 40, '维琳娜-风华': 0, '维琳娜-特殊技可用': 1}, None, 0.0),
+        ('observe velina', {**vel_front, '维琳娜-风华': 0, '维琳娜-特殊技可用': 1}, None, 0.0),
+        ('velina ex 1', {**vel_front, '维琳娜-风华': 0, '维琳娜-特殊技可用': 1}, None, 0.0),
+        ('velina ex 2', {**vel_front, '维琳娜-风华': 50, '维琳娜-特殊技可用': 1}, None, 0.0),
+        ('eye of the storm', {**vel_front, '维琳娜-风华': 95}, None, 0.0),
+        (
+            'reverse assist to phoenix',
+            {**vel_front, '维琳娜-风华': 0, ASSIST: 1, '快速支援-菲欧妮': 1},
+            [ASSIST],
+            0.0,
+        ),
+        ('check return drop', {**phx_front, '菲欧妮-燔焰': 30, '维琳娜-风华': 0}, None, 0.0),
+        ('confirm return drop', {**phx_front, '菲欧妮-燔焰': 30, '维琳娜-风华': 0}, None, 0.0),
+        (
+            'check reserve depletion',
+            {**phx_front, '菲欧妮-燔焰': 30, '蕾米埃尔-虚曜': 2, '蕾米埃尔-浮晖': 0},
+            None,
+            0.0,
+        ),
+        (
+            'request velina after depletion',
+            {**phx_front, '菲欧妮-燔焰': 30, '蕾米埃尔-虚曜': 2, '蕾米埃尔-浮晖': 0},
+            None,
+            0.0,
+        ),
+        (
+            'observe velina return',
+            {**vel_front, '维琳娜-风华': 0, '蕾米埃尔-虚曜': 2, '蕾米埃尔-浮晖': 0},
+            None,
+            0.0,
+        ),
+        (
+            'velina ultimate above depletion',
+            {**vel_front, '维琳娜-风华': 0, '维琳娜-终结技可用': 1, '蕾米埃尔-虚曜': 2, '蕾米埃尔-浮晖': 0},
+            None,
+            0.0,
+        ),
+        (
+            'check entry depletion',
+            {**vel_front, '维琳娜-风华': 0, '蕾米埃尔-虚曜': 2, '蕾米埃尔-浮晖': 0},
+            None,
+            0.0,
+        ),
+        (
+            'request remielle after depletion',
+            {**vel_front, '维琳娜-风华': 0, '蕾米埃尔-虚曜': 2, '蕾米埃尔-浮晖': 0},
+            None,
+            0.0,
+        ),
+        ('settle remielle entry', {**rem_front, '蕾米埃尔-虚曜': 2, '蕾米埃尔-浮晖': 0}, None, 0.0),
+        (
+            'remielle ultimate before spend',
+            {**rem_front, '蕾米埃尔-虚曜': 2, '蕾米埃尔-浮晖': 0, '蕾米埃尔-终结技可用': 1},
+            None,
+            0.0,
+        ),
+        ('remielle spend after ultimate', {**rem_front, '蕾米埃尔-虚曜': 2, '蕾米埃尔-浮晖': 0}, None, 0.0),
+    ]
+
+    p_old, p_new = Preview(old_preset), Preview(new_preset)
+    for label_step, raw_states, event, extra_dt in full_sequence:
+        snap = {k: (0.01, v) for k, v in raw_states.items()}
+        r_old = p_old.step(snap, event)
+        r_new = p_new.step(snap, event)
+        assert _physical_ops(r_new.operations) == _physical_ops(r_old.operations), (
+            label_step,
+            r_old.handler,
+            r_new.handler,
+            _physical_ops(r_old.operations),
+            _physical_ops(r_new.operations),
+        )
+        assert _physical_ops(r_new.operations), f'{label_step}: expected an operation'
+        if extra_dt:
+            p_old.clock += extra_dt
+            p_new.clock += extra_dt
+
+    # 4. Side-by-side check on real AutoBattleOperator harness: Velina Ultimate priority over post-fan recovery.
+    trace, _pipe = replay
+    assert save_new('Pinned Guide Derived', old_preset) == 'Pinned Guide Derived'
+    old_op = AutoBattleOperator(trace.battle, 'auto_battle', 'Pinned Guide Derived')
+    assert save_new('Declarative Remielle', new_preset) == 'Declarative Remielle'
+    new_op = AutoBattleOperator(trace.battle, 'auto_battle', 'Declarative Remielle')
+    old_op.init()
+    new_op.init()
+    try:
+        captured_at = frame(trace, 2)
+        past = captured_at - 4.0
+        old_op.state_record_service.batch_update_states(
+            [
+                StateRecord('前台-维琳娜', captured_at, 1),
+                StateRecord('后台-1-蕾米埃尔', captured_at, 1),
+                StateRecord('后台-2-菲欧妮', captured_at, 1),
+                StateRecord('维琳娜-风华', captured_at, 0),
+                StateRecord('维琳娜-终结技可用', captured_at, 1),
+                StateRecord('蕾米埃尔-虚曜', captured_at, 3),
+                StateRecord('蕾米埃尔-浮晖', captured_at, 50),
+                StateRecord('自定义-First fan attempted', past, 1),
+                StateRecord('自定义-Fan input returned', past, 1),
+            ]
+        )
+        new_op.state_record_service.batch_update_states(
+            [
+                StateRecord('前台-维琳娜', captured_at, 1),
+                StateRecord('后台-1-蕾米埃尔', captured_at, 1),
+                StateRecord('后台-2-菲欧妮', captured_at, 1),
+                StateRecord('维琳娜-风华', captured_at, 0),
+                StateRecord('维琳娜-终结技可用', captured_at, 1),
+                StateRecord('蕾米埃尔-虚曜', captured_at, 3),
+                StateRecord('蕾米埃尔-浮晖', captured_at, 50),
+                StateRecord('自定义-Velina fan ever attempted', past, 1),
+                StateRecord('自定义-Velina fan input returned', past, 1),
+            ]
+        )
+        old_match = old_op.normal_scene.match_execution(captured_at)
+        new_match = new_op.normal_scene.match_execution(captured_at)
+        assert old_match is not None and 'Velina Ultimate when ready' in old_match.expr_display
+        assert new_match is not None and 'Velina Ultimate when ready' in new_match.expr_display
+    finally:
+        old_op.dispose()
+        new_op.dispose()

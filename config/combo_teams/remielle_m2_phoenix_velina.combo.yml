@@ -3,10 +3,10 @@ name: "Remielle M2 - Phoenix - Velina"
 author: "BMTD"
 version: "1.0.0"
 introduction: >
-  Declarative Remielle M2, Phoenix, and Velina rotation. Spends Voidflare and
-  Radiance into Phase Flow, cycles Phoenix Purifying Flame and staged EX, and
-  uses Velina Windbloom Eye of the Storm with reverse Quick Assist and bounded
-  anti-stall recovery.
+  Declarative Remielle M2, Phoenix, and Velina rotation. Confirms empty-pip
+  and reserve-depletion HUD readings across two samples, cycles Phoenix
+  Purifying Flame and staged EX, and uses Velina Windbloom Eye of the Storm
+  with reverse Quick Assist, return confirmation, and bounded stall recovery.
 
 team:
   - remielle
@@ -20,8 +20,8 @@ intervals:
   check_agent_interval: 0.2
   check_chain_interval: 0.2
   check_quick_interval: 0.2
-  abnormal_status_interval: 1
-  routine_interval: 0.05
+  abnormal_status_interval: 0.5
+  routine_interval: 0.1
 
 dodge_policy:
   enabled: true
@@ -80,6 +80,7 @@ quick_assist_policy:
       require_assist_window: "velina.fan"
     - name: "Accept a stocked Remielle entry assist"
       target: remielle
+      require_assist_return: "velina.fan"
       exclude_assist_window: "velina.fan"
       when:
         any_of:
@@ -100,6 +101,14 @@ agents:
   remielle:
     label: "Remielle"
     auto_handoff: false
+    entry_mode: on_request
+    entry_name: "Settle after entry"
+    entry_settle_seconds: 0.8
+    suppress_when_requested: []
+    observed_gauge:
+      signal: "蕾米埃尔-虚曜"
+      min: 0
+      max: 3
     swap_in:
       any_of:
         - all_of:
@@ -120,6 +129,10 @@ agents:
         button: ultimate
         post_delay: 1.5
         per_visit: 1
+        require_observed: phoenix
+        unless_attempted:
+          - spend
+          - shift
         when:
           all_of:
             - signal: remielle.ultimate_ready
@@ -130,8 +143,10 @@ agents:
         name: "Spend observed Voidflare"
         button: basic
         hold: 2.0
-        post_delay: 0.1
+        post_delay: 0.55
         per_visit: 1
+        unless_attempted:
+          - shift
         when:
           signal: "蕾米埃尔-虚曜"
           min: 1
@@ -148,6 +163,7 @@ agents:
         button: special
         hold: 2.0
         post_delay: 0.1
+        confirm_seconds: 0.5
         when:
           all_of:
             - signal: "蕾米埃尔-虚曜"
@@ -161,6 +177,13 @@ agents:
           stalled_after: 8.0
           missed_chain_recovery: true
           accept_target_assist: true
+          contradicted_by:
+            when:
+              signal: "蕾米埃尔-虚曜"
+              min: 1
+              max: 3
+            reset_moves:
+              - spend
     basic_fallback:
       enabled: true
       name: "Basic attack while nothing else applies"
@@ -168,6 +191,14 @@ agents:
 
   phoenix:
     label: "Phoenix"
+    entry_mode: on_observe
+    entry_settle_seconds: 0.5
+    suppress_when_requested:
+      - remielle
+    observed_gauge:
+      signal: "菲欧妮-燔焰"
+      min: 0
+      max: 120
     swap_in:
       any_of:
         - signal: phoenix.ultimate_ready
@@ -183,11 +214,17 @@ agents:
         cooldown: 8.0
         when:
           signal: phoenix.ultimate_ready
+        follow_up:
+          name: "Delayed Basic on fresh Phoenix"
+          button: basic
+          min_age: 1.5
+          max_age: 3.5
+          post_delay: 0.55
       - id: "purifying_flame"
         name: "Purifying Flame with recent anomaly"
         button: basic
         hold: 1.5
-        post_delay: 0.2
+        post_delay: 0.55
         per_visit: 1
         when:
           all_of:
@@ -196,15 +233,22 @@ agents:
               max: 120
             - any_of:
                 - signal: target.burn
-                  max_age: null
+                  max_age: 1.0
                 - signal: target.wind_erosion
-                  max_age: null
+                  max_age: 1.0
                 - signal: target.weathering
-                  max_age: null
+                  max_age: 1.0
+        rearm_when:
+          name: "Rearm after Pyre falls"
+          confirm_seconds: 0.5
+          when:
+            signal: "菲欧妮-燔焰"
+            min: 0
+            max: 60
       - id: "ascension"
         name: "Try one Ascension"
         button: special
-        post_delay: 0.3
+        post_delay: 0.85
         per_visit: 1
         when:
           signal: "菲欧妮-升变"
@@ -216,48 +260,76 @@ agents:
           - "Try one ready Special"
           - "Try a second ready Special"
         button: special
-        post_delay: 0.3
+        post_delay: 0.85
         per_visit: 2
         min_interval: 1.0
         resets_moves:
           - ascension
         when:
-          signal: phoenix.special_ready
+          all_of:
+            - signal: phoenix.special_ready
+            - signal: "菲欧妮-升变"
+              min: 1
+              max: 99
+              negate: true
     handoffs:
       - name: "Request Velina for return window"
         target: velina
         position: after_spend
+        phase: after_assist_return
+        assist_ref: "velina.fan"
+        when:
+          all_of:
+            - signal: "蕾米埃尔-虚曜"
+              equals: 3
+            - signal: "蕾米埃尔-浮晖"
+              min: 1
+              max: 74
+      - name: "Request Velina after depletion"
+        target: velina
+        position: after_spend
+        phase: after_assist_return
+        assist_ref: "velina.fan"
+        confirm_seconds: 0.5
+        when:
+          all_of:
+            - signal: "蕾米埃尔-虚曜"
+              min: 1
+              max: 3
+            - signal: "蕾米埃尔-浮晖"
+              equals: 0
+      - name: "Request Velina for setup"
+        target: velina
+        position: after_spend
+        phase: before_first_assist
+        assist_ref: "velina.fan"
         when:
           any_of:
             - signal: "维琳娜-风华"
-              min: 45
+              min: 90
               max: 135
             - signal: velina.special_ready
-      - name: "Request Velina after depletion"
-        target: velina
-        position: before_fallback
-        when:
-          all_of:
-            - signal: phoenix.special_ready
-              negate: true
-            - signal: "蕾米埃尔-虚曜"
-              equals: 0
-            - signal: "蕾米埃尔-浮晖"
-              min: 75
-              max: 100
     basic_fallback:
       enabled: true
       name: "Build Pyre with Basic"
-      post_delay: 0.4
+      post_delay: 0.5
 
   velina:
     label: "Velina"
+    entry_mode: on_request
+    entry_settle_seconds: 0.55
+    suppress_when_requested:
+      - remielle
+    observed_gauge:
+      signal: "维琳娜-风华"
+      min: 0
+      max: 135
     swap_in:
       any_of:
         - signal: velina.ultimate_ready
         - signal: velina.special_ready
         - signal: "维琳娜-风华"
-          min: 45
+          min: 90
           max: 135
     moves:
       - id: "ultimate"
@@ -283,13 +355,23 @@ agents:
             min: 0
             max: 60
           fallback_target: remielle
+          reverse_target: phoenix
+          confirm_return_seconds: 0.5
           rearm_moves:
             - ex_first
             - ex_second
+        rearm_when:
+          name: "Rearm after Windbloom falls"
+          assist_ref: "velina.fan"
+          confirm_seconds: 0.5
+          when:
+            signal: "维琳娜-风华"
+            min: 0
+            max: 60
       - id: "ex_first"
         name: "Build first Windbloom stage"
         button: special
-        post_delay: 0.3
+        post_delay: 1.1
         per_visit: 1
         when:
           all_of:
@@ -300,7 +382,7 @@ agents:
       - id: "ex_second"
         name: "Build second Windbloom stage"
         button: special
-        post_delay: 0.3
+        post_delay: 1.1
         per_visit: 1
         when:
           all_of:
@@ -311,25 +393,35 @@ agents:
     handoffs:
       - name: "Request Remielle on observed stock"
         target: remielle
-        position: after_spend
+        position: before_moves
+        phase: after_assist_return
+        assist_ref: "velina.fan"
         when:
-          any_of:
-            - all_of:
-                - signal: "蕾米埃尔-虚曜"
-                  equals: 3
-                - signal: "蕾米埃尔-浮晖"
-                  min: 1
-                  max: 74
-            - all_of:
-                - signal: "蕾米埃尔-虚曜"
-                  min: 1
-                  max: 3
-                - signal: "蕾米埃尔-浮晖"
-                  equals: 0
+          all_of:
+            - signal: "蕾米埃尔-虚曜"
+              equals: 3
+            - signal: "蕾米埃尔-浮晖"
+              min: 1
+              max: 74
+      - name: "Request Remielle after depletion"
+        target: remielle
+        position: before_moves
+        phase: after_assist_return
+        assist_ref: "velina.fan"
+        confirm_seconds: 0.5
+        when:
+          all_of:
+            - signal: "蕾米埃尔-虚曜"
+              min: 1
+              max: 3
+            - signal: "蕾米埃尔-浮晖"
+              equals: 0
     basic_fallback:
       enabled: true
-      name: "Build Velina energy"
+      name: "Build Velina energy after a missed reverse assist"
+      only_during_rebuild: true
       post_delay: 0.5
       when:
-        signal: velina.special_ready
-        negate: true
+        signal: "维琳娜-风华"
+        min: 0
+        max: 89
