@@ -413,13 +413,14 @@ def test_prompt_traces_nudge_delivery_before_final_check(
             raise OSError('cursor is unavailable')
         return original_position()
 
-    def write(line: str) -> None:
+    def write(line: str) -> int:
         command = line.strip()
         lines.append(command)
         if command == 'move -1 0':
             applied(desktop.x - 1, desktop.y)
         elif command != 'move 1 0':
             original_write(line)
+        return len(line)
 
     def viewport() -> tuple[int, int, Rect]:
         nonlocal checked_viewport
@@ -1466,7 +1467,7 @@ def test_failed_special_skips_suffix_but_a_fresh_hold_completes(
     assert pipe.writes == ['press 1 0', 'press 1 0', 'release 1 0']
 
 
-def test_unacknowledged_press_releases_once_and_stops_fan(
+def test_unacknowledged_press_closes_original_helper_and_stops_fan(
     replay: tuple[Trace, Pipe], automatic: AutoBattleOperator, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     trace, pipe = replay
@@ -1478,13 +1479,13 @@ def test_unacknowledged_press_releases_once_and_stops_fan(
 
     def lose_press_acknowledgement() -> None:
         monkeypatch.setattr(trace.controller, '_get_mac_virtual_hid_mouse', open_second_client)
-        pipe.on_ack = lambda: setattr(pipe, 'response', 'OK')
 
     pipe.on_ack = lose_press_acknowledgement
     fan = match(automatic, 'Eye of the Storm').run_async()
     with pytest.raises(RuntimeError, match='Mouse press was not acknowledged'):
         fan.result(timeout=3)
-    assert pipe.writes == ['press 1 0', 'release 1 0']
+    assert pipe.writes == ['press 1 0']
+    assert pipe.closed_pipes == 1 and not pipe.mouse.is_running()
     assert service.get_state_recorder('自定义-Fan input returned').last_record_time <= 0
     assert not trace.controller._touch_held
 
@@ -1547,6 +1548,9 @@ def test_automatic_reconciles_a_missed_assist_and_next(
     assert pipe.positions == [ASSIST_POINT.tuple(), next_point]
 
     observe_unchanged_team()
+    if first_next == 'timeout':
+        pipe.mouse.close()
+        pipe.mouse = pipe.new_mouse()
     assert match(automatic, 'Retry one missed Remielle recovery').run_async().result(timeout=3)
     assert pipe.positions == [ASSIST_POINT.tuple(), next_point, next_point]
     service.update_state(StateRecord('自定义-Remielle requested', trigger_time_add=3.2))

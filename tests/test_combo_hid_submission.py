@@ -45,17 +45,39 @@ class Pipe:
         self.positions: list[tuple[int, int]] = []
         self.on_ack: Callable[[], None] | None = None
         self.response = 'OK'
-        # Never launch the native client. Exercise its real locking and protocol.
-        self.mouse = object.__new__(MacVirtualHIDMouse)
-        self.mouse._process = SimpleNamespace(poll=lambda: None, stdin=self)
-        self.mouse._lock = Lock()
-        patch.setattr(self.mouse, 'nudge_cursor', lambda: None)
-        patch.setattr(self.mouse, '_read_line', self.read)
+        self.closed_pipes = 0
+        self.mouse = self.new_mouse()
         patch.setattr(controller, '_get_mac_virtual_hid_mouse', lambda: self.mouse)
 
-    def write(self, line: str) -> None:
+    def new_mouse(self) -> MacVirtualHIDMouse:
+        closed = False
+
+        def close_stdin() -> None:
+            nonlocal closed
+            if not closed:
+                self.closed_pipes += 1
+                closed = True
+
+        def wait(timeout: float) -> int:
+            assert closed
+            return 0
+
+        # Never launch the native client. Exercise its real locking and protocol.
+        mouse = object.__new__(MacVirtualHIDMouse)
+        mouse._pipe_retired = False
+        mouse._process = SimpleNamespace(
+            poll=lambda: 0 if closed else None, wait=wait, stdout=None,
+            stdin=SimpleNamespace(write=lambda line: self.write(line), flush=self.flush, close=close_stdin),
+        )
+        mouse._lock = Lock()
+        mouse.nudge_cursor = lambda: None
+        mouse._read_line = self.read
+        return mouse
+
+    def write(self, line: str) -> int:
         self.writes.append(line.strip())
         self.positions.append(pc_controller_base.pyautogui.position().tuple())
+        return len(line)
 
     def flush(self) -> None:
         pass
@@ -216,6 +238,9 @@ def test_unacknowledged_write_does_not_commit_the_switch(
     assert match(op, 'remielle').run_async().result(timeout=2)
     unchanged(trace, initial)
     assert op.state_record_service.last_touch_at == -1
+    if response == 'timeout':
+        pipe.mouse.close()
+        pipe.mouse = pipe.new_mouse()
     pipe.response = 'OK'
     assert match(op, 'remielle').run_async().result(timeout=2)
     assert pipe.writes == ['click 1 100'] * 2
