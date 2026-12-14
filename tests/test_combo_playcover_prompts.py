@@ -5,9 +5,11 @@ from __future__ import annotations
 import hashlib
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from pathlib import Path
-from threading import Event, Lock
+from threading import Event, Lock, current_thread
+from threading import enumerate as threads
 from types import SimpleNamespace
 
 import cv2
@@ -41,7 +43,11 @@ from zzz_od.application.battle_assistant.combo_editor.storage import (
     save_new,
 )
 from zzz_od.application.battle_assistant.combo_editor.touch import validate_touch_preset
-from zzz_od.auto_battle import auto_battle_context, auto_battle_operator
+from zzz_od.auto_battle import (
+    auto_battle_context,
+    auto_battle_operator,
+    playcover_prompts,
+)
 from zzz_od.auto_battle.atomic_op import btn_common, btn_quick_assist
 from zzz_od.auto_battle.atomic_op.wait import AtomicWait
 from zzz_od.auto_battle.auto_battle_operator import AutoBattleOperator
@@ -787,6 +793,79 @@ def test_masked_portraits_and_ready_rim_distinguish_mobile_prompts(
     assert chain[PromptAction.CHAIN_LEFT].name == TEAM[0]
     assert chain[PromptAction.CHAIN_RIGHT].name == TEAM[1]
     assert chain[PromptAction.CHAIN_RIGHT].point.tuple() == CHAIN_RIGHT.tuple()
+
+
+def test_chain_scoring_waits_for_every_left_template_and_joins_on_error(
+    templates: TemplateLoader, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    screen = chain_screen(templates, 'velina', 'phoenix')
+    score = playcover_prompts._score_portrait
+    started, finish = Event(), Event()
+
+    def fail_one(crop: np.ndarray, template: tuple[int, np.ndarray, np.ndarray]) -> object:
+        if template[0] == 0:
+            started.set()
+            assert finish.wait(3)
+            raise RuntimeError('scoring failed')
+        return score(crop, template)
+
+    monkeypatch.setattr(playcover_prompts, '_score_portrait', fail_one)
+    details = {}
+    with ThreadPoolExecutor(max_workers=1) as caller:
+        result = caller.submit(recognize_playcover_chain, screen, templates, CANDIDATES, trace=details)
+        try:
+            assert started.wait(3)
+            assert not result.done()
+            assert details['chain_cards']['right'] == {'result': 'skipped'}
+        finally:
+            finish.set()
+        with pytest.raises(RuntimeError, match='scoring failed'):
+            result.result(timeout=3)
+    assert not any(worker.name.startswith('od_playcover_chain') for worker in threads())
+
+
+@pytest.mark.parametrize('trace_enabled', [False, True])
+def test_stop_during_chain_scoring_joins_workers_without_dispatch(
+    replay: tuple[Trace, Pipe], templates: TemplateLoader, automatic: AutoBattleOperator,
+    monkeypatch: pytest.MonkeyPatch, trace_enabled: bool,
+) -> None:
+    trace, pipe = replay
+    battle = trace.battle
+    battle.ctx.template_loader = templates
+    battle.last_check_in_battle = False
+    monkeypatch.setenv('OD_PLAYCOVER_TRACE', str(int(trace_enabled)))
+    monkeypatch.setattr(battle, 'stop_context', lambda: None)
+    start = frame(trace)
+    screen = chain_screen(templates, 'velina', 'phoenix')
+    screen[869:886, 813:1080] = (211, 106, 42)
+    score = playcover_prompts._score_portrait
+    workers = set()
+    workers_lock = Lock()
+    started, finish = Event(), Event()
+
+    def block(crop: np.ndarray, template: tuple[int, np.ndarray, np.ndarray]) -> object:
+        with workers_lock:
+            workers.add(current_thread().name)
+            if len(workers) == playcover_prompts._CHAIN_MATCH_WORKERS:
+                started.set()
+        assert finish.wait(3)
+        return score(crop, template)
+
+    monkeypatch.setattr(playcover_prompts, '_score_portrait', block)
+    assert automatic.start_running_async()
+    with ThreadPoolExecutor(max_workers=1) as caller:
+        result = caller.submit(battle._observe_playcover_prompts, screen, start + 0.1, in_battle=False)
+        try:
+            assert started.wait(3)
+            battle.stop_auto_battle()
+            assert not automatic.is_running
+        finally:
+            finish.set()
+        result.result(timeout=3)
+    assert len(workers) == playcover_prompts._CHAIN_MATCH_WORKERS
+    assert not any(worker.name in workers for worker in threads())
+    tracker = battle._playcover_prompts
+    assert not pipe.writes and not tracker.consumed and tracker.pending is None
 
 
 @pytest.fixture(params=[False, True], ids=['source', 'merged'])

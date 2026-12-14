@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from enum import StrEnum
+from functools import partial
 from time import perf_counter_ns
 from typing import TYPE_CHECKING
 
@@ -17,11 +19,12 @@ from one_dragon.utils import cv2_utils
 from zzz_od.auto_battle.auto_battle_state import BattleStateEnum as Battle
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import Callable, Iterator, Sequence
 
     from cv2.typing import MatLike
 
     from one_dragon.base.conditional_operation.state_handler import StateHandler
+    from one_dragon.base.matcher.match_result import MatchResult
     from one_dragon.base.screen.template_loader import TemplateLoader
     from zzz_od.game_data.agent import Agent
 
@@ -48,6 +51,7 @@ _QUICK_SIZE = (106, 125)
 # The mobile cards stretch the square templates in the normalized 1920 × 1080 frame.
 _CHAIN_CENTERS = (Point(421, 876), Point(1499, 876))
 _CHAIN_SIZE = (126, 140)
+_CHAIN_MATCH_WORKERS = 6
 _CHAIN_SEARCH = tuple(Rect(p.x - 80, p.y - 84, p.x + 80, p.y + 84) for p in _CHAIN_CENTERS)
 _CHAIN_TIMER = Rect(813, 869, 1098, 886)
 _PORTRAIT_THRESHOLD = 0.8
@@ -213,31 +217,48 @@ class PlayCoverPrompts:
             return None
 
 
-def _match_portrait(
-    crop: MatLike, loader: TemplateLoader, agents: Sequence[tuple[Agent, str | None]],
-    prefix: str, size: tuple[int, int] | None = None, *, trace: dict[str, object] | None = None,
-) -> tuple[str, Point] | None:
-    scores: list[tuple[float, str, Point]] = []
-    usable_templates = 0
-    for agent, _ in agents:
-        best = None
+def _portrait_templates(
+    loader: TemplateLoader, agents: Sequence[tuple[Agent, str | None]], prefix: str, size: tuple[int, int] | None,
+) -> Iterator[tuple[int, MatLike, MatLike]]:
+    # Keep template loading and image preparation on the calling thread.
+    for index, (agent, _) in enumerate(agents):
         for variant in agent.template_id_list:
             template = loader.get_template('battle', prefix + variant)
             if template is None or template.raw is None or template.mask is None:
                 continue
-            if trace is not None:
-                usable_templates += 1
             raw, mask = template.raw, template.mask
             if size is not None:
                 raw = cv2.resize(raw, size)
                 mask = cv2.resize(mask, size, interpolation=cv2.INTER_NEAREST)
-            result = cv2_utils.match_template(
-                crop, raw, _PORTRAIT_THRESHOLD - _PORTRAIT_MARGIN, mask=mask, ignore_inf=True,
-            ).max
-            if result is not None and (best is None or result.confidence > best[0]):
-                best = (result.confidence, agent.agent_name, result.center)
-        if best is not None:
-            scores.append(best)
+            yield index, raw, mask
+
+
+def _score_portrait(crop: MatLike, template: tuple[int, MatLike, MatLike]) -> tuple[int, MatchResult | None]:
+    index, raw, mask = template
+    return index, cv2_utils.match_template(
+        crop, raw, _PORTRAIT_THRESHOLD - _PORTRAIT_MARGIN, mask=mask, ignore_inf=True,
+    ).max
+
+
+def _match_portrait(
+    crop: MatLike, loader: TemplateLoader, agents: Sequence[tuple[Agent, str | None]],
+    prefix: str, size: tuple[int, int] | None = None, *, trace: dict[str, object] | None = None,
+    executor: ThreadPoolExecutor | None = None,
+) -> tuple[str, Point] | None:
+    templates = _portrait_templates(loader, agents, prefix, size)
+    score = partial(_score_portrait, crop)
+    matches = map(score, templates) if executor is None else executor.map(score, templates)
+    best: list[MatchResult | None] = [None] * len(agents)
+    usable_templates = 0
+    for index, result in matches:
+        usable_templates += 1
+        previous = best[index]
+        if result is not None and (previous is None or result.confidence > previous.confidence):
+            best[index] = result
+    scores = [
+        (result.confidence, agent.agent_name, result.center)
+        for (agent, _), result in zip(agents, best, strict=True) if result is not None
+    ]
     scores.sort(key=lambda item: item[0], reverse=True)
     if trace is not None:
         trace.update(
@@ -305,20 +326,23 @@ def recognize_playcover_chain(
     if trace is not None:
         trace['chain_cards'] = cards
     targets: list[PromptTarget] = []
-    for side, rect in zip(('left', 'right'), _CHAIN_SEARCH, strict=True):
-        card = cards[side] if cards is not None else None
-        match = _match_portrait(
-            cv2_utils.crop_image_only(screen, rect), loader, agents, 'avatar_chain_', _CHAIN_SIZE,
-            trace=card,
-        )
-        if match is None:
-            if trace is not None:
-                trace['chain_cards_result'] = f'{side}_rejected'
-            return ()
-        name, center = match
-        targets.append(PromptTarget(name, center + rect.left_top))
-        if card is not None:
-            card['target'] = (name, targets[-1].point.tuple())
+    # Score one side at a time in template order. The frame owns and joins
+    # its bounded pool, even if recognition rejects a card or a worker fails.
+    with ThreadPoolExecutor(max_workers=_CHAIN_MATCH_WORKERS, thread_name_prefix='od_playcover_chain') as executor:
+        for side, rect in zip(('left', 'right'), _CHAIN_SEARCH, strict=True):
+            card = cards[side] if cards is not None else None
+            match = _match_portrait(
+                cv2_utils.crop_image_only(screen, rect), loader, agents, 'avatar_chain_', _CHAIN_SIZE,
+                trace=card, executor=executor,
+            )
+            if match is None:
+                if trace is not None:
+                    trace['chain_cards_result'] = f'{side}_rejected'
+                return ()
+            name, center = match
+            targets.append(PromptTarget(name, center + rect.left_top))
+            if card is not None:
+                card['target'] = (name, targets[-1].point.tuple())
     if targets[0].name == targets[1].name:
         if trace is not None:
             trace['chain_cards_result'] = 'duplicate_target'
