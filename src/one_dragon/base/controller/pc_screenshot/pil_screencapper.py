@@ -16,6 +16,7 @@ import numpy as np
 from cv2.typing import MatLike
 from pyautogui import screenshot as pyautogui_screenshot
 
+from one_dragon.base.controller.pc_screenshot import mac_capture_profile
 from one_dragon.base.controller.pc_screenshot.screencapper_base import ScreencapperBase
 from one_dragon.base.geometry.rectangle import Rect
 
@@ -81,8 +82,7 @@ class PilScreencapper(ScreencapperBase):
         """Capture the content area, converting screen points to Retina pixels."""
         trace = os.environ.get('OD_PLAYCOVER_TRACE') == '1'
         self._mac_capture_trace.viewport = None
-        if trace:
-            self._mac_capture_trace.details = None
+        self._mac_capture_trace.details = None
         window_id = self.game_win.get_hwnd()
         outer = self.game_win.window_rect
         if window_id is None or outer is None or outer.width <= 0 or outer.height <= 0:
@@ -97,6 +97,7 @@ class PilScreencapper(ScreencapperBase):
 
         screenshot = None
         if trace:
+            mac_capture_profile.before_native()
             waiting_ns = perf_counter_ns()
         with self._capture_lock:
             if trace:
@@ -181,6 +182,7 @@ class PilScreencapper(ScreencapperBase):
                 self._record_mac_capture('quartz', outer, rect, image_ref=image_ref)
         return screenshot
 
+    @mac_capture_profile.measure('metadata')
     def _record_mac_capture(
         self, backend: str, outer: Rect, rect: Rect, *,
         size: tuple[int, int] | None = None, image_ref: Quartz.CGImageRef | None = None,
@@ -192,6 +194,7 @@ class PilScreencapper(ScreencapperBase):
             'outer_size_pt': (outer.width, outer.height),
             'viewport_pt': offset,
         }
+        mac_capture_profile.attach(details)
         self._mac_capture_trace.details = details
         # Native metadata is optional even after a successful conversion.
         if image_ref is not None:
@@ -222,6 +225,7 @@ class PilScreencapper(ScreencapperBase):
         self._mac_capture_trace.viewport = None
         return viewport
 
+    @mac_capture_profile.measure('post_validate')
     def _mac_window_matches(self, window_id: int, outer: Rect, viewport: Rect) -> bool:
         # Accessibility can report a new content viewport within unchanged Quartz bounds.
         return (

@@ -101,7 +101,9 @@ class AutoBattleApp(ZApplication):
         if screen is not None:
             details = self.ctx.controller.special_capture_trace(screen)
             if details is not None:
-                for key in ('backend', 'capture_lock_wait_ms', 'screen_capture_kit_ms', 'rgb_conversion_ms'):
+                for key in (
+                    'backend', 'capture_lock_wait_ms', 'screen_capture_kit_ms', 'rgb_conversion_ms', 'capture_profile_ms',
+                ):
                     if key in details:
                         timing.fields[key] = details[key]
         self._capture_timing = timing

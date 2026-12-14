@@ -24,6 +24,7 @@ from one_dragon.base.controller.pc_button.keyboard_mouse_controller import (
 )
 from one_dragon.base.controller.pc_button.pc_button_controller import PcButtonController
 from one_dragon.base.controller.pc_game_window import PcGameWindow
+from one_dragon.base.controller.pc_screenshot import mac_capture_profile
 from one_dragon.base.controller.pc_screenshot.pc_screenshot_controller import (
     PcScreenshotController,
 )
@@ -235,7 +236,11 @@ class PcControllerBase(ControllerBase):
         except Exception:
             log.error(gt('关闭游戏失败', model='log'), exc_info=True)
 
+    @mac_capture_profile.frame()
     def get_screenshot(self, independent: bool = False) -> MatLike | None:
+        if sys.platform == 'darwin':
+            # Readiness may fail before reaching the capture backend.
+            self.screenshot_controller.take_mac_capture_trace()
         if self.is_game_window_ready:
             # 确保截图器已初始化
             if not independent and self.screenshot_controller.active_strategy_name is None:
