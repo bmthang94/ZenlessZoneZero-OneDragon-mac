@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import fcntl
+import hashlib
 import os
 import subprocess
 import sys
 import tempfile
 import unicodedata
+from contextlib import suppress
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Literal, cast
@@ -590,6 +593,198 @@ def save_new(name: str, draft: dict[str, Any]) -> str:
             f'Cannot save {name!r}. Check the preset and file access: {exc}'
         ) from exc
     return name
+
+
+@dataclass(frozen=True)
+class InstallResult:
+    """Outcome of publishing or replacing a plain preset via install_preset."""
+
+    name: str
+    path: str
+    sha256: str
+    replaced: bool
+    backup_path: str | None = None
+
+
+def _write_backup(backup_dir: Path, name: str, old_bytes: bytes) -> Path:
+    if backup_dir.is_symlink():
+        raise ValueError(f'Backup directory cannot be a symlink: {backup_dir}')
+    for parent in (backup_dir, *backup_dir.parents):
+        if parent.exists() and parent.is_symlink():
+            raise ValueError(f'Backup path contains a symlink: {parent}')
+    backup_dir.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now(UTC).strftime('%Y%m%dT%H%M%SZ')
+    digest8 = hashlib.sha256(old_bytes).hexdigest()[:8]
+    dir_fd = os.open(backup_dir, os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        for attempt in range(100):
+            suffix = '' if attempt == 0 else f'-{attempt}'
+            filename = f'{name}.{stamp}-{digest8}{suffix}.yml.bak'
+            try:
+                fd = os.open(
+                    filename,
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                    0o600,
+                    dir_fd=dir_fd,
+                )
+            except FileExistsError:
+                continue
+            with os.fdopen(fd, 'wb') as stream:
+                stream.write(old_bytes)
+                stream.flush()
+                os.fsync(stream.fileno())
+            return backup_dir / filename
+    finally:
+        os.close(dir_fd)
+    raise ValueError(f'Could not allocate a unique backup file in {backup_dir}.')
+
+
+def _stage_bytes(folder: int, filename: str, payload: bytes) -> os.stat_result:
+    fd = os.open(filename, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=folder)
+    owned = os.fstat(fd)
+    with os.fdopen(fd, 'wb') as stream:
+        stream.write(payload)
+        stream.flush()
+        os.fsync(stream.fileno())
+    return owned
+
+
+def install_preset(
+    name: str,
+    draft: dict[str, Any],
+    *,
+    replace: bool = False,
+    backup_dir: Path | None = None,
+    check_touch: bool = True,
+) -> InstallResult:
+    """Validate and install a plain preset, creating a timestamped backup on --replace."""
+    from zzz_od.application.battle_assistant.combo_editor.rules import validate_preset
+    from zzz_od.application.battle_assistant.combo_editor.touch import (
+        validate_touch_preset,
+    )
+
+    _check_name(name)
+    if not isinstance(draft, dict):
+        raise ValueError('Select a native preset mapping.')
+    _check_document(draft)
+    validate_preset(draft)
+    if check_touch:
+        validate_touch_preset(draft)
+
+    try:
+        directory = _directory(_PRESETS)
+        directory.mkdir(parents=True, exist_ok=True)
+        content = yaml.safe_dump(
+            dict(draft), allow_unicode=True, sort_keys=False
+        ).encode()
+        data = _parse(content)
+        if data != draft:
+            raise ValueError('Use values that round-trip through native YAML.')
+        files = _templates(data)
+        _validate(name, content, files.copy(), None)
+
+        target = f'{name}.yml'
+        candidates = {_key(name + suffix) for suffix in _SUFFIXES}
+        digest = hashlib.sha256(content).hexdigest()
+
+        folder = os.open(directory, os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            fcntl.flock(folder, fcntl.LOCK_EX)
+            collisions = [
+                entry.name
+                for entry in directory.iterdir()
+                if _key(entry.name) in candidates
+            ]
+            if not collisions:
+                staging = f'.{uuid4().hex}.tmp'
+                owned = _stage_bytes(folder, staging, content)
+                try:
+                    os.link(
+                        staging,
+                        target,
+                        src_dir_fd=folder,
+                        dst_dir_fd=folder,
+                        follow_symlinks=False,
+                    )
+                    try:
+                        _check_available(directory, name, published=True)
+                        _verify_saved(name, data)
+                        if not os.path.samestat(
+                            owned,
+                            os.stat(target, dir_fd=folder, follow_symlinks=False),
+                        ):
+                            raise ValueError(
+                                'Another writer changed the saved file. Refresh the list.'
+                            )
+                    except Exception:
+                        if _read(directory / target) == content:
+                            os.unlink(target, dir_fd=folder)
+                        raise
+                finally:
+                    with suppress(FileNotFoundError):
+                        os.unlink(staging, dir_fd=folder)
+                return InstallResult(
+                    name=name,
+                    path=str(directory / target),
+                    sha256=digest,
+                    replaced=False,
+                    backup_path=None,
+                )
+
+            if not replace:
+                raise ValueError(
+                    f'Preset {name!r} already exists. Pass --replace to create a backup and overwrite it.'
+                )
+            if collisions != [target]:
+                raise ValueError(
+                    f'Preset {name!r} conflicts with existing variant(s) {sorted(collisions)!r}; '
+                    'refusing to overwrite .sample/.merged or differently-cased files.'
+                )
+            old_bytes = _read(directory / target)
+            resolved_backup_dir = (
+                backup_dir
+                if backup_dir is not None
+                else Path(os_utils.get_work_dir()) / '.debug' / 'combo_backups'
+            )
+            backup_file = _write_backup(resolved_backup_dir, name, old_bytes)
+
+            staging = f'.{uuid4().hex}.tmp'
+            owned = _stage_bytes(folder, staging, content)
+            try:
+                os.replace(staging, target, src_dir_fd=folder, dst_dir_fd=folder)
+            except Exception:
+                with suppress(FileNotFoundError):
+                    os.unlink(staging, dir_fd=folder)
+                raise
+
+            try:
+                _check_available(directory, name, published=True)
+                _verify_saved(name, data)
+                if not os.path.samestat(
+                    owned, os.stat(target, dir_fd=folder, follow_symlinks=False)
+                ):
+                    raise ValueError(
+                        'Another writer changed the replaced file. Refresh the list.'
+                    )
+            except Exception:
+                restore = f'.{uuid4().hex}.restore.tmp'
+                _stage_bytes(folder, restore, old_bytes)
+                os.replace(restore, target, src_dir_fd=folder, dst_dir_fd=folder)
+                raise
+
+            return InstallResult(
+                name=name,
+                path=str(directory / target),
+                sha256=digest,
+                replaced=True,
+                backup_path=str(backup_file),
+            )
+        finally:
+            os.close(folder)
+    except (OSError, subprocess.SubprocessError, yaml.YAMLError, RecursionError) as exc:
+        raise ValueError(
+            f'Cannot install {name!r}. Check the preset and file access: {exc}'
+        ) from exc
 
 
 if __name__ == '__main__':
