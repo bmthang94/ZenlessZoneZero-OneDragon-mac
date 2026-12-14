@@ -58,7 +58,7 @@ last_updated: 2026-07-31
 
 见 `shiyu_defense_team_utils.py:_calc_team_score` 染色分支。
 
-来源:[游侠 · 维琳娜技能介绍](https://m.ali213.net/news/gl2606/1783305.html)、[4399 · 蕾米埃尔全面解析](https://www.4399.com/pcgame/topic/53681368.html)、[NGA · 蕾米埃尔绑定维琳娜讨论](https://bbs.nga.cn/read.php?tid=47024817)。
+来源:[游侠 · 维琳娜技能介绍](https://m.ali213.net/news/gl2606/1783305.html)、[4399 · 蕾米埃尔全面解析](https://www.4399.com/pcgame/topic/53681368.html)、[NGA · 蕾米埃尔绑定维琳娜讨论](https://bbs.nga.cn/read.php?tid=47024817)。蕾米埃尔 / 菲欧妮 / 维琳娜三人的资源条、蓄力与切人机制见 [remielle_phoenix_velina.md](../mechanics/remielle_phoenix_velina.md)。
 
 ## 职业系统
 
