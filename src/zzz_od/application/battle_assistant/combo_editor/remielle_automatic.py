@@ -138,7 +138,7 @@ def _chain_scene() -> dict[str, Any]:
             {
                 'debug_name': f'Chain from {front} to {target} on {side}',
                 'states': (
-                    f'[前台-{front}, 0, 0.8] & [{action.observation_prefix}-{target}, 0, 0.45]'
+                    f'[前台-{front}, 0, 4] & [{action.observation_prefix}-{target}, 0, 0.45]'
                     + (f' & {condition}' if condition else '')
                 ),
                 'operations': [{'op_name': action.value, 'prompt_agent': target}],
@@ -258,6 +258,31 @@ def derive_automatic_rotation(guide: dict[str, Any]) -> dict[str, Any]:
         observe_velina_ops.index(phoenix_ex_clear) + 1,
         _flag('自定义-Phoenix second EX attempted', clear=True),
     )
+    phoenix_second_ex_clear = next(
+        operation for operation in observe_velina_ops
+        if operation['op_name'] == '清除状态' and operation['state'] == '自定义-Phoenix second EX attempted'
+    )
+    clear_index = observe_velina_ops.index(phoenix_second_ex_clear) + 1
+    observe_velina_ops[clear_index:clear_index] = [
+        _flag('自定义-First EX attempted', clear=True),
+        _flag('自定义-Second EX attempted', clear=True),
+    ]
+    build_first_index = velina.index(_find(velina, 'Build first Windbloom stage'))
+    velina[build_first_index:build_first_index] = [{
+        'debug_name': 'Retry a first Windbloom stage that did not register',
+        'states': (
+            '[自定义-First EX attempted, 4, 999999] & [维琳娜-风华, 0, 0.45]{0, 44}'
+            ' & [维琳娜-特殊技可用, 0, 0.45]'
+        ),
+        'operations': [_flag('自定义-First EX attempted', clear=True)],
+    }, {
+        'debug_name': 'Retry a second Windbloom stage that did not register',
+        'states': (
+            '[自定义-Second EX attempted, 4, 999999] & [维琳娜-风华, 0, 0.45]{45, 89}'
+            ' & [维琳娜-特殊技可用, 0, 0.45]'
+        ),
+        'operations': [_flag('自定义-Second EX attempted', clear=True)],
+    }]
 
     # A Chain may interrupt the action before it writes Fan input returned.
     # Phoenix plus two fresh low readings still establishes that the gauge fell.

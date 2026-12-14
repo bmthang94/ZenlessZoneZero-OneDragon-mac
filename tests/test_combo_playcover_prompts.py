@@ -285,7 +285,7 @@ def test_chain_trace_keeps_latest_team_timestamp_when_no_branch_matches(
 
     monkeypatch.setattr(auto_battle_context, 'trace_playcover', record)
     monkeypatch.setattr(auto_battle_operator, 'trace_playcover', record)
-    observed_at = time.time() - .95
+    observed_at = time.time() - 4.2
     team = battle.agent_context.team_info
     lineup = [(AGENTS[agent_name], None) for agent_name in TEAM]
     for captured_at in (observed_at - .2, observed_at):
@@ -312,10 +312,22 @@ def test_chain_trace_keeps_latest_team_timestamp_when_no_branch_matches(
         assert fields['team_observed_at'] == observed_at
         assert fields['team_last_touch_at'] == -1
         assert fields['offer_captured_at'] == captured_at
-        assert fields['team_age_ms'] >= 950
+        assert fields['team_age_ms'] >= 4200
     assert logged[1][1]['phase'] == 'rule_match'
     assert logged[1][1]['reason'] == 'no_matching_branch'
     assert logged[1][1]['trigger_captured_at'] == captured_at
+    handlers = logged[1][1]['handlers']
+    branch = handlers['Chain from 蕾米埃尔 to 菲欧妮 on right']
+    assert branch['result'] is False
+    predicates = {entry['state']: entry for entry in branch['predicates']}
+    front = predicates['前台-蕾米埃尔']
+    target = predicates['连携技-2-菲欧妮']
+    assert front['result'] is False
+    assert front['age_ms'] >= 4200
+    assert front['time_window'] == (0.0, 4.0)
+    assert target['result'] is True
+    assert target['age_ms'] < 450
+    assert target['time_window'] == (0.0, 0.45)
 
 
 def test_chain_trace_disabled_does_not_log_or_change_input(
@@ -1743,6 +1755,92 @@ def test_velina_without_ultimate_keeps_fan_routing(
     assert_normal_match(automatic, now, 'Eye of the Storm')
 
 
+@pytest.mark.parametrize(('flag', 'windbloom', 'build'), [
+    ('自定义-First EX attempted', 0, 'Build first Windbloom stage'),
+    ('自定义-Second EX attempted', 50, 'Build second Windbloom stage'),
+], ids=['first-stage', 'second-stage'])
+def test_velina_entry_clears_unregistered_stage_flag(
+    replay: tuple[Trace, Pipe], automatic: AutoBattleOperator,
+    flag: str, windbloom: int, build: str,
+) -> None:
+    trace, _pipe = replay
+    frame(trace, 2)
+    now = time.time()
+    write_states(
+        automatic,
+        now,
+        {
+            '自定义-Velina requested': 1,
+            flag: 1,
+            '维琳娜-风华': windbloom,
+            '维琳娜-特殊技可用': 1,
+        },
+        {flag: 5},
+    )
+    assert match(automatic, 'Observe Velina').run_async().result(timeout=3)
+    recorder = automatic.state_record_service.get_state_recorder(flag)
+    assert recorder is not None and recorder.last_record_time == 0
+
+    frame(trace, 2)
+    refreshed = time.time()
+    write_states(automatic, refreshed, {'维琳娜-风华': windbloom, '维琳娜-特殊技可用': 1})
+    assert_normal_match(automatic, refreshed, build)
+
+
+@pytest.mark.parametrize(('flag', 'windbloom', 'retry', 'build'), [
+    (
+        '自定义-First EX attempted', 0,
+        'Retry a first Windbloom stage that did not register', 'Build first Windbloom stage',
+    ),
+    (
+        '自定义-Second EX attempted', 50,
+        'Retry a second Windbloom stage that did not register', 'Build second Windbloom stage',
+    ),
+], ids=['first-stage', 'second-stage'])
+@pytest.mark.parametrize(('flag_age', 'rearmed'), [(2, False), (5, True)], ids=['before-retry', 'after-retry'])
+def test_velina_unregistered_stage_rearms_without_reentry(
+    replay: tuple[Trace, Pipe], automatic: AutoBattleOperator,
+    flag: str, windbloom: int, retry: str, build: str, flag_age: int, rearmed: bool,
+) -> None:
+    trace, _pipe = replay
+    frame(trace, 2)
+    now = time.time()
+    write_states(
+        automatic,
+        now,
+        {flag: 1, '维琳娜-风华': windbloom, '维琳娜-特殊技可用': 1},
+        {flag: flag_age},
+    )
+    info = automatic.normal_scene.match_execution(now)
+    if not rearmed:
+        assert info is None or retry not in info.expr_display
+        return
+
+    assert info is not None and retry in info.expr_display
+    assert match(automatic, retry).run_async().result(timeout=3)
+    recorder = automatic.state_record_service.get_state_recorder(flag)
+    assert recorder is not None and recorder.last_record_time == 0
+    assert_normal_match(automatic, time.time(), build)
+
+
+@pytest.mark.parametrize(('front_age', 'matches'), [(3.7, True), (5, False)], ids=['within-window', 'expired'])
+def test_chain_accepts_front_observation_within_four_seconds(
+    automatic: AutoBattleOperator, front_age: float, matches: bool,
+) -> None:
+    now = time.time()
+    write_states(
+        automatic,
+        now,
+        {'前台-菲欧妮': 1, '连携技-2-维琳娜': 1},
+        {'前台-菲欧妮': front_age},
+    )
+    info = automatic.trigger_2_scene[CHAIN].match_execution(now)
+    if matches:
+        assert info is not None and 'Chain from 菲欧妮 to 维琳娜 on right' in info.expr_display
+    else:
+        assert info is None
+
+
 def observe_phoenix_front(
     trace: Trace,
     op: AutoBattleOperator,
@@ -1848,6 +1946,8 @@ def test_generated_rotation_preserves_existing_order_and_reset_flags() -> None:
             'Rearm after Windbloom falls',
             'Discard Low Windbloom',
             'Eye of the Storm',
+            'Retry a first Windbloom stage that did not register',
+            'Retry a second Windbloom stage that did not register',
             'Build first Windbloom stage',
             'Build second Windbloom stage',
             'Build Velina energy after a missed reverse assist',
@@ -1876,6 +1976,18 @@ def test_generated_rotation_preserves_existing_order_and_reset_flags() -> None:
         'op_name': '清除状态',
         'state': '自定义-Phoenix second EX attempted',
     } in observe_velina['operations']
+    assert {
+        'op_name': '清除状态',
+        'state': '自定义-First EX attempted',
+    } in observe_velina['operations']
+    assert {
+        'op_name': '清除状态',
+        'state': '自定义-Second EX attempted',
+    } in observe_velina['operations']
+    first_retry = handlers['Velina'][velina_names.index('Retry a first Windbloom stage that did not register')]
+    assert first_retry['operations'] == [{'op_name': '清除状态', 'state': '自定义-First EX attempted'}]
+    second_retry = handlers['Velina'][velina_names.index('Retry a second Windbloom stage that did not register')]
+    assert second_retry['operations'] == [{'op_name': '清除状态', 'state': '自定义-Second EX attempted'}]
 
     remielle_names = [handler['debug_name'] for handler in handlers['Remielle']]
     retry_spend = handlers['Remielle'][remielle_names.index('Retry a spend that left Voidflare')]

@@ -14,6 +14,10 @@ from one_dragon.base.conditional_operation.operator import (
     ConditionalOperator,
     _QueuedTrigger,
 )
+from one_dragon.base.conditional_operation.state_cal_tree import (
+    StateCalNodeType,
+    StateCalOpType,
+)
 from one_dragon.base.conditional_operation.state_recorder import StateRecord
 from one_dragon.utils import thread_utils
 from one_dragon.utils.i18_utils import gt
@@ -30,6 +34,7 @@ from zzz_od.controller.button_dispatch import playcover_trace_enabled, trace_pla
 if TYPE_CHECKING:
     from one_dragon.base.conditional_operation.execution_info import ExecutionInfo
     from one_dragon.base.conditional_operation.scene import Scene
+    from one_dragon.base.conditional_operation.state_cal_tree import StateCalNode
     from zzz_od.auto_battle.auto_battle_context import AutoBattleContext
     from zzz_od.auto_battle.playcover_prompts import ChainRecoveryTrace
 
@@ -48,7 +53,7 @@ _REMIELLE_RECOVERY_BRANCHES = frozenset((
     'Request Phoenix', 'Retry one interrupted Shift after Chain', 'Retry one missed Phoenix handoff from fresh Remielle',
     'Recover one Phoenix handoff after missed Chain',
 ))
-_prompt_rule_miss: ContextVar[list[PromptTiming] | None] = ContextVar('prompt_rule_miss', default=None)
+_prompt_rule_miss: ContextVar[list[tuple[PromptTiming, dict[str, Any]]] | None] = ContextVar('prompt_rule_miss', default=None)
 
 # Keep these literals aligned with YoloStateEventEnum without importing its audio runtime.
 _DODGE_TRIGGERS = frozenset(('闪避识别-黄光', '闪避识别-红光'))
@@ -248,7 +253,10 @@ class AutoBattleOperator(ConditionalOperator):
             ]
         prompt_miss = _prompt_rule_miss.get()
         if prompt_miss is not None and stable_miss:
-            prompt_miss.append(self.ctx.playcover_prompt_observation_timing(now))
+            prompt_miss.append((
+                self.ctx.playcover_prompt_observation_timing(now),
+                self._trace_prompt_rules(scene, now),
+            ))
         if info is None and trace_due:
             self._next_velina_miss_trace = now + _VELINA_MISS_TRACE_INTERVAL
             self._trace_velina_miss(scene, now, stable_miss, version)
@@ -316,6 +324,52 @@ class AutoBattleOperator(ConditionalOperator):
             scene, checked_at = dodge_misses[0]
             self._trace_dodge_rejected(scene, checked_at, state_name, cue_record)
 
+    @staticmethod
+    def _trace_state_predicates(tree: StateCalNode, now: float) -> list[dict[str, Any]]:
+        predicates: list[dict[str, Any]] = []
+
+        def visit(node: StateCalNode, negated: bool) -> None:
+            if node.node_type == StateCalNodeType.STATE:
+                recorder = node.state_recorder
+                recorded_at = recorder.last_record_time if recorder is not None else 0
+                predicates.append({
+                    'state': recorder.state_name if recorder is not None else None,
+                    'result': node.in_time_range(now),
+                    'value': recorder.last_value if recorder is not None else None,
+                    'age_ms': round((now - recorded_at) * 1000) if recorded_at > 0 else None,
+                    'time_window': (node.state_time_range_min, node.state_time_range_max),
+                    'value_range': (
+                        None if node.state_value_range_min is None or node.state_value_range_max is None
+                        else (node.state_value_range_min, node.state_value_range_max)
+                    ),
+                    'negated': negated,
+                })
+                return
+            if node.node_type != StateCalNodeType.OP:
+                return
+            if node.op_type == StateCalOpType.NOT:
+                visit(node.left_child, not negated)
+                return
+            if node.left_child is not None:
+                visit(node.left_child, negated)
+            if node.right_child is not None:
+                visit(node.right_child, negated)
+
+        visit(tree, False)
+        return predicates
+
+    def _trace_prompt_rules(self, scene: Scene, now: float) -> dict[str, Any]:
+        handlers: dict[str, Any] = {}
+        for handler in scene.handlers:
+            tree = handler.state_cal_tree
+            if tree is None:
+                continue
+            handlers[handler.display_name] = {
+                'result': tree.in_time_range(now),
+                'predicates': self._trace_state_predicates(tree, now),
+            }
+        return handlers
+
     def _trigger_scene_with_prompt_trace(
         self, state_name: str, run_stop: Event | _QueuedTrigger | None = None,
     ) -> None:
@@ -332,12 +386,13 @@ class AutoBattleOperator(ConditionalOperator):
             _prompt_rule_miss.reset(token)
         # The base trigger holds the task lock while checking the rule.
         if misses:
-            timing = misses[0]
+            timing, handlers = misses[0]
             if timing.checked_at - self._last_prompt_miss_trace.get(state_name, 0) >= _PROMPT_MISS_TRACE_INTERVAL:
                 self._last_prompt_miss_trace[state_name] = timing.checked_at
                 trace_playcover(
                     'prompt_rejected', phase='rule_match', reason='no_matching_branch', trigger=state_name,
                     trigger_captured_at=run_stop.record.trigger_time if isinstance(run_stop, _QueuedTrigger) else None,
+                    handlers=handlers,
                     **timing.fields(),
                 )
 
