@@ -28,8 +28,8 @@ All three characters are S-Rank Anomaly agents whose kits amplify each other's A
 
 | Resource | In-Game Cap | OneDragon HUD Signal | HUD Scale & Detection | Notes |
 | --- | --- | --- | --- | --- |
-| **Floating Radiance (`浮晖`)** | `120` pts | `蕾米埃尔-浮晖` | `0..100` (`FOREGROUND_GRAY_RANGE_LENGTH`, `max_length=100`) | HUD detector reports bar fill percentage (`90..100` = full `120`-pt bar). |
-| **Voidflare (`虚曜`)** | `3` pips | `蕾米埃尔-虚曜` | `0..3` (`COLOR_RANGE_CONNECT`, `max_length=3`) | Discrete pip count. Snapshots the Anomaly Effect Strength of the 3 most recent Refringed Anomalies. |
+| **Floating Radiance (`浮晖`)** | `120` pts | `蕾米埃尔-浮晖` | `0..100` (`FOREGROUND_COLOR_RANGE_LENGTH`, `max_length=100`) | HUD detector reports bar fill percentage (`90..100` = full `120`-pt bar). |
+| **Voidflare (`虚曜`)** | `3` pips | `蕾米埃尔-虚曜` | `count` `0..?` (`COLOR_RANGE_CONNECT`, kit cap `3`) | Connected-blob count (`connect_cnt=1` pixel area threshold, not a cap). Snapshots the 3 most recent Refringed Anomalies. |
 
 ### Key Skills and State Transitions
 
@@ -58,7 +58,7 @@ All three characters are S-Rank Anomaly agents whose kits amplify each other's A
 | Resource | In-Game Cap | OneDragon HUD Signal | HUD Scale & Detection | Notes |
 | --- | --- | --- | --- | --- |
 | **Pyre (`燔焰`)** | `120` pts | `菲欧妮-燔焰` | `0..120` (`FOREGROUND_COLOR_RANGE_LENGTH`, `max_length=120`) | `>= 90` enables `Purifying Flame`. |
-| **Ascension (`升变`)** | `1` pt | `菲欧妮-升变` | `0..100` (`FOREGROUND_COLOR_RANGE_LENGTH`, `max_length=100`) | Single-point state (`>= 1` on HUD bar indicates Ascension is stocked). |
+| **Ascension (`升变`)** | `1` pt | `菲欧妮-升变` | `count` `0..?` (`COLOR_RANGE_CONNECT`, kit cap `1`) | Connected-blob count (`connect_cnt=4` pixel area threshold, not a cap; `>= 1` indicates Ascension is stocked). |
 
 ### Key Skills and State Transitions
 

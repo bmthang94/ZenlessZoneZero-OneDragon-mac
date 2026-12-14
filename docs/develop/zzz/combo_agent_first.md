@@ -122,7 +122,7 @@ uv run --project . --no-sync python -m zzz_od.application.battle_assistant.combo
 
 | Command | Purpose |
 |---|---|
-| `signals --team <id,id,...> [--abnormal] [--no-dodge] [--json]` | List team slots, native HUD/prompt/dodge/abnormal state names, value ranges, and description aliases. |
+| `signals --team <id,id,...> [--no-abnormal] [--no-dodge] [--json]` | List team slots, native HUD/prompt/dodge/abnormal state names, detector `kind` (`length` `0..<max_length>`, `exist` `0..1`, `count` `0..?` without treating `connect_cnt` pixel thresholds as stack caps), and description aliases. |
 | `validate <file> [--kind auto\|team\|preset] [--no-touch] [--json]` | Validate a `.combo.yml` team description or native `.yml` preset against `validate_preset` and `validate_touch_preset`. |
 | `generate <team-file> -o <preset-file> [--no-touch] [--json]` | Compile a team description into a validated native preset YAML. |
 | `simulate <preset> --state <json\|@file\|-> [--events <csv>] [--json]` | Run one or more snapshots through headless `Preview`, returning matched scene, rule, native operations, human labels, and resulting custom flags. |

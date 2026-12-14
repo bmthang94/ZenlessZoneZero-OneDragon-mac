@@ -22,7 +22,7 @@ from zzz_od.application.battle_assistant.combo_editor.touch import validate_touc
 from zzz_od.auto_battle.atomic_op.wait import AtomicWait
 from zzz_od.auto_battle.auto_battle_state import BattleStateEnum as Battle
 from zzz_od.auto_battle.playcover_prompts import MISSED_CHAIN_HUD_MAX_AGE, PromptAction
-from zzz_od.game_data.agent import AgentEnum
+from zzz_od.game_data.agent import AgentEnum, AgentStateCheckWay, AgentStateDef
 from zzz_od.game_data.target_state import DETECTION_TASKS
 
 if TYPE_CHECKING:
@@ -159,6 +159,37 @@ def build_signal_aliases(
     return aliases
 
 
+def _state_detector_metadata(state: AgentStateDef) -> dict[str, Any]:
+    """Classify an AgentStateDef without conflating pixel thresholds or defaults with count caps."""
+    if state.check_way in (
+        AgentStateCheckWay.BACKGROUND_GRAY_RANGE_LENGTH,
+        AgentStateCheckWay.FOREGROUND_COLOR_RANGE_LENGTH,
+        AgentStateCheckWay.FOREGROUND_GRAY_RANGE_LENGTH,
+    ):
+        kind = 'length'
+        nominal_range = f'0..{state.max_length}'
+        max_length: int | None = state.max_length
+    elif state.check_way in (
+        AgentStateCheckWay.COLOR_RANGE_CONNECT,
+        AgentStateCheckWay.COLOR_CHANNEL_EQUAL_RANGE_CONNECT,
+    ):
+        kind = 'count'
+        nominal_range = '0..?'
+        max_length = None
+    else:
+        kind = 'exist'
+        nominal_range = '0..1'
+        max_length = None
+    return {
+        'state_name': state.state_name,
+        'kind': kind,
+        'nominal_detector_range': nominal_range,
+        'check_way': state.check_way.name,
+        'max_length': max_length,
+        'min_value_trigger_state': state.min_value_trigger_state,
+    }
+
+
 def list_team_signals(
     team: Sequence[str], *, abnormal: bool = True, dodge: bool = True
 ) -> dict[str, Any]:
@@ -181,13 +212,7 @@ def list_team_signals(
             f'{name}-终结技可用',
         ]
         resource_states = [
-            {
-                'state_name': state.state_name,
-                'check_way': state.check_way.name,
-                'max_length': state.max_length,
-                'min_value_trigger_state': state.min_value_trigger_state,
-            }
-            for state in (agent.state_list or ())
+            _state_detector_metadata(state) for state in (agent.state_list or ())
         ]
         team_rows.append(
             {

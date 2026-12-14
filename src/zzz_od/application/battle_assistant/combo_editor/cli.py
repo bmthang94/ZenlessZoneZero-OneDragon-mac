@@ -118,7 +118,7 @@ def _cmd_signals(args: argparse.Namespace) -> tuple[dict[str, Any], str]:
             + (
                 ' -> resources: '
                 + ', '.join(
-                    f"{s['state_name']} ({s['check_way']}, max={s['max_length']})"
+                    f"{s['state_name']} ({s['kind']} {s['nominal_detector_range']}, {s['check_way']})"
                     for s in row['resource_states']
                 )
                 if row['resource_states']

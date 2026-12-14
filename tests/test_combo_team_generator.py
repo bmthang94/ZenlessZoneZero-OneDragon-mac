@@ -136,9 +136,52 @@ def test_list_team_signals_exposes_resource_gauges_and_aliases() -> None:
 
     miyabi_info = list_team_signals(['hoshimi_miyabi', 'burnice_white', 'soukaku'])
     gauges = [
-        row['resource_states'][0]['state_name'] for row in miyabi_info['team']
+        (row['resource_states'][0]['state_name'], row['resource_states'][0]['kind'], row['resource_states'][0]['nominal_detector_range'])
+        for row in miyabi_info['team']
     ]
-    assert gauges == ['雅-落霜', '柏妮思-燃点', '苍角-涡流']
+    assert gauges == [
+        ('雅-落霜', 'count', '0..?'),
+        ('柏妮思-燃点', 'length', '0..100'),
+        ('苍角-涡流', 'count', '0..?'),
+    ]
+
+
+def test_all_agent_enum_state_metadata_distinguishes_length_count_and_exist() -> None:
+    agents_with_states = [entry.value for entry in AgentEnum if entry.value.state_list]
+    assert len(agents_with_states) == 38
+
+    all_rows: list[dict[str, object]] = []
+    for agent in agents_with_states:
+        info = list_team_signals([agent.agent_id])
+        rows = info['team'][0]['resource_states']
+        all_rows.extend(rows)
+        for row in rows:
+            assert 'connect_cnt' not in row
+            if row['kind'] == 'length':
+                assert isinstance(row['max_length'], int)
+                assert row['nominal_detector_range'] == f"0..{row['max_length']}"
+            elif row['kind'] == 'count':
+                assert row['max_length'] is None
+                assert row['nominal_detector_range'] == '0..?'
+            else:
+                assert row['kind'] == 'exist'
+                assert row['max_length'] is None
+                assert row['nominal_detector_range'] == '0..1'
+    assert len(all_rows) == 50
+
+    trio = list_team_signals(['dialyn', 'yixuan', 'yidhari'])['team']
+    assert [(s['state_name'], s['nominal_detector_range']) for s in trio[0]['resource_states']] == [
+        ('琉音-客诉', '0..?'),
+        ('琉音-好评', '0..120'),
+    ]
+    assert [(s['state_name'], s['nominal_detector_range']) for s in trio[1]['resource_states']] == [
+        ('仪玄-玄墨值', '0..?'),
+        ('仪玄-术法值全满', '0..1'),
+        ('仪玄-术法值', '0..120'),
+    ]
+    assert [(s['state_name'], s['nominal_detector_range']) for s in trio[2]['resource_states']] == [
+        ('伊德海莉-蓄力段数', '0..85'),
+    ]
 
 
 @pytest.mark.parametrize(

@@ -37,7 +37,7 @@ uv run --project . --no-sync python -m zzz_od.application.battle_assistant.combo
 Check three things in the output:
 
 - Every team member resolves to a registered `agent_id` and Chinese `agent_name`.
-- Each resource gauge required by the team's kit appears under `resource_states` with its detection method and `max_length`. If a core resource gauge is missing from `src/zzz_od/game_data/agent.py`, record that observability gap explicitly; either express the rotation with observable `special_ready` / `ultimate_ready` / energy signals or onboard the gauge with `zzz-od-dev-character` before referencing it.
+- Each resource gauge required by the team's kit appears under `resource_states` with its `kind` and `nominal_detector_range` (`0..<max_length>` for `length` bars, `0..1` for `exist` checks, and `0..?` for `count` pip detectors whose true stack cap must come from the character kit rather than pixel area thresholds). If a core resource gauge is missing from `src/zzz_od/game_data/agent.py`, record that observability gap explicitly; either express the rotation with observable `special_ready` / `ultimate_ready` / energy signals or onboard the gauge with `zzz-od-dev-character` before referencing it.
 - Check whether PlayCover prompt templates (`avatar_chain_*` and `avatar_quick_*`) exist under `assets/template/battle/` for every skin/variant of the team.
 
 ## 3. Research character kits and record facts under `docs/game`
