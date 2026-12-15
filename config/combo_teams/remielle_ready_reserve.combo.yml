@@ -1,0 +1,437 @@
+schema_version: 1
+name: Remielle M2 - Phoenix - Velina - Ready Reserve
+author: BMTD
+version: 1.0.0
+introduction: Declarative Remielle M2, Phoenix, and Velina ready-reserve rotation. Agents rotate only after a strictly observed
+  post-input HUD frame, prefer spendable reserves in the next slot, use a bounded two-hop route for the far reserve, and keep
+  mandatory Shift, fan, assist, and charged-hold obligations ahead of ordinary routing.
+rotation_policy: ready_reserve
+team:
+- remielle
+- phoenix
+- velina
+default_freshness: 0.45
+intervals:
+  check_dodge_interval: 0.02
+  check_agent_interval: 0.2
+  check_chain_interval: 0.2
+  check_quick_interval: 0.2
+  abnormal_status_interval: 0.5
+  routine_interval: 0.1
+dodge_policy:
+  enabled: true
+  mode: dodge_all
+  flash_max_age: 0.3
+  post_delay: 0.2
+  swap_suppress_seconds: 1.5
+  priority: 50
+  interval: 0.5
+hold_protection:
+  enabled: true
+  min_seconds: 1.0
+  max_marker_age: 3.0
+anti_stall:
+  swap_retry_seconds: 3.0
+  spend_retry_seconds: 4.0
+  stalled_handoff_seconds: 8.0
+  missed_chain_recovery: true
+chain_policy:
+  enabled: true
+  priority: 100
+  interval: 0.2
+  preferences:
+    velina:
+    - target: phoenix
+    - target: remielle
+    phoenix:
+    - target: remielle
+      when:
+        signal: 蕾米埃尔-虚曜
+        min: 1
+        max: 3
+    - target: velina
+    remielle:
+    - target: velina
+      when:
+        any_of:
+        - signal: velina.special_ready
+        - signal: 维琳娜-风华
+          min: 90
+          max: 135
+    - target: phoenix
+quick_assist_policy:
+  enabled: true
+  priority: 80
+  interval: 0.2
+  rules:
+  - name: Return to Phoenix on the reverse assist
+    target: phoenix
+    from_front: velina
+    reserve_slot: 2
+    require_assist_window: velina.fan
+  - name: Accept a stocked Remielle entry assist
+    target: remielle
+    require_assist_return: velina.fan
+    exclude_assist_window: velina.fan
+    when:
+      any_of:
+      - all_of:
+        - signal: 蕾米埃尔-虚曜
+          equals: 3
+        - signal: 蕾米埃尔-浮晖
+          min: 1
+          max: 74
+      - all_of:
+        - signal: 蕾米埃尔-虚曜
+          min: 1
+          max: 3
+        - signal: 蕾米埃尔-浮晖
+          equals: 0
+agents:
+  remielle:
+    label: Remielle
+    entry_mode: on_request
+    entry_name: Settle after entry
+    entry_settle_seconds: 0.8
+    entry_reset_moves:
+    - ultimate
+    - spend
+    suppress_when_requested: []
+    observed_gauge:
+      signal: 蕾米埃尔-虚曜
+      min: 0
+      max: 3
+    swap_in:
+      any_of:
+      - all_of:
+        - signal: 蕾米埃尔-虚曜
+          equals: 3
+        - signal: 蕾米埃尔-浮晖
+          min: 1
+          max: 74
+      - all_of:
+        - signal: 蕾米埃尔-虚曜
+          min: 1
+          max: 3
+        - signal: 蕾米埃尔-浮晖
+          equals: 0
+    moves:
+    - id: ultimate
+      name: Reuse stored pips before spending
+      button: ultimate
+      post_delay: 1.5
+      per_visit: 1
+      require_observed: phoenix
+      unless_attempted:
+      - spend
+      - shift
+      when:
+        all_of:
+        - signal: remielle.ultimate_ready
+        - signal: 蕾米埃尔-虚曜
+          min: 1
+          max: 3
+    - id: spend
+      name: Spend observed Voidflare
+      button: basic
+      hold: 2.0
+      post_delay: 0.55
+      per_visit: 1
+      unless_attempted:
+      - shift
+      when:
+        signal: 蕾米埃尔-虚曜
+        min: 1
+        max: 3
+      verify_spend:
+        name: Retry a spend that left Voidflare
+        retry_after: 4.0
+        still_present:
+          signal: 蕾米埃尔-虚曜
+          min: 1
+          max: 3
+    - id: shift
+      name: Shift after refill
+      button: special
+      hold: 2.0
+      post_delay: 0.1
+      confirm_seconds: 0.5
+      when:
+        all_of:
+        - signal: 蕾米埃尔-虚曜
+          equals: 0
+        - signal: 蕾米埃尔-浮晖
+          min: 90
+          max: 100
+      exit_handoff:
+        target: phoenix
+        retry_interrupted_after: 2.0
+        stalled_after: 8.0
+        missed_chain_recovery: true
+        accept_target_assist: true
+        contradicted_by:
+          when:
+            signal: 蕾米埃尔-虚曜
+            min: 1
+            max: 3
+          reset_moves:
+          - spend
+    basic_fallback:
+      enabled: true
+      name: Basic attack while nothing else applies
+      post_delay: 0.5
+  phoenix:
+    label: Phoenix
+    entry_mode: on_observe
+    entry_settle_seconds: 0.5
+    entry_reset_moves:
+    - purifying_flame
+    - ascension
+    - ex
+    suppress_when_requested:
+    - remielle
+    observed_gauge:
+      signal: 菲欧妮-燔焰
+      min: 0
+      max: 120
+    swap_in:
+      any_of:
+      - signal: phoenix.ultimate_ready
+      - signal: phoenix.special_ready
+      - signal: 菲欧妮-燔焰
+        min: 90
+        max: 120
+    moves:
+    - id: ultimate
+      name: Ultimate before Basic
+      button: ultimate
+      post_delay: 1.5
+      cooldown: 8.0
+      when:
+        signal: phoenix.ultimate_ready
+      follow_up:
+        name: Delayed Basic on fresh Phoenix
+        button: basic
+        min_age: 1.5
+        max_age: 3.5
+        post_delay: 0.55
+    - id: purifying_flame
+      name: Purifying Flame with recent anomaly
+      button: basic
+      hold: 1.5
+      post_delay: 0.55
+      per_visit: 1
+      when:
+        all_of:
+        - signal: 菲欧妮-燔焰
+          min: 90
+          max: 120
+        - any_of:
+          - signal: target.burn
+            max_age: 1.0
+          - signal: target.wind_erosion
+            max_age: 1.0
+          - signal: target.weathering
+            max_age: 1.0
+      rearm_when:
+        name: Rearm after Pyre falls
+        confirm_seconds: 0.5
+        when:
+          signal: 菲欧妮-燔焰
+          min: 0
+          max: 60
+    - id: ascension
+      name: Try one Ascension
+      button: special
+      post_delay: 0.85
+      per_visit: 1
+      when:
+        signal: 菲欧妮-升变
+        min: 1
+        max: 99
+    - id: ex
+      name: Try one ready Special
+      stage_names:
+      - Try one ready Special
+      - Try a second ready Special
+      button: special
+      post_delay: 0.85
+      per_visit: 2
+      min_interval: 1.0
+      resets_moves:
+      - ascension
+      when:
+        all_of:
+        - signal: phoenix.special_ready
+        - signal: 菲欧妮-升变
+          min: 1
+          max: 99
+          negate: true
+    handoffs:
+    - name: Request Velina for return window
+      target: velina
+      position: after_spend
+      phase: after_assist_return
+      assist_ref: velina.fan
+      when:
+        all_of:
+        - signal: 蕾米埃尔-虚曜
+          equals: 3
+        - signal: 蕾米埃尔-浮晖
+          min: 1
+          max: 74
+    - name: Request Velina after depletion
+      target: velina
+      position: after_spend
+      phase: after_assist_return
+      assist_ref: velina.fan
+      confirm_seconds: 0.5
+      when:
+        all_of:
+        - signal: 蕾米埃尔-虚曜
+          min: 1
+          max: 3
+        - signal: 蕾米埃尔-浮晖
+          equals: 0
+    - name: Request Velina for setup
+      target: velina
+      position: after_spend
+      phase: before_first_assist
+      assist_ref: velina.fan
+      when:
+        any_of:
+        - signal: 维琳娜-风华
+          min: 90
+          max: 135
+        - signal: velina.special_ready
+    basic_fallback:
+      enabled: true
+      name: Build Pyre with Basic
+      post_delay: 0.5
+  velina:
+    label: Velina
+    entry_mode: on_request
+    entry_settle_seconds: 0.55
+    entry_reset_moves:
+    - ex_first
+    - ex_second
+    suppress_when_requested:
+    - remielle
+    observed_gauge:
+      signal: 维琳娜-风华
+      min: 0
+      max: 135
+    swap_in:
+      any_of:
+      - signal: velina.ultimate_ready
+      - signal: velina.special_ready
+      - signal: 维琳娜-风华
+        min: 90
+        max: 135
+    moves:
+    - id: ultimate
+      name: Velina Ultimate when ready
+      button: ultimate
+      post_delay: 1.5
+      cooldown: 8.0
+      when:
+        signal: velina.ultimate_ready
+    - id: fan
+      name: Eye of the Storm
+      button: basic
+      hold: 2.5
+      post_delay: 0.8
+      when:
+        signal: 维琳娜-风华
+        min: 90
+        max: 135
+      assist_window:
+        seconds: 3.0
+        low_gauge:
+          signal: 维琳娜-风华
+          min: 0
+          max: 60
+        fallback_target: remielle
+        reverse_target: phoenix
+        confirm_return_seconds: 0.5
+        rearm_moves:
+        - ex_first
+        - ex_second
+      rearm_when:
+        name: Rearm after Windbloom falls
+        assist_ref: velina.fan
+        confirm_seconds: 0.5
+        when:
+          signal: 维琳娜-风华
+          min: 0
+          max: 60
+    - id: ex_first
+      name: Build first Windbloom stage
+      button: special
+      post_delay: 1.1
+      per_visit: 1
+      when:
+        all_of:
+        - signal: velina.special_ready
+        - signal: 维琳娜-风华
+          min: 0
+          max: 44
+      verify_spend:
+        name: Retry first Windbloom stage
+        retry_after: 4.0
+        still_present:
+          all_of:
+          - signal: velina.special_ready
+          - signal: 维琳娜-风华
+            min: 0
+            max: 44
+    - id: ex_second
+      name: Build second Windbloom stage
+      button: special
+      post_delay: 1.1
+      per_visit: 1
+      when:
+        all_of:
+        - signal: velina.special_ready
+        - signal: 维琳娜-风华
+          min: 45
+          max: 89
+      verify_spend:
+        name: Retry second Windbloom stage
+        retry_after: 4.0
+        still_present:
+          all_of:
+          - signal: velina.special_ready
+          - signal: 维琳娜-风华
+            min: 45
+            max: 89
+    handoffs:
+    - name: Request Remielle on observed stock
+      target: remielle
+      position: before_moves
+      phase: after_assist_return
+      assist_ref: velina.fan
+      when:
+        all_of:
+        - signal: 蕾米埃尔-虚曜
+          equals: 3
+        - signal: 蕾米埃尔-浮晖
+          min: 1
+          max: 74
+    - name: Request Remielle after depletion
+      target: remielle
+      position: before_moves
+      phase: after_assist_return
+      assist_ref: velina.fan
+      confirm_seconds: 0.5
+      when:
+        all_of:
+        - signal: 蕾米埃尔-虚曜
+          min: 1
+          max: 3
+        - signal: 蕾米埃尔-浮晖
+          equals: 0
+    basic_fallback:
+      enabled: true
+      name: Velina Basic attack
+      post_delay: 0.5

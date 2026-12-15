@@ -11,6 +11,7 @@ from AppKit import (
 )
 from CoreFoundation import kCFBooleanTrue
 
+from one_dragon.base.controller.pc_screenshot import mac_capture_profile
 from one_dragon.base.geometry.point import Point
 from one_dragon.base.geometry.rectangle import Rect
 from one_dragon.utils.i18_utils import gt
@@ -156,12 +157,14 @@ class MacPcGameWindow:
 
     @staticmethod
     def _get_windows() -> list[dict]:
-        windows = Quartz.CGWindowListCopyWindowInfo(
-            Quartz.kCGWindowListOptionOnScreenOnly
-            | Quartz.kCGWindowListExcludeDesktopElements,
-            Quartz.kCGNullWindowID,
-        )
-        return list(windows or [])
+        with mac_capture_profile.measure('quartz'):
+            windows = Quartz.CGWindowListCopyWindowInfo(
+                Quartz.kCGWindowListOptionOnScreenOnly
+                | Quartz.kCGWindowListExcludeDesktopElements,
+                Quartz.kCGNullWindowID,
+            )
+        with mac_capture_profile.measure('bridge'):
+            return list(windows or [])
 
     def init_win(self) -> None:
         """查找标题与配置相符的可见游戏窗口。"""
@@ -356,7 +359,11 @@ class MacPcGameWindow:
         window = self.get_win()
         if outer is None or window is None:
             return None
-        ax_window = self._find_ax_window(window.owner_pid, outer)
+        with mac_capture_profile.measure('ax_bounds'):
+            return self._content_bounds(window.owner_pid, outer)
+
+    def _content_bounds(self, owner_pid: int, outer: Rect) -> Rect | None:
+        ax_window = self._find_ax_window(owner_pid, outer)
         if ax_window is not None:
             for child in self._ax_attribute(ax_window, 'AXChildren') or []:
                 if self._ax_attribute(child, 'AXRole') != 'AXGroup':

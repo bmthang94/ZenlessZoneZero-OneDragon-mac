@@ -1,5 +1,5 @@
 from collections.abc import Callable
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from dataclasses import dataclass
 from typing import Any
@@ -30,7 +30,19 @@ class ContextEventBus:
         if event_id not in self.callbacks:
             return
         for callback in self.callbacks[event_id]:
-            future: Future = _od_event_bus_executor.submit(callback, ContextEventItem(event_id, event_obj))
+            handoff = getattr(self, 'input_handoff', None)
+            if handoff is not None:
+                try:
+                    future = handoff.submit_worker(
+                        _od_event_bus_executor,
+                        lambda callback=callback: callback(ContextEventItem(event_id, event_obj)),
+                        allow_closing=True, allow_ending=True,
+                    )
+                except RuntimeError as error:
+                    handoff.fail(f'Run event was not dispatched: {error}')
+                    continue
+            else:
+                future = _od_event_bus_executor.submit(callback, ContextEventItem(event_id, event_obj))
             future.add_done_callback(thread_utils.handle_future_result)
 
     def has_event_listener(self, event_id: str) -> bool:

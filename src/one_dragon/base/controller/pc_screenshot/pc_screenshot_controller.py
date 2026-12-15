@@ -4,6 +4,7 @@ import cv2
 from cv2.typing import MatLike
 
 from one_dragon.base.controller.pc_game_window import PcGameWindow
+from one_dragon.base.controller.pc_screenshot import mac_capture_profile
 from one_dragon.base.controller.pc_screenshot.pil_screencapper import PilScreencapper
 from one_dragon.base.controller.pc_screenshot.screencapper_base import ScreencapperBase
 from one_dragon.base.geometry.rectangle import Rect
@@ -68,7 +69,9 @@ class PcScreenshotController:
             return None
 
         if sys.platform == 'darwin':
-            if not Quartz.CGPreflightScreenCaptureAccess():
+            with mac_capture_profile.measure('permission'):
+                allowed = Quartz.CGPreflightScreenCaptureAccess()
+            if not allowed:
                 if not self._mac_screenshot_permission_warning_logged:
                     log.error(
                         gt('macOS 当前运行的一条龙进程没有屏幕录制权限；请在“系统设置 → 隐私权与安全性 → 屏幕与系统录音”中授权实际运行程序', model='log')
@@ -108,12 +111,15 @@ class PcScreenshotController:
                     result.shape[1] != self.standard_width
                     or result.shape[0] != self.standard_height
                 ):
-                    result = cv2.resize(result, (self.standard_width, self.standard_height))
+                    with mac_capture_profile.measure('resize'):
+                        result = cv2.resize(result, (self.standard_width, self.standard_height))
 
                 self._mac_capture_failure_logged = False
                 return result
 
             except Exception:
+                if sys.platform == 'darwin':
+                    self.take_mac_capture_trace()
                 continue
         if sys.platform == 'darwin' and not self._mac_capture_failure_logged:
             log.warning(gt('macOS 本次未能获取游戏窗口截图，将在下一轮重试', model='log'))
@@ -159,6 +165,14 @@ class PcScreenshotController:
     def cleanup(self):
         """清理资源"""
         self.cleanup_resources()
+
+    def take_mac_capture_trace(self) -> dict[str, object] | None:
+        strategy = self.strategies.get(ScreenshotMethodEnum.PIL.value.value)
+        return strategy.take_mac_capture_trace() if isinstance(strategy, PilScreencapper) else None
+
+    def take_mac_capture_viewport(self) -> tuple[int, Rect] | None:
+        strategy = self.strategies.get(ScreenshotMethodEnum.PIL.value.value)
+        return strategy.take_mac_capture_viewport() if isinstance(strategy, PilScreencapper) else None
 
     def _get_method_priority_list(self, method: str) -> list:
         """获取截图方法的优先级列表

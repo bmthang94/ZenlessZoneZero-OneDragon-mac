@@ -1,13 +1,20 @@
 from __future__ import annotations
 
+import os
+import tempfile
 import threading
+import time
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import dataclass
+from enum import Enum, auto
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 import cv2
 from cv2.typing import MatLike
 
+from one_dragon.base.conditional_operation.state_record_service import ObservationRecord
 from one_dragon.base.conditional_operation.state_recorder import (
     StateRecord,
     StateRecorder,
@@ -17,23 +24,41 @@ from one_dragon.utils import cal_utils, cv2_utils
 from one_dragon.utils.i18_utils import gt
 from one_dragon.utils.log_utils import log
 from zzz_od.auto_battle.agent_state import agent_state_checker
+from zzz_od.auto_battle.agent_state.agent_state_checker import PlayCoverSpecialTrace
 from zzz_od.auto_battle.auto_battle_state import BattleStateEnum
+from zzz_od.controller.button_dispatch import playcover_trace_enabled, trace_playcover
 from zzz_od.game_data.agent import (
     Agent,
     AgentEnum,
     AgentStateCheckWay,
     AgentStateDef,
+    AgentTypeEnum,
     CommonAgentStateEnum,
 )
 
 if TYPE_CHECKING:
     from one_dragon.base.geometry.rectangle import Rect
     from zzz_od.auto_battle.auto_battle_operator import AutoBattleOperator
+    from zzz_od.auto_battle.playcover_prompts import (
+        AssistHudRefresh,
+        PlayCoverCaptureTiming,
+    )
     from zzz_od.context.zzz_context import ZContext
 
 _battle_agent_context_executor = ThreadPoolExecutor(thread_name_prefix='od_battle_agent_context', max_workers=16)
 
 _AGENT_LIST_DIFF_SECONDS: float = 30.0  # 名单持续对不上这个时长就重新全量识别 太短会在换人换位的过渡期反复全量
+_VELINA_HUD_TRACE_INTERVAL: float = 2.0
+_SPECIAL_TRACE_INTERVAL: float = 1.0
+_SPECIAL_TRACE_CROP_LIMIT: int = 6
+
+
+class AgentCheckResult(Enum):
+    OBSERVED = auto()
+    INTERVAL = auto()
+    BUSY = auto()
+    REJECTED = auto()
+
 
 _agent_state_check_method: dict[AgentStateCheckWay, Callable] = {
     AgentStateCheckWay.COLOR_RANGE_CONNECT: agent_state_checker.check_cnt_by_color_range,
@@ -46,6 +71,27 @@ _agent_state_check_method: dict[AgentStateCheckWay, Callable] = {
     AgentStateCheckWay.COLOR_CHANNEL_MAX_RANGE_EXIST: agent_state_checker.check_exist_by_color_channel_max_range,
     AgentStateCheckWay.COLOR_CHANNEL_EQUAL_RANGE_CONNECT: agent_state_checker.check_cnt_by_color_channel_equal_range,
 }
+
+
+class FrontReadiness(ObservationRecord):
+    """Mark a team update so an older frame cannot overwrite a later switch."""
+
+    # Include the previous front, which the new front clears through mutual
+    # exclusion. Quick Assist is a separate observation of a target prompt.
+    related_states = frozenset({
+        *(f'前台-{entry.value.agent_name}' for entry in AgentEnum),
+        *(f'前台-{entry.value}' for entry in AgentTypeEnum if entry != AgentTypeEnum.UNKNOWN),
+        '前台-能量', '前台-特殊技可用', '前台-终结技可用',
+        *(f'后台-{entry.value.agent_name}' for entry in AgentEnum),
+        *(f'后台-1-{entry.value.agent_name}' for entry in AgentEnum),
+        *(f'后台-2-{entry.value.agent_name}' for entry in AgentEnum),
+        BattleStateEnum.STATUS_SPECIAL_READY.value,
+        BattleStateEnum.STATUS_ULTIMATE_READY.value,
+        BattleStateEnum.STATUS_OBSERVED_HUD.value,
+    })
+
+    def __init__(self, button: BattleStateEnum, timestamp: float, ready: bool) -> None:
+        super().__init__(button.value, timestamp, is_clear=not ready)
 
 
 class AgentInfo:
@@ -70,6 +116,11 @@ class TeamInfo:
         self.agent_list_diff_since: float = 0  # 名单开始持续不一致的时间 0 表示还没开始计
         self.agent_count_max: int = 0  # 全量识别期间认到过的最多人数 用来识别残缺结果
         self.update_agent_lock = threading.Lock()
+        self.observed_at: float = 0
+        self.switched_at: float = 0
+        self.last_touch_at: float = -1
+        self.first_frame_after_switch: float = 0
+        self.predicted_front: Agent | None = None
         self.agent_update_time: float = 0  # 识别角色的更新时间
 
         if agent_names is not None:
@@ -78,6 +129,7 @@ class TeamInfo:
                     if agent_name == agent_enum.value.agent_name:
                         self.agent_list.append(AgentInfo(agent_enum.value))
                         break
+        self.confirmed_agent_count: int = len(self.agent_list)
 
     def update_agent_list(self,
                           current_agent_list: list[tuple[Agent, str | None]],
@@ -96,6 +148,8 @@ class TeamInfo:
         """
         with self.update_agent_lock:
 
+            if update_time <= self.last_touch_at:
+                return False
             same_as_confirmed: bool = self.is_same_agent_list(current_agent_list)
 
             if self.should_check_all_agents:
@@ -143,6 +197,9 @@ class TeamInfo:
 
             if update_time < self.agent_update_time:  # 可能是过时的截图 这时候不更新
                 return False
+            if self.observed_at <= self.switched_at < update_time:
+                self.first_frame_after_switch = update_time
+            self.observed_at = update_time
             self.agent_update_time = update_time
 
             # log.debug('当前角色列表 %s', [
@@ -150,6 +207,8 @@ class TeamInfo:
             #     for i in self.agent_list
             # ])
 
+            valid_count = sum(agent is not None for agent, _ in current_agent_list)
+            self.confirmed_agent_count = max(self.confirmed_agent_count, valid_count)
             self.agent_list = []
             for i in range(len(current_agent_list)):
                 agent, matched_template_id = current_agent_list[i]
@@ -190,43 +249,22 @@ class TeamInfo:
             self.agent_list_diff_since = 0
             self.agent_count_max = 0
 
+    def _predict_switch(self, agents: list[AgentInfo], update_time: float) -> None:
+        self.agent_list = agents
+        self.agent_update_time = self.switched_at = update_time
+        self.predicted_front = agents[0].agent
+
+    def next_agent_order(self) -> list[AgentInfo]:
+        """Compute the intended rotation without changing the current team."""
+        known = [info for info in self.agent_list if info.agent is not None]
+        unknown = [AgentInfo(None) for info in self.agent_list if info.agent is None]
+        return known[1:] + known[:1] + unknown
+
     def switch_next_agent(self, update_time: float) -> bool:
-        """
-        切换到下一个代理人
-        :param update_time: 更新时间
-        :return: 是否更新了代理人列表
-        """
         with self.update_agent_lock:
-            if update_time < self.agent_update_time:
+            if update_time < self.agent_update_time or not self.agent_list:
                 return False
-
-            if self.agent_list is None or len(self.agent_list) == 0:
-                return False
-            self.agent_update_time = update_time
-
-            not_none_agent_list = []
-            none_cnt: int = 0
-            for i in self.agent_list:
-                if i.agent is None:
-                    none_cnt += 1
-                else:
-                    not_none_agent_list.append(i)
-
-            next_agent_list = []
-            if len(not_none_agent_list) > 0:
-                for i in range(1, len(not_none_agent_list)):
-                    next_agent_list.append(not_none_agent_list[i])
-                next_agent_list.append(not_none_agent_list[0])
-
-            for _ in range(none_cnt):
-                next_agent_list.append(AgentInfo(None, 0))
-
-            self.agent_list = next_agent_list
-
-            # log.debug('切换下一个 更新后角色列表 %s 更新时间 %.4f',
-            #           [ i.agent.agent_name if i.agent is not None else 'none' for i in self.agent_list],
-            #           update_time)
-
+            self._predict_switch(self.next_agent_order(), update_time)
             return True
 
     def switch_prev_agent(self, update_time: float) -> bool:
@@ -241,8 +279,6 @@ class TeamInfo:
 
             if self.agent_list is None or len(self.agent_list) == 0:
                 return False
-            self.agent_update_time = update_time
-
             not_none_agent_list = []
             none_cnt: int = 0
             for i in self.agent_list:
@@ -259,7 +295,7 @@ class TeamInfo:
 
             for _ in range(none_cnt):
                 next_agent_list.append(AgentInfo(None, 0))
-            self.agent_list = next_agent_list
+            self._predict_switch(next_agent_list, update_time)
 
             # log.debug('切换上一个 更新后角色列表 %s 更新时间 %.4f',
             #           [ i.agent.agent_name if i.agent is not None else 'none' for i in self.agent_list],
@@ -297,10 +333,45 @@ class TeamInfo:
 
 class CheckAgentState:
 
-    def __init__(self, state: AgentStateDef, total: int | None = None, pos: int | None = None):
+    def __init__(
+        self, state: AgentStateDef, total: int | None = None, pos: int | None = None,
+        special_trace: PlayCoverSpecialTrace | None = None,
+    ) -> None:
         self.state: AgentStateDef = state
         self.total: int = total
         self.pos: int = pos
+        self.special_trace: PlayCoverSpecialTrace | None = special_trace
+
+
+@dataclass(frozen=True, slots=True)
+class _HudSample:
+    captured_at: float
+    slots: tuple[str | None, ...]
+    voidflare: int | None
+    windbloom: int | None
+    special_detected: bool | None
+    special_published: bool | None
+    radiance: int | None = None
+    pyre: int | None = None
+    ascension: int | None = None
+
+    def fields(self, now: float) -> dict[str, object]:
+        front = self.slots[0] if self.slots else None
+        fields = {
+            'captured_at': self.captured_at,
+            'age_ms': round((now - self.captured_at) * 1000),
+            'front': front,
+            'reserves': self.slots[1:],
+            'voidflare': self.voidflare,
+            'windbloom': self.windbloom,
+            'special_detected': self.special_detected,
+            'special_published': self.special_published,
+        }
+        if front == 'phoenix':
+            fields.update(radiance=self.radiance, pyre=self.pyre, ascension=self.ascension)
+        elif front == 'remielle' or (front == 'velina' and len(self.slots) > 1 and self.slots[1] == 'remielle'):
+            fields['radiance'] = self.radiance
+        return fields
 
 
 class AutoBattleAgentContext:
@@ -308,6 +379,11 @@ class AutoBattleAgentContext:
     def __init__(self, ctx: ZContext):
         self.ctx: ZContext = ctx
         self.team_info: TeamInfo = TeamInfo()
+        self._trace_hud_sample: _HudSample | None = None
+        self._trace_hud_logged_at: float = 0.0
+        self._next_special_trace_at: float = 0.0
+        self._special_trace_dir: Path | None = None
+        self._special_trace_crop_index: int = 0
 
         # 识别锁 保证每种类型只有1实例在进行识别
         self._check_agent_lock = threading.Lock()
@@ -327,7 +403,6 @@ class AutoBattleAgentContext:
 
         # 上一次识别的时间
         self._last_check_agent_time: float = 0
-        self._last_switch_agent_time: float = 0
         self._last_ultimate_time: float = 0  # 上次释放终结技的时间
 
     def init_screen_area(self) -> None:
@@ -356,9 +431,11 @@ class AutoBattleAgentContext:
         自动战斗前的初始化
         """
         self.team_info: TeamInfo = TeamInfo()
+        self._trace_hud_sample = None
+        self._trace_hud_logged_at = 0.0
+        self._next_special_trace_at = 0.0
         # 上一次识别的时间
         self._last_check_agent_time: float = 0
-        self._last_switch_agent_time: float = 0
 
     def get_possible_agent_list(self) -> list[tuple[Agent, str | None]] | None:
         """
@@ -377,51 +454,196 @@ class AutoBattleAgentContext:
         else:
             return [(i.agent, i.matched_template_id) for i in self.team_info.agent_list if i.agent is not None]
 
-    def check_agent_related(self, screen: MatLike, screenshot_time: float) -> None:
-        """
-        判断角色相关内容 并发送事件
-        :return:
-        """
+    def check_agent_related(
+        self, screen: MatLike, screenshot_time: float, *, timing: PlayCoverCaptureTiming | None = None,
+        assist_refresh: AssistHudRefresh | None = None,
+    ) -> AgentCheckResult:
+        """Recognize the team and publish states with the screenshot timestamp."""
+        if timing is not None:
+            timing.mark('agent_start_ms')
         if not self._check_agent_lock.acquire(blocking=False):
-            return
+            if timing is not None:
+                timing.fields['agent_result'] = 'lock_busy'
+                timing.mark('agent_end_ms')
+            return AgentCheckResult.BUSY
 
         try:
-            if screenshot_time - self._last_check_agent_time < cal_utils.random_in_range(self._check_agent_interval):
-                # 还没有达到识别间隔
-                return
-            self._last_check_agent_time = screenshot_time
+            team = self.team_info
+            if assist_refresh is None:
+                if screenshot_time - self._last_check_agent_time < cal_utils.random_in_range(self._check_agent_interval):
+                    if timing is not None:
+                        timing.fields['agent_result'] = 'interval'
+                    return AgentCheckResult.INTERVAL
+                self._last_check_agent_time = screenshot_time
+            elif screenshot_time <= self._last_check_agent_time or not assist_refresh.is_current():
+                return AgentCheckResult.REJECTED
 
+            capture_screen = screen
             if self.ctx.is_playcover_touch_ui is True:
                 screen = self._normalize_playcover_hud(screen)
 
             screen_agent_list = self._check_agent_in_parallel(screen)
-            if self._should_force_check_all_agents(screen_agent_list):
+            if timing is not None:
+                timing.mark('agent_portraits_done_ms')
+                timing.fields['agent_portraits'] = sum(agent is not None for agent, _ in screen_agent_list)
+            if assist_refresh is not None:
+                actual_order = tuple(agent.agent_name for agent, _ in screen_agent_list if agent is not None)
+                if (len(actual_order) != len(screen_agent_list) or actual_order != assist_refresh.team_order
+                        or not assist_refresh.is_current()):
+                    return AgentCheckResult.REJECTED
+            elif self._should_force_check_all_agents(screen_agent_list):
                 self.team_info.request_check_all_agents()
                 self._last_check_agent_time = 0
 
-            energy_state_list, special_state_list, ultimate_state_list, other_state_list = self._check_all_agent_state(screen, screenshot_time, screen_agent_list)
+            trace = None
+            front = screen_agent_list[0][0] if screen_agent_list else None
+            if (front is not None and front.agent_id == 'velina'
+                    and screenshot_time >= self._next_special_trace_at and playcover_trace_enabled()):
+                self._next_special_trace_at = screenshot_time + _SPECIAL_TRACE_INTERVAL
+                trace = PlayCoverSpecialTrace({'route': 'not_evaluated', 'frame_shape': screen.shape})
+            energy_state_list, special_state_list, ultimate_state_list, other_state_list = self._check_all_agent_state(
+                screen, screenshot_time, screen_agent_list, trace,
+            )
+            if assist_refresh is not None:
+                observed_gauges = {
+                    record.state_name for record in other_state_list
+                    if record.trigger_time == screenshot_time and record.value is not None and not record.is_clear
+                }
+                observed_gauges.update(
+                    f'{name}-能量' for name, record in zip(assist_refresh.team_order, energy_state_list, strict=False)
+                    if record is not None and record.trigger_time == screenshot_time and record.value is not None
+                )
+                if not assist_refresh.gauges <= observed_gauges or not assist_refresh.is_current():
+                    return AgentCheckResult.REJECTED
 
             update_state_record_list = []
             # 尝试更新代理人列表 成功的话 更新状态记录
-            if self.team_info.update_agent_list(
+            team_observed = team.update_agent_list(
                     screen_agent_list,
                     [(i.value if i is not None else 0) for i in energy_state_list],
                     [(i.value if i is not None else 0) for i in special_state_list],
                     [(i.value if i is not None else 0) for i in ultimate_state_list],
-                    screenshot_time):
+                    screenshot_time)
+            if team_observed:
+                states = self._get_agent_state_records(screenshot_time, allow_auto_ultimate=assist_refresh is None)
+                update_state_record_list.extend(states)
+                update_state_record_list.extend(other_state_list)
 
-                for i in self._get_agent_state_records(screenshot_time):
-                    update_state_record_list.append(i)
-
-                # 只有代理人列表更新成功 本次识别的状态才可用
-                for i in other_state_list:
-                    update_state_record_list.append(i)
-
-            self.ctx.auto_battle_context.state_record_service.batch_update_states(update_state_record_list)
+            battle = self.ctx.auto_battle_context
+            service = battle.state_record_service
+            if assist_refresh is None:
+                service.batch_update_states(update_state_record_list)
+            else:
+                with service.session_lock:
+                    if (not team_observed or not states or team is not self.team_info
+                            or not assist_refresh.is_current()):
+                        return AgentCheckResult.REJECTED
+                    service.batch_update_states(update_state_record_list)
+            if timing is not None:
+                timing.mark('agent_publish_done_ms')
+                timing.fields['agent_result'] = 'team_observed' if team_observed else 'team_rejected'
+            if (team_observed and front is not None and screenshot_time >= service.started_at
+                    and getattr(battle.auto_op, 'has_targeted_prompts', False)):
+                battle.confirm_playcover_prompt(front.agent_name, screenshot_time)
+            special = special_state_list[0] if special_state_list else None
+            if trace is not None:
+                ready = service.latest_trace_record('维琳娜-特殊技可用')
+                published = (
+                    not ready.is_clear if ready is not None and ready.trigger_time == screenshot_time
+                    and ready in update_state_record_list else None
+                )
+                self._log_special_trace(trace, capture_screen, screenshot_time, special, published)
+            if team_observed and playcover_trace_enabled() and self.ctx.is_playcover_touch_ui is True:
+                self._record_trace_hud(screen_agent_list, update_state_record_list, screenshot_time, special)
+            return AgentCheckResult.OBSERVED if team_observed else AgentCheckResult.REJECTED
         except Exception:
+            if timing is not None:
+                timing.fields['agent_result'] = 'error'
             log.error(gt('识别画面角色失败', model='log'), exc_info=True)
+            return AgentCheckResult.REJECTED
         finally:
             self._check_agent_lock.release()
+            if timing is not None:
+                timing.mark('agent_end_ms')
+
+    def _log_special_trace(
+        self, trace: PlayCoverSpecialTrace, screen: MatLike, captured_at: float, special: StateRecord | None,
+        published: bool | None,
+    ) -> None:
+        lookup = getattr(getattr(self.ctx, 'controller', None), 'special_capture_trace', None)
+        crop_path = None
+        if trace.crop is not None and os.environ.get('OD_PLAYCOVER_SPECIAL_CROPS') == '1':
+            crop_path = self._save_special_trace_crop(trace.crop)
+        trace_playcover(
+            'special_evaluation', captured_at=captured_at,
+            age_ms=round((time.time() - captured_at) * 1000),
+            capture=lookup(screen) if lookup is not None else None,
+            detected=special.value if special is not None else None,
+            published=published, crop_path=crop_path, **trace.fields,
+        )
+
+    def _save_special_trace_crop(self, crop: MatLike) -> str | None:
+        """Write only the Special ROI to a private, bounded local directory."""
+        try:
+            if self._special_trace_dir is None:
+                self._special_trace_dir = Path(tempfile.mkdtemp(prefix='od-playcover-special-'))
+            index = self._special_trace_crop_index
+            self._special_trace_crop_index = (index + 1) % _SPECIAL_TRACE_CROP_LIMIT
+            path = self._special_trace_dir / f'special-{index}.png'
+            if not cv2.imwrite(str(path), cv2.cvtColor(crop, cv2.COLOR_RGB2BGR)):
+                log.warning('Could not write PlayCover Special trace crop')
+                return None
+            return str(path)
+        except (OSError, cv2.error) as exc:
+            log.warning('Could not write PlayCover Special trace crop (%s)', type(exc).__name__)
+            return None
+
+    def _record_trace_hud(
+        self, agents: list[tuple[Agent | None, str | None]], readings: list[StateRecord],
+        captured_at: float, special: StateRecord | None,
+    ) -> None:
+        values = {record.state_name: record.value for record in readings}
+        front = agents[0][0] if agents else None
+        velina_front = front is not None and front.agent_id == 'velina'
+        special_detected = (
+            special.value > 0
+            if velina_front and special is not None and special.value is not None else None
+        )
+        special_published = None
+        if velina_front:
+            service = self.ctx.auto_battle_context.state_record_service
+            front_record = service.latest_trace_record('前台-维琳娜')
+            if front_record is None or front_record.trigger_time != captured_at or front_record not in readings:
+                return
+            ready = service.latest_trace_record('维琳娜-特殊技可用')
+            if ready is not None and ready.trigger_time == captured_at and ready in readings:
+                special_published = not ready.is_clear
+        sample = _HudSample(
+            captured_at, tuple(agent.agent_id if agent is not None else None for agent, _ in agents),
+            values.get('蕾米埃尔-虚曜'), values.get('维琳娜-风华'),
+            special_detected, special_published,
+            radiance=values.get('蕾米埃尔-浮晖'), pyre=values.get('菲欧妮-燔焰'), ascension=values.get('菲欧妮-升变'),
+        )
+        previous, self._trace_hud_sample = self._trace_hud_sample, sample
+        if (previous is None
+                or sample.slots != previous.slots
+                or sample.voidflare != previous.voidflare
+                or sample.windbloom != previous.windbloom
+                or sample.special_detected != previous.special_detected
+                or sample.special_published != previous.special_published
+                or (velina_front and captured_at - self._trace_hud_logged_at >= _VELINA_HUD_TRACE_INTERVAL)
+                or self.team_info.first_frame_after_switch == captured_at):
+            self._trace_hud_logged_at = captured_at
+            trace_playcover('hud_observed', **sample.fields(time.time()))
+
+    def trace_hud_fields(self, now: float) -> dict[str, object]:
+        sample = self._trace_hud_sample
+        team = self.team_info
+        target = team.predicted_front if team.switched_at >= team.observed_at else None
+        return {
+            **(sample.fields(now) if sample is not None else {'captured_at': None}),
+            'pending_target': target.agent_id if target is not None else None,
+        }
 
     def _normalize_playcover_hud(self, screen: MatLike) -> MatLike:
         """
@@ -570,7 +792,9 @@ class AutoBattleAgentContext:
 
         return None, None
 
-    def _check_agent_state_in_parallel(self, screen: MatLike, screenshot_time: float, agent_state_list: list[CheckAgentState]) -> list[StateRecord]:
+    def _check_agent_state_in_parallel(
+        self, screen: MatLike, screenshot_time: float, agent_state_list: list[CheckAgentState],
+    ) -> list[StateRecord | None]:
         """
         并行识别多个角色状态
         :param screen: 游戏画面
@@ -582,12 +806,11 @@ class AutoBattleAgentContext:
         for state in agent_state_list:
             future_list.append(_battle_agent_context_executor.submit(self._check_agent_state, screen, screenshot_time, state))
 
-        result_list: list[StateRecord | None] = []
-        for future in future_list:
+        # The first three groups use fixed offsets, including unavailable readings.
+        result_list: list[StateRecord | None] = [None] * len(future_list)
+        for index, future in enumerate(future_list):
             try:
-                record = future.result()
-                if record is not None:
-                    result_list.append(record)
+                result_list[index] = future.result()
             except Exception:
                 log.error(gt('识别角色状态失败', model='log'), exc_info=True)
 
@@ -601,12 +824,31 @@ class AutoBattleAgentContext:
         :param to_check: 需要识别的状态
         :return:
         """
-        value: int = -1
         state = to_check.state
-        check_method = _agent_state_check_method[state.check_way]
-        value = check_method(ctx=self.ctx, screen=screen, state_def=state, total=to_check.total, pos=to_check.pos)
+        trace = to_check.special_trace
+        if self.ctx.is_playcover_touch_ui is True and state in (
+            CommonAgentStateEnum.SPECIAL_31.value, CommonAgentStateEnum.SPECIAL_21.value,
+        ):
+            if trace is not None:
+                trace.fields['route'] = 'playcover'
+            value = agent_state_checker.check_playcover_front_special(self.ctx, screen, trace)
+        elif (self.ctx.is_playcover_touch_ui is True and state.template_id == 'remielle_voidflare'
+              and to_check.total == 3 and to_check.pos in (1, 2, 3)):
+            value = agent_state_checker.check_playcover_voidflare(self.ctx, screen, state, to_check.pos)
+            if value < 0 and to_check.pos in (1, 2):
+                return StateRecord(state.state_name, screenshot_time, is_clear=True)
+        elif (self.ctx.is_playcover_touch_ui is True and state.template_id == 'remielle_floating_radiance'
+              and to_check.total == 3 and to_check.pos in (2, 3)):
+            value = agent_state_checker.check_playcover_reserve_radiance(self.ctx, screen, state, to_check.pos)
+            if value < 0:
+                return StateRecord(state.state_name, screenshot_time, is_clear=True)
+        else:
+            if trace is not None:
+                trace.fields['route'] = 'desktop'
+            check_method = _agent_state_check_method[state.check_way]
+            value = check_method(ctx=self.ctx, screen=screen, state_def=state, total=to_check.total, pos=to_check.pos)
 
-        if value > -1 and value >= state.min_value_trigger_state:
+        if value is not None and value > -1 and value >= state.min_value_trigger_state:
             # 对于切人-冷却和格挡破碎，值为0时视为清除信号
             should_clear = False
             if state.state_name in [CommonAgentStateEnum.SWITCH_BAN.value.state_name,
@@ -616,20 +858,11 @@ class AutoBattleAgentContext:
 
             return StateRecord(state.state_name, screenshot_time, value, is_clear=should_clear)
 
-    def _check_all_agent_state(self, screen: MatLike, screenshot_time: float,
-                               screen_agent_list: list[tuple[Agent, str | None]]
-                               ) -> tuple[list[StateRecord], list[StateRecord], list[StateRecord], list[StateRecord]]:
-        """
-        识别所有需要的角色状态
-        - 能量条
-        - 角色独有状态
-        - 血量扣减
-        :param screen: 游戏画面
-        :param screenshot_time: 截图时间
-        :param screen_agent_list: 当前截图的角色列表
-        :return: 三个状态记录 能量、终结技、角色状态
-        """
-
+    def _check_all_agent_state(
+        self, screen: MatLike, screenshot_time: float, screen_agent_list: list[tuple[Agent, str | None]],
+        special_trace: PlayCoverSpecialTrace | None = None,
+    ) -> tuple[list[StateRecord | None], list[StateRecord | None], list[StateRecord | None], list[StateRecord]]:
+        """Return energy, Special and Ultimate by slot, then the observed optional states."""
         if screen_agent_list is None or len(screen_agent_list) == 0:
             return [], [], [], []
 
@@ -674,8 +907,8 @@ class AutoBattleAgentContext:
         for energy_state in energy_state_list:
             to_check_list.append(CheckAgentState(energy_state))
 
-        for special_state in special_state_list:
-            to_check_list.append(CheckAgentState(special_state))
+        for idx, special_state in enumerate(special_state_list):
+            to_check_list.append(CheckAgentState(special_state, special_trace=special_trace if idx == 0 else None))
 
         for ultimate_state in ultimate_state_list:
             to_check_list.append(CheckAgentState(ultimate_state))
@@ -710,9 +943,66 @@ class AutoBattleAgentContext:
         energy_result_list = all_state_result_list[:energy_len]
         special_result_list = all_state_result_list[energy_len:energy_len + special_len]
         ultimate_result_list = all_state_result_list[energy_len + special_len:energy_len + special_len + ultimate_len]
-        other_result_list = all_state_result_list[energy_len + special_len + ultimate_len:]
+        other_result_list = [
+            record for record in all_state_result_list[energy_len + special_len + ultimate_len:]
+            if record is not None
+        ]
 
         return energy_result_list, special_result_list, ultimate_result_list, other_result_list
+
+    def finish_next_input(
+        self, started: float, order: list[AgentInfo], *, touch: bool, check_agent: bool,
+    ) -> list[StateRecord]:
+        """Keep the intended target for guards even if a frame arrived during input."""
+        team = self.team_info
+        outdated_input = False
+        # `order` references the AgentInfo objects captured before dispatch. A
+        # scan replaces those objects even when it recognizes the same agents,
+        # so identity is a precise in-flight roster-change signal.
+        dispatched_ids = {id(info) for info in order if info.agent is not None}
+        scan_replaced_team = False
+        with team.update_agent_lock:
+            current_ids = {id(info) for info in team.agent_list if info.agent is not None}
+            scan_replaced_team = bool(dispatched_ids) and current_ids != dispatched_ids
+            if touch:
+                team.last_touch_at = max(team.last_touch_at, started)
+            if team.switched_at > started:
+                outdated_input = True
+            elif team.observed_at > started:
+                scan_replaced_team = True
+                team.switched_at = started
+                team.predicted_front = order[0].agent if order else None
+                team.first_frame_after_switch = team.observed_at
+            elif scan_replaced_team:
+                # A scan that arrived while the input was in flight is more
+                # authoritative than the intended rotation. It still is not a
+                # post-input HUD observation; the clear records below enforce
+                # that boundary separately.
+                team.predicted_front = order[0].agent if order else None
+                team.first_frame_after_switch = team.observed_at
+            elif order:
+                team._predict_switch(order, started)
+            elif touch:
+                team.agent_update_time = team.switched_at = started
+                team.predicted_front = None
+
+        if check_agent or touch:
+            self._last_check_agent_time = 0
+        if not touch:
+            if outdated_input:
+                return []
+            return self._get_agent_state_records(started, switch=True)
+
+        # Publish the invalidation under the battle session lock. The readiness
+        # markers let the record service discard the entire older batch if a
+        # post-input HUD was already published; an unpublished HUD follows it.
+        return [
+            FrontReadiness(BattleStateEnum.STATUS_SPECIAL_READY, started, False),
+            FrontReadiness(BattleStateEnum.STATUS_ULTIMATE_READY, started, False),
+            *(StateRecord(name, started, is_clear=True)
+              for name in FrontReadiness.related_states if name.startswith(('前台-', '后台-'))),
+            StateRecord(BattleStateEnum.STATUS_OBSERVED_HUD.value, started, is_clear=True),
+        ]
 
     def switch_next_agent(self, update_time: float, update_state: bool = True, check_agent: bool = False) -> list[StateRecord]:
         """
@@ -746,13 +1036,8 @@ class AutoBattleAgentContext:
             return records
         return []
 
-    def switch_quick_assist(self, update_time: float, update_state: bool = True) -> tuple[int, list[StateRecord]]:
-        """
-        切换到快速支援的角色
-        :param update_time: 更新时间
-        :param update_state: 是否更新状态
-        :return:
-        """
+    def quick_assist_position(self) -> int:
+        """Resolve the prompt without predicting that its input succeeded."""
         # 由于快速支援没法固定是上一个或者下一个 因此要靠快速支援的识别结果来判断是哪个角色
         switch_agent: Agent | None = None
         latest_recorder: StateRecorder | None = None
@@ -767,10 +1052,16 @@ class AutoBattleAgentContext:
                 latest_recorder = state_recorder
                 switch_agent = agent
 
-        if switch_agent is None:
-            return 0, []
+        return self.team_info.get_agent_pos(switch_agent) if switch_agent else 0
 
-        target_agent_pos = self.team_info.get_agent_pos(switch_agent)
+    def switch_quick_assist(self, update_time: float, update_state: bool = True) -> tuple[int, list[StateRecord]]:
+        """
+        切换到快速支援的角色
+        :param update_time: 更新时间
+        :param update_state: 是否更新状态
+        :return:
+        """
+        target_agent_pos = self.quick_assist_position()
         if target_agent_pos == 2:  # 在下一个
             return target_agent_pos, self.switch_next_agent(update_time, update_state=update_state)
         elif target_agent_pos == 3:  # 在上一个
@@ -907,13 +1198,30 @@ class AutoBattleAgentContext:
                 return []
 
             # 构建新的列表，目标角色在第一位
-            self.team_info.agent_list = [target_agent_info] + other_agent_infos
-            self.team_info.agent_update_time = update_time
+            if update_time < self.team_info.agent_update_time:
+                return []
+            self.team_info._predict_switch([target_agent_info] + other_agent_infos, update_time)
 
         # 使用通用的状态生成函数来创建所有更新记录
         return self._get_agent_state_records(update_time, switch=True)
 
-    def _get_agent_state_records(self, update_time: float, switch: bool = False) -> list[StateRecord]:
+    def readiness_since(self, execution_time: float) -> float:
+        """A step following a switch needs a new frame of the intended front."""
+        team = self.team_info
+        with team.update_agent_lock:
+            if not team.switched_at and team.predicted_front is None:
+                return 0
+            if team.observed_at <= team.switched_at or not team.agent_list:
+                return float('inf')
+            # A leaf may also have matched the predicted front before the first frame.
+            if (execution_time <= team.first_frame_after_switch
+                    and team.agent_list[0].agent != team.predicted_front):
+                return float('inf')
+            return team.observed_at
+
+    def _get_agent_state_records(
+        self, update_time: float, switch: bool = False, *, allow_auto_ultimate: bool = True,
+    ) -> list[StateRecord]:
         """
         获取代理人相关的状态
         :param update_time:
@@ -921,9 +1229,76 @@ class AutoBattleAgentContext:
         :return:
         """
         state_records = []
-        for i in range(len(self.team_info.agent_list)):
+        team = self.team_info
+        with team.update_agent_lock:
+            if update_time < team.agent_update_time or (not switch and update_time <= team.last_touch_at):
+                return []
+            agents = team.agent_list
+            switched_at = team.switched_at
+            last_touch_at = team.last_touch_at
+            confirmed_count = team.confirmed_agent_count
+            observed = not switch and update_time == team.observed_at and update_time > switched_at
+        battle_context = getattr(self.ctx, 'auto_battle_context', None)
+        op = getattr(battle_context, 'auto_op', None)
+        team_list = getattr(op, 'team_list', None)
+        expected_names: tuple[str, ...] = ()
+        if (
+            isinstance(team_list, list)
+            and len(team_list) == 1
+            and isinstance(team_list[0], list)
+            and all(isinstance(name, str) for name in team_list[0])
+        ):
+            expected_names = tuple(team_list[0])
+        expected_count = len(expected_names) if expected_names else confirmed_count
+        observed_ids = [info.agent.agent_id for info in agents if info.agent is not None]
+        observed_names = {
+            info.agent.agent_name for info in agents if info.agent is not None
+        }
+        full_observed_lineup = (
+            bool(agents)
+            and expected_count > 0
+            and len(observed_ids) == len(agents) == expected_count
+            and len(set(observed_ids)) == len(observed_ids)
+            and (not expected_names or observed_names == set(expected_names))
+        )
+        observed_hud = observed and full_observed_lineup and update_time > last_touch_at
+        state_records.append(
+            StateRecord(
+                BattleStateEnum.STATUS_OBSERVED_HUD.value,
+                update_time,
+                is_clear=not observed_hud,
+            )
+        )
+        if not observed_hud and not switch:
+            fresh_slot1 = (
+                {agents[1].agent.agent_name}
+                if len(agents) > 1 and agents[1].agent is not None else set()
+            )
+            fresh_slot2 = (
+                {agents[2].agent.agent_name}
+                if len(agents) > 2 and agents[2].agent is not None else set()
+            )
+            fresh_reserves = {
+                info.agent.agent_name
+                for info in agents[1:]
+                if info.agent is not None
+            }
+            for entry in AgentEnum:
+                agent_name = entry.value.agent_name
+                if agent_name not in fresh_slot1:
+                    state_records.append(StateRecord(f'后台-1-{agent_name}', update_time, is_clear=True))
+                if agent_name not in fresh_slot2:
+                    state_records.append(StateRecord(f'后台-2-{agent_name}', update_time, is_clear=True))
+                if agent_name not in fresh_reserves:
+                    state_records.append(StateRecord(f'后台-{agent_name}', update_time, is_clear=True))
+        for i, agent_info in enumerate(agents):
             prefix = '前台-' if i == 0 else f'后台-{i}-'
-            agent_info = self.team_info.agent_list[i]
+            special_ready = observed and agent_info.agent is not None and agent_info.special_ready
+            ultimate_ready = observed and agent_info.agent is not None and agent_info.ultimate_ready
+            if i == 0 and not observed:
+                # Invalidate the old buttons before publishing a predicted front.
+                state_records.append(FrontReadiness(BattleStateEnum.STATUS_SPECIAL_READY, update_time, False))
+                state_records.append(FrontReadiness(BattleStateEnum.STATUS_ULTIMATE_READY, update_time, False))
 
             # 需要识别到角色的状态
             agent = agent_info.agent
@@ -936,22 +1311,21 @@ class AutoBattleAgentContext:
                 if i == 0 and switch:
                     state_records.append(StateRecord(f'切换角色-{agent.agent_name}', update_time))
                     state_records.append(StateRecord(f'切换角色-{agent.agent_type.value}', update_time))
-                    self._last_switch_agent_time = update_time
 
                 state_records.append(StateRecord(f'{agent.agent_name}-能量', update_time, agent_info.energy))
 
                 # 只有距离上次切换超过0.3秒才更新终结技和特殊技状态，防止丢失
-                if update_time - self._last_switch_agent_time >= 0.1:
-                    state_records.append(StateRecord(f'{agent.agent_name}-终结技可用', update_time, is_clear=not agent_info.ultimate_ready))
-                    state_records.append(StateRecord(f'{agent.agent_name}-特殊技可用', update_time, is_clear=not agent_info.special_ready))
+                if observed and update_time - switched_at >= 0.1:
+                    state_records.append(StateRecord(f'{agent.agent_name}-终结技可用', update_time, is_clear=not ultimate_ready))
+                    state_records.append(StateRecord(f'{agent.agent_name}-特殊技可用', update_time, is_clear=not special_ready))
 
             # 特殊技和终结技的按钮
-            if i == 0:
-                state_records.append(StateRecord(BattleStateEnum.STATUS_SPECIAL_READY.value, update_time, is_clear=not agent_info.special_ready))
-                state_records.append(StateRecord(BattleStateEnum.STATUS_ULTIMATE_READY.value, update_time, is_clear=not agent_info.ultimate_ready))
+            if i == 0 and observed:
+                state_records.append(FrontReadiness(BattleStateEnum.STATUS_SPECIAL_READY, update_time, special_ready))
+                state_records.append(FrontReadiness(BattleStateEnum.STATUS_ULTIMATE_READY, update_time, ultimate_ready))
 
                 # 自动释放终结技逻辑
-                if (agent_info.ultimate_ready and
+                if (allow_auto_ultimate and ultimate_ready and
                     self.ctx.auto_battle_context.auto_ultimate_enabled and
                     self.ctx.auto_battle_context.auto_op is not None and
                     self.ctx.auto_battle_context.auto_op.is_running):
@@ -963,8 +1337,8 @@ class AutoBattleAgentContext:
                         self._last_ultimate_time = update_time
 
             state_records.append(StateRecord(f'{prefix}能量', update_time, agent_info.energy))
-            state_records.append(StateRecord(f'{prefix}特殊技可用', update_time, is_clear=not agent_info.special_ready))
-            state_records.append(StateRecord(f'{prefix}终结技可用', update_time, is_clear=not agent_info.ultimate_ready))
+            state_records.append(StateRecord(f'{prefix}特殊技可用', update_time, is_clear=not special_ready))
+            state_records.append(StateRecord(f'{prefix}终结技可用', update_time, is_clear=not ultimate_ready))
 
         return state_records
 

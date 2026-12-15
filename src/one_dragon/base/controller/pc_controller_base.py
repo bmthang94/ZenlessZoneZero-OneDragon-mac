@@ -13,6 +13,9 @@ from pynput import keyboard
 from one_dragon.base.controller.controller_base import ControllerBase
 from one_dragon.base.controller.macos_vhid import (
     MacVirtualHIDMouse,
+    current_mouse_cursor_trace,
+    mouse_click_boundary,
+    read_mac_cursor_position,
     resolve_macos_hid_key,
 )
 from one_dragon.base.controller.pc_button import pc_button_utils
@@ -21,6 +24,7 @@ from one_dragon.base.controller.pc_button.keyboard_mouse_controller import (
 )
 from one_dragon.base.controller.pc_button.pc_button_controller import PcButtonController
 from one_dragon.base.controller.pc_game_window import PcGameWindow
+from one_dragon.base.controller.pc_screenshot import mac_capture_profile
 from one_dragon.base.controller.pc_screenshot.pc_screenshot_controller import (
     PcScreenshotController,
 )
@@ -30,6 +34,10 @@ from one_dragon.utils.log_utils import log
 
 if TYPE_CHECKING:
     from one_dragon.base.controller.drag_timing import DragTiming
+
+
+# A virtual HID move can leave the Quartz position one subpixel step from its target.
+_PROMPT_CURSOR_QUANTUM_PT = 1 / 256
 
 
 class PcControllerBase(ControllerBase):
@@ -60,6 +68,8 @@ class PcControllerBase(ControllerBase):
         self.screenshot_method: str = screenshot_method
         self._mac_virtual_hid_mouse: MacVirtualHIDMouse | None = None
         self._mac_virtual_hid_lock: threading.Lock = threading.Lock()
+        self._mac_virtual_hid_closed: bool = False
+        self._mac_virtual_hid_pinned: bool = False
         self._touch_held: bool = False
         self._touch_float_pos: tuple[float, float] | None = None  # 触点浮点屏幕坐标(累计,防舍入漂移)
         self._touch_sent_pos: Point | None = None  # 已下发的整数屏幕坐标
@@ -94,13 +104,36 @@ class PcControllerBase(ControllerBase):
         """
         清理资源
         """
-        self.btn_controller.reset()
-        self.touch_up()
         with self._mac_virtual_hid_lock:
-            if self._mac_virtual_hid_mouse is not None:
-                self._mac_virtual_hid_mouse.close()
-                self._mac_virtual_hid_mouse = None
-        self.screenshot_controller.cleanup()
+            self._mac_virtual_hid_closed = True
+        try:
+            self.btn_controller.reset()
+            if sys.platform == 'darwin':
+                # Closing the existing helper covers held inputs; never create
+                # a replacement just to send a release during shutdown.
+                self._touch_held = False
+                self._touch_float_pos = None
+                self._touch_sent_pos = None
+            else:
+                self.touch_up()
+        finally:
+            try:
+                with self._mac_virtual_hid_lock:
+                    if self._mac_virtual_hid_mouse is not None:
+                        self._mac_virtual_hid_mouse.close()
+                        log.info('Virtual HID helper CLOSED: peer readiness is false; device neutrality is unverified')
+                        self._mac_virtual_hid_mouse = None
+            finally:
+                self.screenshot_controller.cleanup()
+
+    def preflight_input(self) -> None:
+        """Prepare both macOS HID devices without focusing or sending input."""
+        if sys.platform != 'darwin':
+            raise RuntimeError('Virtual HID preflight is only available on macOS')
+        mouse = self._get_mac_virtual_hid_mouse()
+        with self._mac_virtual_hid_lock:
+            self._mac_virtual_hid_pinned = True
+        mouse.require_input_ready()
 
     def active_window(self) -> None:
         """
@@ -120,12 +153,16 @@ class PcControllerBase(ControllerBase):
     def enable_keyboard(self):
         self.btn_controller = self.keyboard_controller
 
+    def _before_hid_input(self) -> None:
+        """Allow a controller to cancel a pending input after device preparation."""
+
     def btn_tap(self, key: str) -> None:
         """点按键盘按键。"""
         if sys.platform == 'darwin' and pc_button_utils.is_mouse_button(key):
-            self._get_mac_virtual_hid_mouse().click(
-                button=pc_button_utils.get_mouse_button(key).name
-            )
+            mouse = self._get_mac_virtual_hid_mouse()
+            button = pc_button_utils.get_mouse_button(key).name
+            self._before_hid_input()
+            mouse.click(button=button)
             return
         if sys.platform == 'darwin':
             self._mac_keyboard(key, 'tap', None)
@@ -137,6 +174,7 @@ class PcControllerBase(ControllerBase):
         if sys.platform == 'darwin' and pc_button_utils.is_mouse_button(key):
             mouse_button = pc_button_utils.get_mouse_button(key).name
             mouse = self._get_mac_virtual_hid_mouse()
+            self._before_hid_input()
             mouse.press(mouse_button)
             if press_time is not None:
                 try:
@@ -172,6 +210,8 @@ class PcControllerBase(ControllerBase):
             log.error(gt('macOS 键盘输入失败: %(v)s', model='log'), {'v': error})
             raise
         hid = self._get_mac_virtual_hid_mouse()
+        if action != 'release':
+            self._before_hid_input()
         if kind == 'mod':
             if action == 'release':
                 hid.modifier_up(code)
@@ -189,6 +229,12 @@ class PcControllerBase(ControllerBase):
 
     def _get_mac_virtual_hid_mouse(self) -> MacVirtualHIDMouse:
         with self._mac_virtual_hid_lock:
+            if getattr(self, '_mac_virtual_hid_closed', False):
+                raise RuntimeError('Virtual HID controller is shutting down')
+            if getattr(self, '_mac_virtual_hid_pinned', False) and (
+                self._mac_virtual_hid_mouse is None or not self._mac_virtual_hid_mouse.is_running()
+            ):
+                raise RuntimeError('The preflighted virtual HID helper is unavailable')
             if self._mac_virtual_hid_mouse is not None and not self._mac_virtual_hid_mouse.is_running():
                 self._mac_virtual_hid_mouse.close()
                 self._mac_virtual_hid_mouse = None
@@ -221,7 +267,11 @@ class PcControllerBase(ControllerBase):
         except Exception:
             log.error(gt('关闭游戏失败', model='log'), exc_info=True)
 
+    @mac_capture_profile.frame()
     def get_screenshot(self, independent: bool = False) -> MatLike | None:
+        if sys.platform == 'darwin':
+            # Readiness may fail before reaching the capture backend.
+            self.screenshot_controller.take_mac_capture_trace()
         if self.is_game_window_ready:
             # 确保截图器已初始化
             if not independent and self.screenshot_controller.active_strategy_name is None:
@@ -248,8 +298,15 @@ class PcControllerBase(ControllerBase):
         """
         return self._foreground_click(pos, press_time, pc_alt, raise_on_input_error=raise_on_input_error)
 
+    @staticmethod
+    def _read_prompt_cursor() -> tuple[float, float] | None:
+        try:
+            return read_mac_cursor_position()
+        except (ImportError, OSError, RuntimeError, AttributeError, TypeError, ValueError):
+            return None
+
     def _foreground_click(self, pos: Point | None, press_time: float = 0.1, pc_alt: bool = False,
-                          *, raise_on_input_error: bool = False) -> bool:
+                          *, raise_on_input_error: bool = False, verify_cursor: bool = False) -> bool:
         """前台点击，可选按住 ALT 解锁光标。
 
         Args:
@@ -260,22 +317,35 @@ class PcControllerBase(ControllerBase):
         Returns:
             是否成功
         """
+        cursor_trace = current_mouse_cursor_trace() if verify_cursor else None
+        if cursor_trace is not None:
+            cursor_trace.mark('map_destination')
         click_pos: Point
         if pos is not None:
             click_pos: Point = self.game_win.game2win_pos(pos)
             if click_pos is None:
+                if cursor_trace is not None:
+                    cursor_trace.reason = 'destination_unavailable'
                 log.error(gt('点击非游戏窗口区域 (%(v)s)', model='log'), {'v': pos})
                 return False
         else:
             click_pos = get_current_mouse_pos()
 
+        if cursor_trace is not None:
+            cursor_trace.expected = click_pos.tuple()
         alt_pressed = False
         mac_alt_bit: int | None = None
         try:
             if sys.platform == 'darwin':
                 mouse = self._get_mac_virtual_hid_mouse()
                 # 先激活游戏窗口再按 Alt：切换焦点会让 WindowServer 重置修饰键状态
+                if cursor_trace is not None:
+                    cursor_trace.mark('initial_focus')
                 if not self.game_win.is_win_active:
+                    if verify_cursor:
+                        if cursor_trace is not None:
+                            cursor_trace.reason = 'window_not_active'
+                        return False
                     self.game_win.active()
                     time.sleep(self.MAC_ACTIVE_SETTLE)
                 if pc_alt:
@@ -284,15 +354,42 @@ class PcControllerBase(ControllerBase):
                     mouse.modifier_down(mac_alt_bit)
                     alt_pressed = True
                     time.sleep(0.15)
+                if cursor_trace is not None:
+                    cursor_trace.mark('move_requested')
                 pyautogui.moveTo(click_pos.x, click_pos.y)
+                if cursor_trace is not None:
+                    cursor_trace.record_position('after_move', self._read_prompt_cursor())
                 mouse.nudge_cursor()
-                actual_pos = pyautogui.position()
-                log.info(
-                    gt('macOS 鼠标定位: 游戏坐标=%(v)s, 目标桌面坐标=(%(v_2)s, %(v_3)s), 实际桌面坐标=(%(v_4)s, %(v_5)s)', model='log'),
-                    {'v': pos, 'v_2': click_pos.x, 'v_3': click_pos.y, 'v_4': actual_pos.x, 'v_5': actual_pos.y},
-                )
-                time.sleep(self.MAC_MOUSE_MOVE_SETTLE)
-                mouse.click(press_time=press_time)
+                if cursor_trace is not None:
+                    cursor_trace.record_position('after_nudge', self._read_prompt_cursor())
+
+                def cursor_at_destination() -> None:
+                    observed = self._read_prompt_cursor()
+                    if cursor_trace is not None:
+                        cursor_trace.record_position('cursor_guard', observed)
+                    if observed is None:
+                        if cursor_trace is not None:
+                            cursor_trace.reason = 'cursor_unreadable'
+                        raise RuntimeError('Cannot read the prepared click destination')
+                    if not (
+                        abs(observed[0] - click_pos.x) <= _PROMPT_CURSOR_QUANTUM_PT
+                        and abs(observed[1] - click_pos.y) <= _PROMPT_CURSOR_QUANTUM_PT
+                    ):
+                        if cursor_trace is not None:
+                            cursor_trace.reason = 'cursor_mismatch'
+                        raise RuntimeError('Mouse moved away from the prepared click destination')
+
+                if not verify_cursor:
+                    actual_pos = pyautogui.position()
+                    log.info(
+                        gt('macOS 鼠标定位: 游戏坐标=%(v)s, 目标桌面坐标=(%(v_2)s, %(v_3)s), 实际桌面坐标=(%(v_4)s, %(v_5)s)', model='log'),
+                        {'v': pos, 'v_2': click_pos.x, 'v_3': click_pos.y, 'v_4': actual_pos.x, 'v_5': actual_pos.y},
+                    )
+                    time.sleep(self.MAC_MOUSE_MOVE_SETTLE)
+                self._before_hid_input()
+                # Timed prompts verify the cursor after the native queue wait.
+                with mouse_click_boundary(cursor_at_destination if verify_cursor else None):
+                    mouse.click(press_time=press_time)
                 if pc_alt:
                     # Alt 多保持一小段，等游戏处理完 click 事件再松开
                     time.sleep(0.05)
@@ -399,6 +496,7 @@ class PcControllerBase(ControllerBase):
                 pyautogui.moveTo(win_pos.x, win_pos.y)
                 mouse.nudge_cursor()
                 time.sleep(self.MAC_MOUSE_MOVE_SETTLE)
+                self._before_hid_input()
                 mouse.press('left')
             else:
                 pyautogui.moveTo(win_pos.x, win_pos.y)
@@ -449,6 +547,10 @@ class PcControllerBase(ControllerBase):
                 pyautogui.mouseUp()
         except (OSError, RuntimeError, TimeoutError) as e:
             log.warning(gt('触点抬起失败: %(v)s', model='log'), {'v': e})
+            self._on_touch_release_error(e)
+
+    def _on_touch_release_error(self, error: Exception) -> None:
+        """Allow input owners to fail their operation when release is unconfirmed."""
 
     def touch_drag_hold(
         self, start: Point, end: Point,

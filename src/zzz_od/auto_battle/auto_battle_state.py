@@ -22,7 +22,10 @@ class BattleStateEnum(Enum):
     STATUS_SPECIAL_READY = '按键可用-特殊攻击'
     STATUS_ULTIMATE_READY = '按键可用-终结技'
     STATUS_CHAIN_READY = '按键可用-连携技'
+    PLAYCOVER_MISSED_CHAIN_HUD = '战斗画面-PlayCover missed Chain recovery'
+    PLAYCOVER_MISSED_CHAIN_NEXT_ATTEMPT = '战斗画面-PlayCover missed Chain Next attempted'
     STATUS_QUICK_ASSIST_READY = '按键可用-快速支援'
+    STATUS_OBSERVED_HUD = '战斗画面-实测队伍'
     STATUS_SWITCH_BACKUP_READY = '按键可用-切换后援'
     STATUS_NORMAL_ATTACK_READY = '按键可用-普通攻击'
 

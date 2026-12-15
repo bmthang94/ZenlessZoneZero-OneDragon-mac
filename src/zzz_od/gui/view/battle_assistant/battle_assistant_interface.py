@@ -41,12 +41,15 @@ from zzz_od.application.battle_assistant.auto_battle_config import (
     get_auto_battle_config_file_path,
     get_auto_battle_op_config_list,
 )
+from zzz_od.application.battle_assistant.combo_editor.storage import verify_selection
 from zzz_od.application.battle_assistant.dodge_assitant import dodge_assistant_const
 from zzz_od.context.zzz_context import ZContext
 from zzz_od.gui.view.battle_assistant.battle_state_display import (
     BattleStateDisplay,
     TaskDisplay,
 )
+from zzz_od.gui.view.battle_assistant.combo_editor.page import ComboEditorPage
+from zzz_od.gui.view.battle_assistant.combo_editor.presentation import Preset
 
 
 class BattleAssistantInterface(AppRunInterface):
@@ -68,6 +71,7 @@ class BattleAssistantInterface(AppRunInterface):
         )
         self.ctx: ZContext = ctx
         self.app_id: str = auto_battle_const.APP_ID
+        self.combo_editor: ComboEditorPage | None = None
         self._init = False  # VerticalScrollInterface 的 guard
         self.auto_op_loaded_signal.connect(self._on_auto_op_loaded_signal)
 
@@ -83,11 +87,15 @@ class BattleAssistantInterface(AppRunInterface):
         outer_layout = QVBoxLayout(self)
         outer_layout.setContentsMargins(11, 11, 11, 11)
 
+        self.battle_pages = QStackedWidget()
+        outer_layout.addWidget(self.battle_pages, 1)
+        self.battle_page = QWidget()
+        self.battle_pages.addWidget(self.battle_page)
+
         # 内层左右分栏
-        content_hbox = QHBoxLayout()
+        content_hbox = QHBoxLayout(self.battle_page)
         content_hbox.setContentsMargins(0, 0, 0, 0)
         content_hbox.setSpacing(12)
-        outer_layout.addLayout(content_hbox, stretch=1)
 
         # ---- 左侧 ----
         left_content = self.get_content_widget()
@@ -180,6 +188,9 @@ class BattleAssistantInterface(AppRunInterface):
             icon=FluentIcon.GAME, title='战斗配置',
             content='全配队通用会自动为您的队伍匹配专属配队，遇到问题请反馈。',
         )
+        editor_button = PushButton(gt('Combo Editor'))
+        editor_button.clicked.connect(self._open_combo_editor)
+        self.config_opt.hBoxLayout.addWidget(editor_button, alignment=Qt.AlignmentFlag.AlignRight)
         self.config_del_btn = ToolButton(FluentIcon.DELETE)
         self.config_del_btn.clicked.connect(self._on_auto_battle_del_clicked)
         self.config_opt.hBoxLayout.addWidget(self.config_del_btn, alignment=Qt.AlignmentFlag.AlignRight)
@@ -271,6 +282,37 @@ class BattleAssistantInterface(AppRunInterface):
     # Auto battle config
     # ------------------------------------------------------------------
 
+    def _open_combo_editor(self) -> None:
+        if self.combo_editor is None:
+            self.combo_editor = ComboEditorPage(
+                lambda: self.ctx.battle_assistant_config.use_merged_file,
+                lambda: self.ctx.is_playcover_touch_ui,
+                self._select_editor_preset,
+            )
+            self.combo_editor.back.connect(self._close_combo_editor)
+            self.combo_editor.preset_selected.connect(self._close_combo_editor)
+            self.combo_editor.preset_saved.connect(self._refresh_saved_presets)
+            self.battle_pages.addWidget(self.combo_editor)
+            self.combo_editor.refresh_presets(str(self.config_opt.getValue() or ""))
+        else:
+            self.combo_editor.refresh_presets()
+        self.battle_pages.setCurrentWidget(self.combo_editor)
+        self.combo_editor.preset_choice.setFocus()
+
+    def _close_combo_editor(self) -> None:
+        self.battle_pages.setCurrentWidget(self.battle_page)
+
+    def _refresh_saved_presets(self, _name: str) -> None:
+        current = self.config_opt.getValue()
+        self._update_auto_battle_config_opts()
+        self.config_opt.setValue(current, emit_signal=False)
+
+    def _select_editor_preset(self, name: str, draft: Preset) -> None:
+        verify_selection(self.ctx, name, draft)
+        self.ctx.battle_assistant_config.auto_battle_config = name
+        self._refresh_saved_presets(name)
+        self.config_opt.setValue(name, emit_signal=False)
+
     def _update_auto_battle_config_opts(self) -> None:
         self.config_opt.set_options_by_list(get_auto_battle_op_config_list('auto_battle'))
 
@@ -338,6 +380,10 @@ class BattleAssistantInterface(AppRunInterface):
         AppRunInterface.on_interface_hidden(self)
         self.battle_state_display.set_update_display(False)
         self.task_display.set_update_display(False)
+
+    def _on_key_press(self, event: ContextEventItem) -> None:
+        if self.combo_editor is None or self.battle_pages.currentWidget() is not self.combo_editor:
+            super()._on_key_press(event)
 
     def _on_auto_op_loaded_event(self, event: ContextEventItem) -> None:
         self.auto_op_loaded_signal.emit()

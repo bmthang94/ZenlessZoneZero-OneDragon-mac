@@ -15,6 +15,7 @@ class TargetCheckWay(Enum):
     TEMPLATE_MATCH_MULTI = "template_match_multi"  # 同一裁剪区域上逐个模板匹配 命中一个即停
     OCR_RESULT_AS_NUMBER = "ocr_result_as_number"
     OCR_TEXT_CONTAINS = "ocr_text_contains"
+    OCR_EXACT_LABEL = "ocr_exact_label"
     OCR_TEXT_SIMILARITY = "ocr_text_similarity"  # 使用编辑距离计算相似度
     CONTOUR_LENGTH_AS_RATIO = "contour_length_as_ratio"  # 新增：轮廓长度比例
     MAP_CONTOUR_LENGTH_TO_PERCENT = "map_contour_length_to_percent"
@@ -85,56 +86,56 @@ DETECTION_TASKS: list[DetectionTask] = [
         state_definitions=[
             TargetStateDef(
                 "目标-异常-灼烧",
-                TargetCheckWay.OCR_TEXT_SIMILARITY,
-                {"expected_texts": ["灼烧"], "threshold": 0.5},
+                TargetCheckWay.OCR_EXACT_LABEL,
+                {"expected_texts": ["灼烧"]},
                 clear_on_miss=False,
             ),
             TargetStateDef(
                 "目标-异常-冻结",
-                TargetCheckWay.OCR_TEXT_SIMILARITY,
-                {"expected_texts": ["冻结"], "threshold": 0.5},
+                TargetCheckWay.OCR_EXACT_LABEL,
+                {"expected_texts": ["冻结"]},
                 clear_on_miss=False,
             ),
             TargetStateDef(
                 "目标-异常-霜灼",
-                TargetCheckWay.OCR_TEXT_SIMILARITY,
-                {"expected_texts": ["霜灼"], "threshold": 0.5},
+                TargetCheckWay.OCR_EXACT_LABEL,
+                {"expected_texts": ["霜灼"]},
                 clear_on_miss=False,
             ),
             TargetStateDef(
                 "目标-异常-感电",
-                TargetCheckWay.OCR_TEXT_SIMILARITY,
-                {"expected_texts": ["感电"], "threshold": 0.5},
+                TargetCheckWay.OCR_EXACT_LABEL,
+                {"expected_texts": ["感电"]},
                 clear_on_miss=False,
             ),
             TargetStateDef(
                 "目标-异常-碎冰",
-                TargetCheckWay.OCR_TEXT_SIMILARITY,
-                {"expected_texts": ["碎冰"], "threshold": 0.5},
+                TargetCheckWay.OCR_EXACT_LABEL,
+                {"expected_texts": ["碎冰"]},
                 clear_on_miss=False,
             ),
             TargetStateDef(
                 "目标-异常-侵蚀",
-                TargetCheckWay.OCR_TEXT_SIMILARITY,
-                {"expected_texts": ["侵蚀"], "threshold": 0.5},
+                TargetCheckWay.OCR_EXACT_LABEL,
+                {"expected_texts": ["侵蚀"]},
                 clear_on_miss=False,
             ),
             TargetStateDef(
                 "目标-异常-强击",
-                TargetCheckWay.OCR_TEXT_SIMILARITY,
-                {"expected_texts": ["强击"], "threshold": 0.5},
+                TargetCheckWay.OCR_EXACT_LABEL,
+                {"expected_texts": ["强击"]},
                 clear_on_miss=False,
             ),
             TargetStateDef(
                 "目标-异常-风蚀",
-                TargetCheckWay.OCR_TEXT_SIMILARITY,
-                {"expected_texts": ["风蚀", "风化"], "threshold": 0.5},
+                TargetCheckWay.OCR_EXACT_LABEL,
+                {"expected_texts": ["风蚀", "风化"]},
                 clear_on_miss=False,
             ),
             TargetStateDef(
                 "目标-异常-风化",
-                TargetCheckWay.OCR_TEXT_SIMILARITY,
-                {"expected_texts": ["风化", "风蚀"], "threshold": 0.5},
+                TargetCheckWay.OCR_EXACT_LABEL,
+                {"expected_texts": ["风化", "风蚀"]},
                 clear_on_miss=False,
             ),
         ],

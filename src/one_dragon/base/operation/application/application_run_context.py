@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import time
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from enum import StrEnum
-from typing import TYPE_CHECKING, TypeVar
+from functools import wraps
+from typing import TYPE_CHECKING, ParamSpec, TypeVar
 
 from one_dragon.base.operation.context_event_bus import ContextEventBus
 from one_dragon.base.operation.notify_pool import NotifyPool
@@ -63,6 +65,19 @@ class ApplicationRunContextStateEventEnum(StrEnum):
 
 CONFIG = TypeVar('CONFIG', bound="ApplicationConfig")
 RECORD = TypeVar('RECORD', bound="AppRunRecord")
+_P = ParamSpec('_P')
+_R = TypeVar('_R')
+
+
+def _serialize_transition(function: Callable[_P, _R]) -> Callable[_P, _R]:
+    @wraps(function)
+    def call(*args: _P.args, **kwargs: _P.kwargs) -> _R:
+        handoff = getattr(args[0], 'input_handoff', None)
+        if handoff is None:
+            return function(*args, **kwargs)
+        with handoff.transition_lock:
+            return function(*args, **kwargs)
+    return call
 
 class ApplicationRunContext:
     """应用运行上下文管理类。
@@ -365,6 +380,7 @@ class ApplicationRunContext:
             group_id=self.current_group_id if group_id is None else group_id,
         )
 
+    @_serialize_transition
     def _finish_running(
         self,
         result: ApplicationRunResult,
@@ -387,6 +403,7 @@ class ApplicationRunContext:
             )
         return result
 
+    @_serialize_transition
     def start_running(self) -> bool:
         """
         开始运行。
@@ -397,6 +414,10 @@ class ApplicationRunContext:
         Returns:
             bool: 是否成功开始运行
         """
+        handoff = getattr(self, 'input_handoff', None)
+        if handoff is not None and not handoff.owns_application():
+            log.error('Application input is unavailable in the local input session')
+            return False
         if not self.is_context_stop:
             log.error(gt('请先结束其他运行中的功能 再启动', model='log'))
             return False
@@ -415,6 +436,7 @@ class ApplicationRunContext:
             log.error(gt('运行前初始化失败', model='log'))
             return False
 
+    @_serialize_transition
     def stop_running(self) -> ApplicationRunResult:
         """
         停止运行。
@@ -425,6 +447,7 @@ class ApplicationRunContext:
         result = self._create_run_result(RunFinishReason.STOPPED)
         return self._finish_running(result)
 
+    @_serialize_transition
     def switch_context_pause_and_run(self):
         """
         切换暂停和运行状态。
@@ -476,6 +499,19 @@ class ApplicationRunContext:
         Returns:
             ApplicationRunResult: 应用运行结束结果。
         """
+        handoff = getattr(self, 'input_handoff', None)
+        if handoff is None:
+            return self._run_application(app_id, instance_idx, group_id, init_timeout)
+        with handoff.application():
+            result = self._run_application(app_id, instance_idx, group_id, init_timeout)
+            last_result = self.last_application_result
+            if last_result is not None and (last_result.status or '').startswith('执行异常:'):
+                handoff.fail('Application execution or cleanup failed')
+            return result
+
+    def _run_application(
+        self, app_id: str, instance_idx: int, group_id: str, init_timeout: int,
+    ) -> ApplicationRunResult:
         start_time = time.time()
         while not self.ctx.ready_for_application:
             now = time.time()

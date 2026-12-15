@@ -1,11 +1,17 @@
+from __future__ import annotations
+
 import math
 import sys
 import threading
 import time
+from collections import deque
+from typing import TYPE_CHECKING
+from weakref import ref
 
 import pyautogui
 from cv2.typing import MatLike
 
+from one_dragon.base.controller.macos_vhid import MouseClickTrace, observe_mouse_input
 from one_dragon.base.controller.pc_button.keyboard_mouse_controller import (
     KeyboardMouseController,
 )
@@ -14,7 +20,18 @@ from one_dragon.base.geometry.point import Point
 from one_dragon.utils import cv2_utils
 from zzz_od.config.game_config import GameConfig
 from zzz_od.const import game_const
+from zzz_od.controller.button_dispatch import (
+    ButtonDispatch,
+    check_dispatch,
+    check_release,
+    current_input_trace_id,
+    playcover_trace_enabled,
+    trace_playcover,
+)
 from zzz_od.screen_area.screen_normal_world import ScreenNormalWorldEnum
+
+if TYPE_CHECKING:
+    from one_dragon.base.geometry.rectangle import Rect
 
 
 class ZPcController(PcControllerBase):
@@ -66,9 +83,13 @@ class ZPcController(PcControllerBase):
         self._touch_move_actions: set[str] = set()
         self._touch_vec: Point = Point(0, 0)
         self._touch_owner: str | None = None
+        self._touch_dispatch: ButtonDispatch | None = None
+        self._traced_hold: tuple[int, float] | None = None
         self._touch_lock: threading.RLock = threading.RLock()
         self._touch_generation: int = 0
         self._touch_move_tokens: dict[str, object] = {}
+        self._special_capture_traces: deque[tuple[ref[MatLike], dict[str, object]]] = deque(maxlen=8)
+        self._combat_capture_viewports: deque[tuple[ref[MatLike], tuple[int, Rect]]] = deque(maxlen=8)
 
     def sync_game_config(self, game_config: GameConfig) -> None:
         """切换实例后同步控制器持有的账号级配置"""
@@ -87,16 +108,37 @@ class ZPcController(PcControllerBase):
         """
         rect = ScreenNormalWorldEnum.UID.value.rect
 
-        return cv2_utils.mark_area_as_color(
+        masked = cv2_utils.mark_area_as_color(
             screen,
             pos=[rect.x1, rect.y1, rect.width, rect.height],
             color=game_const.YOLO_DEFAULT_COLOR,
             new_image=True
         )
+        if sys.platform == 'darwin' and self.touch_ui_enabled:
+            captured_viewport = self.screenshot_controller.take_mac_capture_viewport()
+            if captured_viewport is not None:
+                self._combat_capture_viewports.append((ref(masked), captured_viewport))
+        if sys.platform == 'darwin' and playcover_trace_enabled():
+            capture = self.screenshot_controller.take_mac_capture_trace()
+            if capture is not None:
+                self._special_capture_traces.append((ref(masked), {
+                    **capture, 'configured_method': self.screenshot_method,
+                }))
+        return masked
+
+    def special_capture_trace(self, screen: MatLike) -> dict[str, object] | None:
+        """Associate backend metadata with the same UID-masked RGB frame."""
+        return next(
+            (details for frame, details in reversed(self._special_capture_traces.copy()) if frame() is screen),
+            None,
+        )
 
     def enable_keyboard(self):
         PcControllerBase.enable_keyboard(self)
         self.action_keys = self.game_config.get_action_keys()
+
+    def _before_hid_input(self) -> None:
+        check_dispatch()
 
     def btn_tap(self, key: str) -> None:
         """点按键:触屏模式下移动/交互键改走摇杆与屏幕按钮。"""
@@ -250,6 +292,7 @@ class ZPcController(PcControllerBase):
 
     def _action_btn(self, key: str, press: bool = False, press_time: float | None = None, release: bool = False) -> None:
         """通用按键动作：按下/释放/点按"""
+        check_dispatch()
         if press:
             self.btn_press(key, press_time)
         elif release:
@@ -265,6 +308,7 @@ class ZPcController(PcControllerBase):
             if release:
                 return None
             with self._touch_lock:
+                check_dispatch()
                 if self._touch_held:
                     return False
                 return self.click(
@@ -277,30 +321,79 @@ class ZPcController(PcControllerBase):
         return self._touch_btn_or_action_btn(
             'dodge', self.action_keys['dodge'], press, press_time, release)
 
-    def switch_next(self, press: bool = False, press_time: float | None = None, release: bool = False) -> None:
-        """切换角色-下一个"""
-        self._touch_btn_or_action_btn(
+    def switch_next(self, press: bool = False, press_time: float | None = None, release: bool = False) -> bool | None:
+        """Return the touch click result, or None for keyboard input or release."""
+        return self._touch_btn_or_action_btn(
             'switch_next', self.action_keys['switch_next'], press, press_time, release)
 
     def switch_prev(self, press: bool = False, press_time: float | None = None, release: bool = False) -> None:
         """切换角色-上一个"""
         self._action_btn(self.action_keys['switch_prev'], press, press_time, release)
 
+    def combat_prompt_viewport(self, screen: MatLike | None = None) -> tuple[int, int, Rect] | None:
+        if not self.touch_ui_enabled or sys.platform != 'darwin':
+            return None
+        if not self.game_win.is_win_active:
+            return None
+        window = self.game_win.get_win()
+        bounds = self.game_win.win_rect
+        if window is None or bounds is None:
+            return None
+        if screen is not None and not any(
+            frame() is screen and viewport == (window.window_id, bounds)
+            for frame, viewport in self._combat_capture_viewports.copy()
+        ):
+            return None
+        return window.window_id, window.owner_pid, bounds
+
+    def click_combat_prompt(self, point: Point) -> bool:
+        """Click a timed mobile prompt only if its prepared cursor stays in place."""
+        with self._touch_lock:
+            check_dispatch()
+            if not self.touch_ui_enabled or self._touch_held:
+                return False
+            return self._foreground_click(point, press_time=0.1, verify_cursor=True)
+
     def switch_backup(self, press: bool = False, press_time: float | None = None, release: bool = False) -> None:
         """切换后援"""
         self._action_btn(self.action_keys['switch_backup'], press, press_time, release)
 
     def _touch_attack(self, owner: str, pos: Point, press: bool,
-                      press_time: float | None, release: bool) -> None:
-        """按住或释放指定攻击，忽略其他动作占用的触点。"""
+                      press_time: float | None, release: bool) -> bool | None:
+        """Return False when the attack press was rejected before taking hold."""
         with self._touch_lock:
+            dispatch = check_dispatch()
             if press:
-                if self._touch_held or not self.touch_down(pos):
-                    return
+                trace_id = dispatch.trace_id if dispatch is not None else None
+                if self._touch_held:
+                    # Legacy hold groups repeat Down before their shared Release.
+                    if self._touch_owner == owner and press_time is None:
+                        return
+                    if trace_id is not None:
+                        trace_playcover('press_result', input_id=trace_id, outcome='touch_busy')
+                    return False
+                with observe_mouse_input(check_dispatch) as submission:
+                    pressed = self.touch_down(pos)
+                if trace_id is not None:
+                    returned_at = time.time()
+                    trace_playcover(
+                        'press_result', input_id=trace_id, pressed=pressed,
+                        submitted_at=submission.submitted_at, returned_at=returned_at,
+                    )
+                    if pressed:
+                        self._traced_hold = (trace_id, submission.submitted_at or returned_at)
+                if not pressed:
+                    if submission.unconfirmed_press_mouse is not None:
+                        # A missing acknowledgement can leave the mouse held.
+                        submission.unconfirmed_press_mouse.release('left')
+                        raise RuntimeError('Mouse press was not acknowledged')
+                    return False
                 self._touch_owner = owner
+                self._touch_dispatch = dispatch
                 self._touch_generation += 1
                 generation = self._touch_generation
             elif release:
+                check_release(self._touch_dispatch)
                 if self._touch_owner == owner:
                     self._touch_owner = None
                     self.touch_up()
@@ -321,26 +414,73 @@ class ZPcController(PcControllerBase):
     def touch_up(self) -> None:
         """抬起触点并清除对应动作状态。"""
         with self._touch_lock:
+            traced_hold, self._traced_hold = self._traced_hold, None
             self._touch_owner = None
             self._touch_move_actions.clear()
             self._touch_move_tokens.clear()
             self._touch_vec = Point(0, 0)
             self._touch_generation += 1
-            PcControllerBase.touch_up(self)
+            release_at = time.time() if traced_hold is not None else 0.0
+            try:
+                PcControllerBase.touch_up(self)
+            except Exception as exc:
+                if traced_hold is not None:
+                    trace_playcover(
+                        'release_result', input_id=traced_hold[0], outcome='failed',
+                        requested_at=release_at, error=type(exc).__name__,
+                    )
+                raise
+            else:
+                if traced_hold is not None:
+                    returned_at = time.time()
+                    trace_playcover(
+                        'release_result', input_id=traced_hold[0], outcome='returned',
+                        requested_at=release_at, returned_at=returned_at,
+                        held_seconds=round(release_at - traced_hold[1], 3),
+                    )
+            finally:
+                self._touch_dispatch = None
 
-    def normal_attack(self, press: bool = False, press_time: float | None = None, release: bool = False) -> None:
+    def _on_touch_release_error(self, error: Exception) -> None:
+        if self._touch_dispatch is not None:
+            # Retire the local hold without retrying an unknown device state.
+            self._touch_dispatch.release_error = error
+            raise error
+
+    def normal_attack(self, press: bool = False, press_time: float | None = None, release: bool = False) -> bool | None:
         """普通攻击"""
         if self.touch_ui_enabled:
-            self._touch_attack('normal_attack', self.TOUCH_NORMAL_ATTACK, press, press_time, release)
-            return
+            return self._touch_attack('normal_attack', self.TOUCH_NORMAL_ATTACK, press, press_time, release)
         self._action_btn(self.action_keys['normal_attack'], press, press_time, release)
 
-    def special_attack(self, press: bool = False, press_time: float | None = None, release: bool = False) -> None:
+    def special_attack(self, press: bool = False, press_time: float | None = None, release: bool = False) -> bool | None:
         """特殊攻击"""
         if self.touch_ui_enabled:
-            self._touch_attack('special_attack', self.TOUCH_BUTTON_POS['special_attack'], press, press_time, release)
-            return
+            point = self.TOUCH_BUTTON_POS['special_attack']
+            if not press and not release:
+                return self._touch_special_tap(point)
+            return self._touch_attack('special_attack', point, press, press_time, release)
         self._action_btn(self.action_keys['special_attack'], press, press_time, release)
+
+    def _touch_special_tap(self, point: Point) -> bool:
+        input_id = current_input_trace_id()
+        click_trace = MouseClickTrace() if input_id is not None else None
+        try:
+            with self._touch_lock:
+                check_dispatch()
+                if self._touch_held:
+                    return False
+                if click_trace is None:
+                    return self.click(point, press_time=0.1, pc_alt=False)
+                with observe_mouse_input(check_dispatch, click_trace=click_trace):
+                    return self.click(point, press_time=0.1, pc_alt=False)
+        finally:
+            if click_trace is not None:
+                trace_playcover(
+                    'special_tap_result', input_id=input_id, outcome=click_trace.outcome,
+                    write_attempted_at=click_trace.write_attempted_at, written_at=click_trace.written_at,
+                    reply_at=click_trace.reply_at, returned_at=time.time(),
+                )
 
     def ultimate(self, press: bool = False, press_time: float | None = None, release: bool = False) -> None:
         """终结技"""

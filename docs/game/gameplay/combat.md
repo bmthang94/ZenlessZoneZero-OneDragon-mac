@@ -60,6 +60,8 @@ last_updated: 2026-07-31
 
 来源:[游侠 · 维琳娜技能介绍](https://m.ali213.net/news/gl2606/1783305.html)、[4399 · 蕾米埃尔全面解析](https://www.4399.com/pcgame/topic/53681368.html)、[NGA · 蕾米埃尔绑定维琳娜讨论](https://bbs.nga.cn/read.php?tid=47024817)。
 
+For Remielle, Phoenix, and Velina resource gauges, charged attacks, and switching mechanics, see [the team mechanics](../mechanics/remielle_phoenix_velina.md).
+
 ## 职业系统
 
 每个代理人有**职业**(`AgentTypeEnum`),决定战斗定位:

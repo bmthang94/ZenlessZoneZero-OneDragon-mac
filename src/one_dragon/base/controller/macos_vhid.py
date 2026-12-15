@@ -1,10 +1,127 @@
 from __future__ import annotations
 
+import os
 import selectors
 import subprocess
 import threading
+import time
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager, suppress
+from contextvars import ContextVar
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Literal
+from time import monotonic
+from typing import Literal, TextIO
+
+
+@dataclass
+class MouseCursorTrace:
+    """Collect timed prompt observations for logging after the HID lock is released."""
+
+    started_at: float = field(default_factory=lambda: time.time())
+    started: float = field(default_factory=lambda: monotonic())
+    stage: str | None = None
+    elapsed_ms: dict[str, float] = field(default_factory=dict)
+    positions: dict[str, tuple[float, float] | None] = field(default_factory=dict)
+    expected: tuple[int, int] | None = None
+    reason: str | None = None
+
+    def mark(self, stage: str) -> None:
+        self.stage = stage
+        self.elapsed_ms[stage] = round((monotonic() - self.started) * 1000, 3)
+
+    def record_position(self, stage: str, point: tuple[float, float] | None) -> None:
+        self.mark(stage)
+        self.positions[stage] = point
+
+    def fields(self) -> dict[str, object]:
+        return {
+            'started_at': self.started_at, 'stage': self.stage,
+            'elapsed_ms': self.elapsed_ms, 'units': 'desktop_points',
+            'expected': self.expected, 'observed': self.positions, 'reason': self.reason,
+        }
+
+
+@dataclass
+class MouseClickTrace:
+    """Record the click command itself, independently of pointer movement."""
+
+    outcome: str = 'prewrite_rejected'
+    write_attempted_at: float | None = None
+    written_at: float | None = None
+    reply_at: float | None = None
+
+
+@dataclass
+class MouseSubmission:
+    """One synchronous input, scoped to the caller even when the device is shared."""
+
+    check: Callable[[], object]
+    submitted_at: float | None = None
+    prepare: Callable[[], None] | None = None
+    unconfirmed_press_mouse: MacVirtualHIDMouse | None = None
+    cursor_trace: MouseCursorTrace | None = None
+    click_trace: MouseClickTrace | None = None
+
+
+_submission: ContextVar[MouseSubmission | None] = ContextVar('mouse_submission', default=None)
+
+
+@contextmanager
+def observe_mouse_input(
+    check: Callable[[], object], *, prepare: Callable[[], None] | None = None,
+    cursor_trace: MouseCursorTrace | None = None,
+    click_trace: MouseClickTrace | None = None,
+) -> Iterator[MouseSubmission]:
+    submission = MouseSubmission(check, prepare=prepare, cursor_trace=cursor_trace, click_trace=click_trace)
+    token = _submission.set(submission)
+    try:
+        yield submission
+    finally:
+        _submission.reset(token)
+
+
+def current_mouse_cursor_trace() -> MouseCursorTrace | None:
+    submission = _submission.get()
+    return submission.cursor_trace if submission is not None else None
+
+
+def read_mac_cursor_position() -> tuple[float, float] | None:
+    """Read raw desktop points in the same Quartz space as the absolute move."""
+    import Quartz
+
+    event = Quartz.CGEventCreate(None)
+    if event is None:
+        return None
+    location = Quartz.CGEventGetLocation(event)
+    return float(location.x), float(location.y)
+
+
+@contextmanager
+def mouse_click_boundary(verify_destination: Callable[[], None] | None = None) -> Iterator[None]:
+    """Use the call time only if a successful backend has no separate write queue."""
+    submission = _submission.get()
+    if submission is None:
+        if verify_destination is not None:
+            verify_destination()
+        yield
+        return
+    submission.submitted_at = None
+    started = time.time()
+    original_check = submission.check
+    if verify_destination is not None:
+        def check() -> None:
+            verify_destination()
+            original_check()
+
+        submission.check = check
+    try:
+        yield
+    finally:
+        submission.check = original_check
+    if submission.submitted_at is None:
+        submission.submitted_at = started
+
 
 # 修饰键走 HID 报告里的 modifier 位，不能当成普通按键 usage。
 _MODIFIER_BITS: dict[str, int] = {
@@ -100,8 +217,9 @@ def resolve_macos_hid_key(key: str) -> tuple[Literal['key', 'mod'], int]:
 class MacVirtualHIDMouse:
     """通过 Karabiner 虚拟 HID 发送鼠标和键盘输入。"""
 
-    READY_TIMEOUT: float = 10
+    READY_TIMEOUT: float = 12
     RESPONSE_TIMEOUT: float = 10
+    CLOSE_TIMEOUT: float = 5
 
     def __init__(self) -> None:
         project_dir = Path(__file__).resolve().parents[4]
@@ -118,11 +236,13 @@ class MacVirtualHIDMouse:
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
-            bufsize=1,
+            # EOF must never flush any buffered part of a failed command.
+            bufsize=0,
             encoding='utf-8',
             errors='replace',
         )
         self._lock = threading.Lock()
+        self._pipe_retired: bool = False
         try:
             response = self._read_line(self.READY_TIMEOUT)
             if response != 'READY':
@@ -134,12 +254,17 @@ class MacVirtualHIDMouse:
                 raise RuntimeError(response.removeprefix('ERROR ').strip() or
                                    '虚拟鼠标设备未就绪')
         except Exception:
-            self.close()
+            with suppress(OSError, RuntimeError, TimeoutError):
+                self.close()
             raise
 
+    def require_input_ready(self) -> None:
+        """Check both devices without sending input or activating a window."""
+        self._send_raw_command('ready', 'Virtual HID devices are not ready')
+
     def is_running(self) -> bool:
-        """判断客户端进程是否仍在运行。"""
-        return self._process.poll() is None
+        """Return whether this helper can still accept commands."""
+        return not self._pipe_retired and self._process.poll() is None
 
     def click(self, press_time: float = 0.1, button: str = 'left') -> None:
         """发送一次鼠标点击。"""
@@ -182,8 +307,13 @@ class MacVirtualHIDMouse:
 
     def nudge_cursor(self) -> None:
         """在当前光标位置发送微小 HID 相对位移并归位，使 PlayCover 同步当前光标位置。"""
+        trace = current_mouse_cursor_trace()
         self.move_relative(-1, 0)
+        if trace is not None:
+            trace.mark('nudge_left_ack')
         self.move_relative(1, 0)
+        if trace is not None:
+            trace.mark('nudge_right_ack')
 
     def key_down(self, usage: int) -> None:
         """按住一个普通键。usage 是 HID 键盘用法，不是修饰键位。"""
@@ -191,7 +321,7 @@ class MacVirtualHIDMouse:
 
     def key_up(self, usage: int) -> None:
         """松开一个普通键。"""
-        self._send_keyboard_command(f'key up {usage}', 0)
+        self._send_keyboard_command(f'key up {usage}', 0, release=True)
 
     def key_tap(self, usage: int, press_time: float) -> None:
         """点按一个普通键。"""
@@ -204,84 +334,202 @@ class MacVirtualHIDMouse:
 
     def modifier_up(self, bit: int) -> None:
         """松开修饰键。"""
-        self._send_keyboard_command(f'mod up {bit}', 0)
+        self._send_keyboard_command(f'mod up {bit}', 0, release=True)
 
     def modifier_tap(self, bit: int, press_time: float) -> None:
         """点按修饰键。"""
         duration_ms = min(60000, max(1, round(press_time * 1000)))
         self._send_keyboard_command(f'mod tap {bit} {duration_ms}', duration_ms)
 
-    def _send_keyboard_command(self, line: str, duration_ms: int) -> None:
+    def _send_keyboard_command(self, line: str, duration_ms: int, *, release: bool = False) -> None:
         timeout = max(self.RESPONSE_TIMEOUT, duration_ms / 1000 + 5)
-        self._send_raw_command(line, '虚拟 HID 键盘操作失败', timeout)
+        self._send_raw_command(line, '虚拟 HID 键盘操作失败', timeout, release=release)
 
-    def _send_raw_command(self, line: str, error_msg: str, timeout: float | None = None) -> None:
+    def _send_raw_command(
+        self, line: str, error_msg: str, timeout: float | None = None, *, release: bool = False,
+    ) -> None:
         with self._lock:
-            if self._process.poll() is not None:
-                raise RuntimeError('虚拟 HID 点击客户端已退出')
-            if self._process.stdin is None:
-                raise RuntimeError('虚拟 HID 点击客户端输入通道不可用')
-            self._process.stdin.write(f'{line}\n')
-            self._process.stdin.flush()
-            response = self._read_line(self.RESPONSE_TIMEOUT if timeout is None else timeout)
+            stdin = self._command_pipe_locked(release=release)
+            if stdin is None:
+                return
+            response = self._exchange_locked(stdin, line, self.RESPONSE_TIMEOUT if timeout is None else timeout)
             if response != 'OK':
                 raise RuntimeError(response.removeprefix('ERROR ').strip() or error_msg)
+
+    def _command_pipe_locked(self, *, release: bool) -> TextIO | None:
+        if self._pipe_retired:
+            if release:
+                # EOF releases all inputs on the original device.
+                self._finish_retired_locked()
+                return None
+            raise RuntimeError('The virtual HID command pipe is retired')
+        if self._process.poll() is not None:
+            raise RuntimeError('虚拟 HID 点击客户端已退出')
+        if self._process.stdin is None:
+            raise RuntimeError('虚拟 HID 点击客户端输入通道不可用')
+        return self._process.stdin
+
+    def _exchange_locked(
+        self, stdin: TextIO, line: str, timeout: float, click_trace: MouseClickTrace | None = None,
+    ) -> str:
+        try:
+            command = f'{line}\n'
+            if stdin.write(command) != len(command):
+                raise OSError('Incomplete write to the virtual HID helper')
+            stdin.flush()
+            if click_trace is not None:
+                click_trace.written_at = time.time()
+                click_trace.outcome = 'ack_unavailable'
+            try:
+                response = self._read_line(timeout)
+            except TimeoutError:
+                if click_trace is not None:
+                    click_trace.outcome = 'ack_timeout'
+                raise
+            if click_trace is not None:
+                click_trace.reply_at = time.time()
+            if response == 'OK':
+                if click_trace is not None:
+                    click_trace.outcome = 'acknowledged'
+            elif response.startswith('ERROR '):
+                if click_trace is not None:
+                    click_trace.outcome = 'helper_error'
+            else:
+                if click_trace is not None:
+                    click_trace.outcome = 'unexpected_reply'
+                raise RuntimeError('Unexpected virtual HID helper reply')
+            return response
+        except Exception:
+            # The reply stream has no command IDs. Close only the write end so
+            # a late reply can finish and the helper can release on stdin EOF.
+            self._pipe_retired = True
+            stdin.close()
+            raise
 
     def _send_command(self, command: str, button: str, duration_ms: int) -> None:
         button_id = {'left': 1, 'right': 2, 'middle': 3}.get(button)
         if button_id is None:
             raise ValueError(f'不支持的 macOS 虚拟鼠标按键：{button}')
 
+        submission = _submission.get() if command in ('click', 'press') else None
+        trace = submission.cursor_trace if submission is not None else None
+        click_trace = submission.click_trace if submission is not None and command == 'click' else None
+        if trace is not None:
+            trace.mark('waiting_for_hid')
         with self._lock:
-            if self._process.poll() is not None:
-                raise RuntimeError('虚拟 HID 点击客户端已退出')
-            if self._process.stdin is None:
-                raise RuntimeError('虚拟 HID 点击客户端输入通道不可用')
-            self._process.stdin.write(
-                f'{command} {button_id} {duration_ms}\n'
-            )
-            self._process.stdin.flush()
+            if trace is not None:
+                trace.mark('hid_locked')
+            stdin = self._command_pipe_locked(release=command == 'release')
+            if stdin is None:
+                return
+            if submission is not None:
+                # Preparation and lock contention can both outlast the action.
+                submission.submitted_at = None
+                if submission.prepare is not None:
+                    submission.prepare()
+                submission.check()
+                submitted_at = time.time()
+                submission.unconfirmed_press_mouse = self if command == 'press' else None
+            if trace is not None:
+                trace.mark('write_attempt')
+            if click_trace is not None:
+                click_trace.outcome = 'write_failed'
+                click_trace.write_attempted_at = submitted_at
             timeout = max(self.RESPONSE_TIMEOUT, duration_ms / 1000 + 5)
-            response = self._read_line(timeout)
+            response = self._exchange_locked(stdin, f'{command} {button_id} {duration_ms}', timeout, click_trace)
+            if submission is not None:
+                submission.unconfirmed_press_mouse = None
             if response != 'OK':
                 raise RuntimeError(response.removeprefix('ERROR ').strip() or
                                    '虚拟 HID 鼠标操作失败')
+            if submission is not None:
+                submission.submitted_at = submitted_at
+            if trace is not None:
+                trace.mark('click_ack')
 
     def close(self) -> None:
-        """释放鼠标按键并关闭客户端进程。"""
+        """Check service closure for this peer and successful process exit.
+
+        CLOSED does not confirm reset success or independently observe input.
+        """
         process = getattr(self, '_process', None)
         if process is None:
             return
         with self._lock:
-            if process.poll() is not None:
+            if getattr(self, '_closed', False):
                 return
-
-            if process.stdin is not None:
-                try:
-                    process.stdin.write('quit\n')
-                    process.stdin.flush()
-                except BrokenPipeError:
-                    pass
-
+            if self._pipe_retired:
+                self._finish_retired_locked()
+                return
+            if process.poll() is not None:
+                raise RuntimeError(f'Virtual HID helper exited before closure ({process.poll()})')
+            if process.stdin is None:
+                raise RuntimeError('Virtual HID helper input is unavailable')
             try:
-                process.wait(timeout=2)
-            except subprocess.TimeoutExpired:
-                process.terminate()
-                process.wait(timeout=2)
+                if process.stdin.write('quit\n') != 5:
+                    raise OSError('Incomplete virtual HID quit command')
+                process.stdin.flush()
+                self._finish_close_locked(allow_late_reply=False)
+            except BaseException:
+                self._pipe_retired = True
+                process.stdin.close()
+                raise
+
+    def _finish_retired_locked(self) -> None:
+        """Drain an uncertain command reply before checking peer closure."""
+        process = self._process
+        if process.stdin is not None:
+            process.stdin.close()
+        if getattr(self, '_protocol_corrupt', False):
+            raise RuntimeError('Virtual HID shutdown cannot be confirmed after a partial reply')
+        self._finish_close_locked(allow_late_reply=True)
+
+    def _finish_close_locked(self, *, allow_late_reply: bool) -> None:
+        process = self._process
+        deadline = monotonic() + self.CLOSE_TIMEOUT
+        if not getattr(self, '_close_acknowledged', False):
+            reply = self._read_line(max(0, deadline - monotonic()))
+            if allow_late_reply and (reply == 'OK' or reply.startswith('ERROR ')):
+                reply = self._read_line(max(0, deadline - monotonic()))
+            if reply != 'CLOSED':
+                self._protocol_corrupt = True
+                raise RuntimeError(f'Virtual HID helper closure was not confirmed: {reply}')
+            self._close_acknowledged = True
+        try:
+            return_code = process.wait(timeout=max(0, deadline - monotonic()))
+        except subprocess.TimeoutExpired as exc:
+            raise TimeoutError('Virtual HID helper did not exit after closure') from exc
+        if return_code != 0:
+            raise RuntimeError(f'Virtual HID helper exited without clean shutdown ({return_code})')
+        self._closed = True
+        if process.stdin is not None:
+            process.stdin.close()
+        if process.stdout is not None:
+            process.stdout.close()
 
     def _read_line(self, timeout: float) -> str:
-        if self._process.stdout is None:
+        stdout = self._process.stdout
+        if stdout is None:
             raise RuntimeError('虚拟 HID 点击客户端输出通道不可用')
 
+        deadline = monotonic() + timeout
+        line = bytearray()
         with selectors.DefaultSelector() as selector:
-            selector.register(self._process.stdout, selectors.EVENT_READ)
-            if not selector.select(timeout):
-                raise TimeoutError('等待虚拟 HID 点击客户端响应超时')
-            response = self._process.stdout.readline()
-
-        if not response:
-            return_code = self._process.poll()
-            raise RuntimeError(
-                f'虚拟 HID 点击客户端意外退出，退出码：{return_code}'
-            )
-        return response.strip()
+            selector.register(stdout, selectors.EVENT_READ)
+            while True:
+                remaining = deadline - monotonic()
+                if remaining <= 0 or not selector.select(remaining):
+                    if line:
+                        self._protocol_corrupt = True
+                    raise TimeoutError('等待虚拟 HID 点击客户端响应超时')
+                chunk = os.read(stdout.fileno(), 1)
+                if not chunk:
+                    if line:
+                        self._protocol_corrupt = True
+                    raise RuntimeError(f'虚拟 HID 点击客户端意外退出，退出码：{self._process.poll()}')
+                line.extend(chunk)
+                if b'\n' in chunk:
+                    reply, _, trailing = line.partition(b'\n')
+                    if trailing:
+                        raise RuntimeError('Unexpected data after a virtual HID helper reply')
+                    return reply.decode('utf-8', errors='replace').strip()

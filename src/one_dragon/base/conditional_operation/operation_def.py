@@ -34,13 +34,13 @@ class OperationDef:
         self.state_value_add: int | None = data.get("add")  # 设置的状态值偏移量 state_value存在时不生效
 
         # TODO 调试代码 后续删除
-        for k in data.keys():
+        for k in data:
             if k not in [
                 "op_name", "data", "operation_template",
                 "pre_delay", "post_delay",
                 "way", "press", "repeat",
                 "seconds",
                 "state", "state_list", "seconds", "seconds_add", "value", "add",
-                "agent_name"
+                "agent_name", "prompt_agent", "after_chain_target"
             ]:
                 raise ValueError(f"未知字段 {k}")
