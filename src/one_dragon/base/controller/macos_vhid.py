@@ -6,12 +6,26 @@ import subprocess
 import threading
 import time
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager, nullcontext, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
 from time import monotonic
 from typing import Literal, TextIO
+
+from one_dragon.base.operation.run_input_admission import (
+    RunInputAdmission,
+    RunInputHold,
+    RunInputNativeRejected,
+    RunInputRejected,
+    RunInputRevoked,
+    RunInputToken,
+    mark_bound_device_uncertain,
+    reject_unmanaged_run_release,
+    require_run_input,
+    reserve_managed_release,
+    reserve_run_input,
+)
 
 
 @dataclass
@@ -258,6 +272,43 @@ class MacVirtualHIDMouse:
                 self.close()
             raise
 
+    def enroll_run_input(self, owner: RunInputAdmission, token: RunInputToken, *, blocking: bool = True) -> None:
+        """Bind this concrete helper to one run; no helper is created here."""
+        if not self._lock.acquire(blocking=blocking):
+            raise RunInputRejected('The helper is busy')
+        try:
+            existing = getattr(self, '_run_input_binding', None)
+            if existing is not None and (existing[0] is not owner or existing[1] is not token):
+                raise RunInputRejected('The helper already belongs to another input run')
+            if not owner.enroll_device(token, self):
+                raise RunInputRejected('Cannot enroll a closed or superseded run')
+            self._run_input_binding = (owner, token)
+        finally:
+            self._lock.release()
+
+    def retire_run_input(self, owner: RunInputAdmission, token: RunInputToken) -> None:
+        with self._lock:
+            existing = getattr(self, '_run_input_binding', None)
+            if (existing is None or existing[0] is not owner or existing[1] is not token
+                    or not owner.retire_device(token, self)):
+                raise RunInputRejected('The helper run is not ready for retirement')
+            self._run_input_binding = None
+            self._run_input_holds = {}
+
+    def cancel_run_input(self, owner: RunInputAdmission, token: RunInputToken) -> None:
+        with self._lock:
+            existing = getattr(self, '_run_input_binding', None)
+            if (existing is None or existing[0] is not owner or existing[1] is not token
+                    or not owner.cancel_device(token, self)):
+                raise RunInputRejected('The pending helper ownership does not match')
+            self._run_input_binding = None
+
+    def capture_run_hold(self, resource: str, *, action: object | None = None) -> RunInputHold | None:
+        with self._lock:
+            hold = getattr(self, '_run_input_holds', {}).get(resource)
+            return (hold if hold is not None and hold._owner.owns_hold(hold)
+                    and (action is None or hold._action is action) else None)
+
     def require_input_ready(self) -> None:
         """Check both devices without sending input or activating a window."""
         self._send_raw_command('ready', 'Virtual HID devices are not ready')
@@ -349,12 +400,57 @@ class MacVirtualHIDMouse:
         self, line: str, error_msg: str, timeout: float | None = None, *, release: bool = False,
     ) -> None:
         with self._lock:
-            stdin = self._command_pipe_locked(release=release)
-            if stdin is None:
-                return
-            response = self._exchange_locked(stdin, line, self.RESPONSE_TIMEOUT if timeout is None else timeout)
-            if response != 'OK':
-                raise RuntimeError(response.removeprefix('ERROR ').strip() or error_msg)
+            managed = getattr(self, '_run_input_binding', None)
+            parts = line.split()
+            if managed is None and release:
+                reject_unmanaged_run_release()
+            resource = f'{parts[0]}:{parts[2]}' if len(parts) == 3 and parts[0] in ('key', 'mod') else None
+            if managed is not None and not release:
+                require_run_input(*managed)
+            if managed is not None and release:
+                if resource is None or parts[1] != 'up':
+                    raise RunInputRejected('Unsupported managed release')
+                release_scope = reserve_managed_release(*managed, self, resource)
+            else:
+                release_scope = nullcontext(True)
+            with release_scope as should_send:
+                if not should_send:
+                    return
+                try:
+                    stdin = self._command_pipe_locked(release=release)
+                except BaseException:
+                    mark_bound_device_uncertain()
+                    raise
+                if stdin is None:
+                    if managed is not None and release:
+                        raise RuntimeError('Managed release was not acknowledged')
+                    return
+                with nullcontext() if release else reserve_run_input(device_uncertain_on_error=True) as lease:
+                    holding = managed is not None and resource is not None and parts[1] == 'down'
+                    hold = managed[0].begin_hold(lease, self, resource) if holding and lease is not None else None
+                    if holding and hold is None:
+                        if not managed[0].is_open(managed[1]):
+                            raise RunInputRevoked('The input run is no longer open')
+                        raise RunInputRejected('The managed key is already held or unavailable')
+                    if hold is not None:
+                        if not hasattr(self, '_run_input_holds'):
+                            self._run_input_holds: dict[str, RunInputHold] = {}
+                        self._run_input_holds[resource] = hold
+                    try:
+                        response = self._exchange_locked(stdin, line, self.RESPONSE_TIMEOUT if timeout is None else timeout)
+                        if response != 'OK':
+                            raise RunInputNativeRejected(response.removeprefix('ERROR ').strip() or error_msg)
+                    except RunInputNativeRejected:
+                        if hold is not None:
+                            managed[0].reject_hold(hold)
+                        raise
+                    except BaseException:
+                        if hold is not None:
+                            managed[0].finish_hold(hold, confirmed=False)
+                        raise
+                    else:
+                        if hold is not None:
+                            managed[0].finish_hold(hold, confirmed=True)
 
     def _command_pipe_locked(self, *, release: bool) -> TextIO | None:
         if self._pipe_retired:
@@ -419,33 +515,75 @@ class MacVirtualHIDMouse:
         with self._lock:
             if trace is not None:
                 trace.mark('hid_locked')
-            stdin = self._command_pipe_locked(release=command == 'release')
-            if stdin is None:
-                return
-            if submission is not None:
-                # Preparation and lock contention can both outlast the action.
-                submission.submitted_at = None
-                if submission.prepare is not None:
-                    submission.prepare()
-                submission.check()
-                submitted_at = time.time()
-                submission.unconfirmed_press_mouse = self if command == 'press' else None
-            if trace is not None:
-                trace.mark('write_attempt')
-            if click_trace is not None:
-                click_trace.outcome = 'write_failed'
-                click_trace.write_attempted_at = submitted_at
-            timeout = max(self.RESPONSE_TIMEOUT, duration_ms / 1000 + 5)
-            response = self._exchange_locked(stdin, f'{command} {button_id} {duration_ms}', timeout, click_trace)
-            if submission is not None:
-                submission.unconfirmed_press_mouse = None
-            if response != 'OK':
-                raise RuntimeError(response.removeprefix('ERROR ').strip() or
-                                   '虚拟 HID 鼠标操作失败')
-            if submission is not None:
-                submission.submitted_at = submitted_at
-            if trace is not None:
-                trace.mark('click_ack')
+            managed = getattr(self, '_run_input_binding', None)
+            resource = f'mouse:{button_id}'
+            if managed is None and command == 'release':
+                reject_unmanaged_run_release()
+            if managed is not None and command != 'release':
+                require_run_input(*managed)
+            if managed is not None and command == 'release':
+                release_scope = reserve_managed_release(*managed, self, resource)
+            else:
+                release_scope = nullcontext(True)
+            with release_scope as should_send:
+                if not should_send:
+                    return
+                try:
+                    stdin = self._command_pipe_locked(release=command == 'release')
+                except BaseException:
+                    mark_bound_device_uncertain()
+                    raise
+                if stdin is None:
+                    if managed is not None and command == 'release':
+                        raise RuntimeError('Managed release was not acknowledged')
+                    return
+                if submission is not None:
+                    submission.submitted_at = None
+                    if submission.prepare is not None:
+                        submission.prepare()
+                    submission.check()
+                    submitted_at = time.time()
+                    submission.unconfirmed_press_mouse = self if command == 'press' else None
+                with nullcontext() if command == 'release' else reserve_run_input(device_uncertain_on_error=True) as lease:
+                    holding = managed is not None and command == 'press'
+                    hold = managed[0].begin_hold(lease, self, resource) if holding and lease is not None else None
+                    if holding and hold is None:
+                        if not managed[0].is_open(managed[1]):
+                            raise RunInputRevoked('The input run is no longer open')
+                        raise RunInputRejected('The managed mouse button is already held or unavailable')
+                    if hold is not None:
+                        if not hasattr(self, '_run_input_holds'):
+                            self._run_input_holds: dict[str, RunInputHold] = {}
+                        self._run_input_holds[resource] = hold
+                    try:
+                        if trace is not None:
+                            trace.mark('write_attempt')
+                        if click_trace is not None:
+                            click_trace.outcome = 'write_failed'
+                            click_trace.write_attempted_at = submitted_at
+                        timeout = max(self.RESPONSE_TIMEOUT, duration_ms / 1000 + 5)
+                        response = self._exchange_locked(stdin, f'{command} {button_id} {duration_ms}', timeout, click_trace)
+                        if submission is not None:
+                            submission.unconfirmed_press_mouse = None
+                        if response != 'OK':
+                            raise RunInputNativeRejected(response.removeprefix('ERROR ').strip() or
+                                                       '虚拟 HID 鼠标操作失败')
+                    except RunInputNativeRejected:
+                        if hold is not None:
+                            managed[0].reject_hold(hold)
+                        raise
+                    except BaseException:
+                        if hold is not None:
+                            managed[0].finish_hold(hold, confirmed=False)
+                        raise
+                    else:
+                        if hold is not None:
+                            managed[0].finish_hold(hold, confirmed=True)
+                    if submission is not None:
+                        submission.unconfirmed_press_mouse = None
+                        submission.submitted_at = submitted_at
+                    if trace is not None:
+                        trace.mark('click_ack')
 
     def close(self) -> None:
         """Check service closure for this peer and successful process exit.

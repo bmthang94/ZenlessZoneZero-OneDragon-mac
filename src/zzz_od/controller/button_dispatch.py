@@ -10,10 +10,14 @@ from threading import Event
 from typing import TYPE_CHECKING
 
 from one_dragon.base.controller.macos_vhid import observe_mouse_input
+from one_dragon.base.operation.run_input_admission import bind_run_action
 from one_dragon.utils.log_utils import log
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
+
+    from one_dragon.base.controller.macos_vhid import MacVirtualHIDMouse
+    from one_dragon.base.operation.run_input_admission import RunInputHold
 
 
 class _Cancelled(Exception):
@@ -37,6 +41,8 @@ class ButtonDispatch:
         self.cancelled: Event = cancelled if cancelled is not None else Event()
         self.release_error: Exception | None = None
         self.trace_id: int | None = None
+        self.managed_hold: tuple[str, MacVirtualHIDMouse, RunInputHold] | None = None
+        self.managed_pending: tuple[str, MacVirtualHIDMouse, str] | None = None
 
     def trace_request(self, action: str, hold_seconds: float | None, mode: str) -> None:
         self.trace_id = next(_input_ids)
@@ -51,7 +57,7 @@ class ButtonDispatch:
         parents, _ = _current.get()
         token = _current.set(((*parents, self), cleanup))
         try:
-            with observe_mouse_input(check_dispatch):
+            with bind_run_action(self), observe_mouse_input(check_dispatch):
                 yield
         except _Cancelled:
             if self.trace_id is not None and not cleanup:
@@ -72,6 +78,11 @@ _current: ContextVar[tuple[tuple[ButtonDispatch, ...], bool]] = ContextVar(
 def current_input_trace_id() -> int | None:
     stack, _ = _current.get()
     return stack[-1].trace_id if stack else None
+
+
+def is_cleanup_dispatch() -> bool:
+    stack, cleanup = _current.get()
+    return bool(stack) and cleanup
 
 
 def check_dispatch() -> ButtonDispatch | None:

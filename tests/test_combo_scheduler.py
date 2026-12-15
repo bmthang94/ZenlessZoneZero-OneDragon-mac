@@ -152,6 +152,8 @@ def test_release_failure_aborts_preemption_and_allows_restart(runtime: Runtime) 
     runtime.signal(SPECIAL)
     op._trigger_scene(START)
     assert runtime.held.wait(1)
+    drained = Event()
+    op.running_executor._worker.add_done_callback(lambda _: drained.set())
     with pytest.raises(RuntimeError, match='release failed'):
         op._trigger_scene(INTERRUPT)
     assert op.running_executor_cnt.get() == 0
@@ -159,6 +161,7 @@ def test_release_failure_aborts_preemption_and_allows_restart(runtime: Runtime) 
     assert not op.is_running
     assert runtime.calls == ['hold', 'release']
     op.stop_running()
+    assert drained.wait(1)
     assert op.start_running_async()
     op._trigger_scene(START)
     assert runtime.finished.wait(1)
@@ -291,6 +294,8 @@ def test_rejected_preemption_cannot_leave_a_phantom_owner(
     runtime.signal(SPECIAL)
     op._trigger_scene(START)
     assert runtime.held.wait(1)
+    drained = Event()
+    op.running_executor._worker.add_done_callback(lambda _: drained.set())
     stopped = ThreadPoolExecutor(max_workers=1)
     stopped.shutdown()
     with monkeypatch.context() as patch:
@@ -301,6 +306,7 @@ def test_rejected_preemption_cannot_leave_a_phantom_owner(
     assert op.running_executor is None
     assert op.running_executor_cnt.get() == 0
     assert runtime.calls == ['hold', 'release']
+    assert drained.wait(1)
     assert op.start_running_async()
     runtime.signal(START)
     assert runtime.finished.wait(1)
@@ -545,6 +551,12 @@ def test_resume_during_release_cannot_block_publication(runtime: Runtime) -> Non
     runtime.signal(SPECIAL)
     runtime.signal(START)
     assert runtime.held.wait(1)
+    drained = Event()
+    with op._task_lock:
+        executor = op.running_executor
+        with executor._op_lock:
+            assert executor._worker is not None
+            executor._worker.add_done_callback(lambda _: drained.set())
     clear = battle.clear_all_states
 
     def observe_reset() -> None:
@@ -566,6 +578,7 @@ def test_resume_during_release_cannot_block_publication(runtime: Runtime) -> Non
     assert not op.is_running
     assert op.running_executor_cnt.get() == 0
     assert runtime.calls == ['hold', 'release']
+    assert drained.wait(1)
     battle.resume_auto_battle()
     runtime.signal(START)
     assert runtime.finished.wait(1)

@@ -410,6 +410,8 @@ def test_playcover_trace_records_real_matches_hud_and_timed_holds(
     now = time.time()
     info = op.normal_scene.match_execution(now)
     assert info is not None and 'remielle' in info.expr_display
+    op._input_token = op._input_admission.start()
+    assert op._input_token is not None
     with op._task_lock:
         battle = op._start_task(info, id(op.normal_scene), now)
     assert battle.result(timeout=8)

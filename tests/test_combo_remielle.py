@@ -193,6 +193,8 @@ class Replay:
 
         op._on_task_done = record_result
         self.battle.last_check_in_battle = True
+        op._input_token = op._input_admission.start()
+        assert op._input_token is not None
         op.is_running = True
         return op
 

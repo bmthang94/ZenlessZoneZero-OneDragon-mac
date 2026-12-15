@@ -397,6 +397,12 @@ def test_stop_releases_each_input_once_even_on_failure(
     assert session.observe('remielle', 'remielle')
     session.trigger()
     assert held.wait(2)
+    drained = Event()
+    with op._task_lock:
+        executor = op.running_executor
+        with executor._op_lock:
+            assert executor._worker is not None
+            executor._worker.add_done_callback(lambda _: drained.set())
     if release_fails or secondary:
         with pytest.raises((RuntimeError, ExceptionGroup)) as caught:
             battle.stop_auto_battle()
@@ -417,6 +423,7 @@ def test_stop_releases_each_input_once_even_on_failure(
         release_fails, secondary = False, None
         events.clear()
         held.clear()
+        assert drained.wait(2)
         battle.start_auto_battle()
         assert session.observe('remielle', 'remielle')
         session.trigger()
@@ -713,3 +720,163 @@ def test_stop_cancels_a_queued_launch_and_its_audio(
     session.trigger()
     assert session.done.wait(2)
     assert session.calls == ['basic']
+
+
+def test_new_operator_cannot_start_while_old_input_is_owned(session: Session) -> None:
+    battle = session.battle
+    first = session.load([Step('basic')])
+    assert first.start_running_async()
+    token = first._input_token
+    lease = battle.input_admission.acquire(token)
+    assert lease is not None
+    first.stop_running()
+    second = session.load([Step('basic')])
+    assert not second.start_running_async()
+    lease.release()
+    assert second.start_running_async()
+    second.stop_running()
+
+
+def test_refused_battle_start_does_not_reset_state(session: Session) -> None:
+    battle = session.battle
+    op = session.load([Step('basic')])
+    assert op.start_running_async()
+    token = op._input_token
+    lease = battle.input_admission.acquire(token)
+    assert lease is not None
+    op.stop_running()
+    resets: list[str] = []
+    battle.init_battle_context = lambda: resets.append('reset')
+    battle.start_auto_battle()
+    assert not op.is_running
+    assert not resets
+    lease.release()
+
+
+@pytest.mark.parametrize('pre_stopped', [False, True])
+def test_new_operator_waits_for_owned_context_cleanup(session: Session, pre_stopped: bool) -> None:
+    battle = session.battle
+    first = session.load([Step('basic')])
+    second = AutoBattleOperator(battle, 'auto_battle', 'Session')
+    second.init()
+    battle.start_auto_battle()
+    assert first.is_running
+    if pre_stopped:
+        first.stop_running()
+    entered, release = Event(), Event()
+
+    def cleanup() -> None:
+        entered.set()
+        assert release.wait(3)
+
+    battle.stop_context = cleanup
+    worker = Thread(target=battle.stop_auto_battle)
+    worker.start()
+    try:
+        assert entered.wait(2)
+        assert not second.start_running_async()
+        release.set()
+        worker.join(3)
+        assert not worker.is_alive()
+        assert second.start_running_async()
+    finally:
+        release.set()
+        worker.join(3)
+        second.stop_running()
+        second.dispose()
+
+
+def test_duplicate_stop_does_not_repeat_owned_context_cleanup(session: Session) -> None:
+    battle = session.battle
+    op = session.load([Step('basic')])
+    battle.start_auto_battle()
+    assert op.is_running
+    entered, release = Event(), Event()
+    cleanups: list[str] = []
+
+    def cleanup() -> None:
+        cleanups.append('cleanup')
+        entered.set()
+        assert release.wait(3)
+
+    battle.stop_context = cleanup
+    worker = Thread(target=battle.stop_auto_battle)
+    worker.start()
+    try:
+        assert entered.wait(2)
+        battle.stop_auto_battle()
+        assert cleanups == ['cleanup']
+    finally:
+        release.set()
+        worker.join(3)
+    assert not worker.is_alive()
+    battle.stop_auto_battle()
+    assert cleanups == ['cleanup']
+
+
+def test_stale_context_cleanup_cannot_touch_new_run(session: Session) -> None:
+    battle = session.battle
+    first = session.load([Step('basic')])
+    second = AutoBattleOperator(battle, 'auto_battle', 'Session')
+    second.init()
+    assert first.start_running_async()
+    first.stop_running()
+    assert second.start_running_async()
+    cleanups: list[str] = []
+    battle.stop_context = lambda: cleanups.append('cleanup')
+    try:
+        with pytest.raises(RuntimeError, match='superseded'):
+            battle.stop_auto_battle()
+        assert second.is_running
+        assert not cleanups
+    finally:
+        second.stop_running()
+        second.dispose()
+
+
+def test_cannot_replace_operator_while_old_input_drains(session: Session) -> None:
+    battle = session.battle
+    first = session.load([Step('basic')])
+    assert first.start_running_async()
+    token = first._input_token
+    lease = battle.input_admission.acquire(token)
+    assert lease is not None
+    first.stop_running()
+    try:
+        with pytest.raises(RuntimeError, match='active or draining'):
+            battle.init_auto_op('Other')
+        assert battle.auto_op is first
+    finally:
+        lease.release()
+
+
+def test_operator_load_excludes_concurrent_run_start(session: Session, monkeypatch: pytest.MonkeyPatch) -> None:
+    battle = session.battle
+    first = session.load([Step('basic')])
+    replacement = AutoBattleOperator(battle, 'auto_battle', 'Session')
+    replacement.init()
+    battle._op_cache['auto_battle-Session'] = replacement
+    entered, release = Event(), Event()
+
+    class Config:
+        @property
+        def use_merged_file(self) -> bool:
+            entered.set()
+            assert release.wait(3)
+            return True
+
+    battle.ctx.battle_assistant_config = Config()
+    for context in (battle.agent_context, battle.dodge_context, battle.target_context):
+        monkeypatch.setattr(context, 'init_auto_op', lambda **_: None)
+    worker = Thread(target=battle.init_auto_op, args=('Session',))
+    worker.start()
+    try:
+        assert entered.wait(2)
+        assert not first.start_running_async()
+    finally:
+        release.set()
+        worker.join(3)
+        first.stop_running()
+        replacement.stop_running()
+    assert not worker.is_alive()
+    assert battle.auto_op is replacement

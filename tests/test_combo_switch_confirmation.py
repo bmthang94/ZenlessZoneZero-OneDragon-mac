@@ -289,6 +289,8 @@ def test_priority_cancellation_cannot_advance_the_next_switch(
         finished.put(future)
 
     monkeypatch.setattr(op, '_on_task_done', done)
+    op._input_token = op._input_admission.start()
+    assert op._input_token is not None
     op.is_running = True
     try:
         if assist:

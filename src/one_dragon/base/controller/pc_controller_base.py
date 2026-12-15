@@ -4,6 +4,7 @@ import sys
 import threading
 import time
 from collections.abc import Callable
+from contextlib import nullcontext
 from typing import TYPE_CHECKING
 
 import pyautogui
@@ -29,6 +30,18 @@ from one_dragon.base.controller.pc_screenshot.pc_screenshot_controller import (
     PcScreenshotController,
 )
 from one_dragon.base.geometry.point import Point
+from one_dragon.base.operation.run_input_admission import (
+    RunInputAdmission,
+    RunInputHold,
+    RunInputRejected,
+    RunInputRevoked,
+    RunInputToken,
+    bind_run_hold,
+    cleanup_has_no_device,
+    is_run_cleanup,
+    require_run_input,
+    reserve_run_input,
+)
 from one_dragon.utils.i18_utils import gt
 from one_dragon.utils.log_utils import log
 
@@ -38,6 +51,14 @@ if TYPE_CHECKING:
 
 # A virtual HID move can leave the Quartz position one subpixel step from its target.
 _PROMPT_CURSOR_QUANTUM_PT = 1 / 256
+
+
+def _move_cursor(x: int, y: int) -> None:
+    if sys.platform == 'darwin':
+        with reserve_run_input():
+            pyautogui.moveTo(x, y)
+    else:
+        pyautogui.moveTo(x, y)
 
 
 class PcControllerBase(ControllerBase):
@@ -70,7 +91,9 @@ class PcControllerBase(ControllerBase):
         self._mac_virtual_hid_lock: threading.Lock = threading.Lock()
         self._mac_virtual_hid_closed: bool = False
         self._mac_virtual_hid_pinned: bool = False
+        self._managed_run_input: tuple[RunInputAdmission, RunInputToken] | None = None
         self._touch_held: bool = False
+        self._run_touch_hold: tuple[MacVirtualHIDMouse, RunInputHold] | None = None
         self._touch_float_pos: tuple[float, float] | None = None  # 触点浮点屏幕坐标(累计,防舍入漂移)
         self._touch_sent_pos: Point | None = None  # 已下发的整数屏幕坐标
 
@@ -100,31 +123,74 @@ class PcControllerBase(ControllerBase):
         self.game_win.active()
         return True
 
-    def cleanup_after_app_shutdown(self) -> None:
+    def cleanup_after_app_shutdown(self) -> bool:
         """
         清理资源
         """
         with self._mac_virtual_hid_lock:
+            if getattr(self, '_publication_gate', None) is not None:
+                self._deferred_shutdown = True
+                return False
+            if getattr(self, '_shutdown_in_progress', False):
+                return False
+            if getattr(self, '_shutdown_complete', False):
+                return True
+            if getattr(self, '_shutdown_failed', False):
+                return False
+            self._shutdown_in_progress = True
             self._mac_virtual_hid_closed = True
+            mouse = self._mac_virtual_hid_mouse
+            self._mac_virtual_hid_mouse = None
+        self._finish_app_shutdown(mouse)
+        return True
+
+    def _finish_app_shutdown(self, mouse: MacVirtualHIDMouse | None) -> None:
+        failed = True
         try:
-            self.btn_controller.reset()
-            if sys.platform == 'darwin':
-                # Closing the existing helper covers held inputs; never create
-                # a replacement just to send a release during shutdown.
-                self._touch_held = False
-                self._touch_float_pos = None
-                self._touch_sent_pos = None
-            else:
-                self.touch_up()
-        finally:
             try:
-                with self._mac_virtual_hid_lock:
-                    if self._mac_virtual_hid_mouse is not None:
-                        self._mac_virtual_hid_mouse.close()
-                        log.info('Virtual HID helper CLOSED: peer readiness is false; device neutrality is unverified')
-                        self._mac_virtual_hid_mouse = None
+                self.btn_controller.reset()
+                if sys.platform == 'darwin':
+                    # Closing the existing helper covers held inputs; never create
+                    # a replacement just to send a release during shutdown.
+                    self._touch_held = False
+                    self._touch_float_pos = None
+                    self._touch_sent_pos = None
+                else:
+                    self.touch_up()
             finally:
-                self.screenshot_controller.cleanup()
+                try:
+                    if mouse is not None:
+                        mouse.close()
+                        log.info('Virtual HID helper CLOSED: peer readiness is false; device neutrality is unverified')
+                finally:
+                    self.screenshot_controller.cleanup()
+            failed = False
+        finally:
+            with self._mac_virtual_hid_lock:
+                self._shutdown_in_progress = False
+                self._shutdown_complete = not failed
+                self._shutdown_failed = failed
+                callbacks = getattr(self, '_shutdown_callbacks', [])
+                self._shutdown_callbacks = []
+            for callback in callbacks:
+                try:
+                    callback(not failed)
+                except Exception:
+                    log.exception('Controller shutdown completion callback failed')
+
+    def on_shutdown_complete(self, callback: Callable[[bool], None]) -> None:
+        outcome = None
+        with self._mac_virtual_hid_lock:
+            if getattr(self, '_shutdown_complete', False):
+                outcome = True
+            elif getattr(self, '_shutdown_failed', False):
+                outcome = False
+            else:
+                if not hasattr(self, '_shutdown_callbacks'):
+                    self._shutdown_callbacks: list[Callable[[bool], None]] = []
+                self._shutdown_callbacks.append(callback)
+        if outcome is not None:
+            callback(outcome)
 
     def preflight_input(self) -> None:
         """Prepare both macOS HID devices without focusing or sending input."""
@@ -156,6 +222,21 @@ class PcControllerBase(ControllerBase):
     def _before_hid_input(self) -> None:
         """Allow a controller to cancel a pending input after device preparation."""
 
+    def _move_cursor_owned(self, x: int, y: int) -> None:
+        binding = getattr(self, '_managed_run_input', None)
+        if sys.platform == 'darwin' and binding is not None:
+            require_run_input(*binding)
+        _move_cursor(x, y)
+
+    def _activate_owned(self) -> None:
+        binding = getattr(self, '_managed_run_input', None)
+        if sys.platform == 'darwin' and binding is not None:
+            require_run_input(*binding)
+            with reserve_run_input():
+                self.game_win.active()
+        else:
+            self.game_win.active()
+
     def btn_tap(self, key: str) -> None:
         """点按键盘按键。"""
         if sys.platform == 'darwin' and pc_button_utils.is_mouse_button(key):
@@ -177,10 +258,14 @@ class PcControllerBase(ControllerBase):
             self._before_hid_input()
             mouse.press(mouse_button)
             if press_time is not None:
+                capture_hold = getattr(mouse, 'capture_run_hold', None)
+                button_id = {'left': 1, 'right': 2, 'middle': 3}[mouse_button]
+                hold = capture_hold(f'mouse:{button_id}') if capture_hold is not None else None
                 try:
                     time.sleep(press_time)
                 finally:
-                    mouse.release(mouse_button)
+                    with bind_run_hold(hold) if hold is not None else nullcontext():
+                        mouse.release(mouse_button)
             return
         if sys.platform == 'darwin':
             self._mac_keyboard(key, 'press', press_time)
@@ -189,6 +274,10 @@ class PcControllerBase(ControllerBase):
 
     def btn_release(self, key: str) -> None:
         """释放键。"""
+        binding = getattr(self, '_managed_run_input', None)
+        if (sys.platform == 'darwin' and binding is not None
+                and cleanup_has_no_device(*binding, self)):
+            return
         if sys.platform == 'darwin' and pc_button_utils.is_mouse_button(key):
             self._get_mac_virtual_hid_mouse().release(
                 pc_button_utils.get_mouse_button(key).name
@@ -201,8 +290,10 @@ class PcControllerBase(ControllerBase):
 
     def _mac_keyboard(self, key: str, action: str, press_time: float | None) -> None:
         """用虚拟键盘把按键送进 PlayCover。窗口不在前台时先激活。"""
-        if not self.game_win.is_win_active:
-            self.game_win.active()
+        binding = getattr(self, '_managed_run_input', None)
+        owned_release = action == 'release' and binding is not None and is_run_cleanup(*binding)
+        if not owned_release and not self.game_win.is_win_active:
+            self._activate_owned()
             time.sleep(self.MAC_ACTIVE_SETTLE)
         try:
             kind, code = resolve_macos_hid_key(key)
@@ -212,6 +303,31 @@ class PcControllerBase(ControllerBase):
         hid = self._get_mac_virtual_hid_mouse()
         if action != 'release':
             self._before_hid_input()
+        if (getattr(hid, '_run_input_binding', None) is not None
+                and action == 'press' and press_time is not None):
+            down = hid.modifier_down if kind == 'mod' else hid.key_down
+            up = hid.modifier_up if kind == 'mod' else hid.key_up
+            resource = f'{kind}:{code}'
+            try:
+                down(code)
+            except Exception as press_error:
+                hold = hid.capture_run_hold(resource)
+                if hold is not None:
+                    try:
+                        with bind_run_hold(hold):
+                            up(code)
+                    except Exception as release_error:
+                        raise ExceptionGroup('Timed key press and recovery failed', [press_error, release_error]) from None
+                raise
+            hold = hid.capture_run_hold(resource)
+            if hold is None:
+                raise RunInputRevoked('The timed key hold has already ended')
+            try:
+                time.sleep(press_time)
+            finally:
+                with bind_run_hold(hold):
+                    up(code)
+            return
         if kind == 'mod':
             if action == 'release':
                 hid.modifier_up(code)
@@ -227,8 +343,130 @@ class PcControllerBase(ControllerBase):
         else:
             hid.key_tap(code, 0.02 if press_time is None else press_time)
 
+    def register_run_input(self, owner: RunInputAdmission, token: RunInputToken) -> None:
+        if not self._mac_virtual_hid_lock.acquire(blocking=False):
+            raise RunInputRejected('The controller is busy')
+        try:
+            existing = getattr(self, '_managed_run_input', None)
+            if (existing is not None or getattr(self, '_retirement_gate', None) is not None
+                    or getattr(self, '_publication_gate', None) is not None
+                    or getattr(self, '_publication_quarantined', False)
+                    or getattr(self, '_mac_virtual_hid_closed', False)):
+                raise RunInputRejected('The controller already has an input owner')
+            mouse = self._mac_virtual_hid_mouse
+            if mouse is not None:
+                if not mouse.is_running():
+                    raise RunInputRejected('The existing helper is unavailable')
+                mouse.enroll_run_input(owner, token, blocking=False)
+            self._last_publication = None
+            self._managed_run_input = (owner, token)
+        finally:
+            self._mac_virtual_hid_lock.release()
+
+    def detach_run_input(
+        self, owner: RunInputAdmission, token: RunInputToken, *, pending: bool, retain_gate: bool = False,
+        expected_helper: MacVirtualHIDMouse | None = None,
+    ) -> bool:
+        with self._mac_virtual_hid_lock:
+            if getattr(self, '_managed_run_input', None) != (owner, token):
+                return False
+            mouse = self._mac_virtual_hid_mouse
+            if retain_gate and mouse is not expected_helper:
+                return False
+            if mouse is not None:
+                if pending:
+                    mouse.cancel_run_input(owner, token)
+                else:
+                    if not mouse.is_running() or not owner.can_retire_device(token, mouse):
+                        return False
+                    mouse.retire_run_input(owner, token)
+            elif not pending and not owner.can_retire_registration(token):
+                raise RunInputRejected('The input run is not ready for retirement')
+            if not retain_gate:
+                self._managed_run_input = None
+            return True
+
+    def finish_run_input_retirement(
+        self, owner: RunInputAdmission, token: RunInputToken, expected_helper: MacVirtualHIDMouse | None,
+    ) -> bool:
+        with self._mac_virtual_hid_lock:
+            if getattr(self, '_managed_run_input', None) != (owner, token):
+                return False
+            mouse = self._mac_virtual_hid_mouse
+            if mouse is not expected_helper:
+                return False
+            if mouse is not None and getattr(mouse, '_run_input_binding', None) is not None:
+                return False
+            self._managed_run_input = None
+            self._retirement_gate = (owner, token)
+            return True
+
+    def release_run_input_retirement(self, owner: RunInputAdmission, token: RunInputToken) -> bool:
+        with self._mac_virtual_hid_lock:
+            if getattr(self, '_retirement_gate', None) != (owner, token):
+                return False
+            self._retirement_gate = None
+            return True
+
+    def prepare_run_input_publication(self, owner: RunInputAdmission, token: RunInputToken) -> object | None:
+        with self._mac_virtual_hid_lock:
+            if (getattr(self, '_retirement_gate', None) != (owner, token)
+                    or getattr(self, '_publication_gate', None) is not None
+                    or getattr(self, '_mac_virtual_hid_closed', False)):
+                return None
+            capability = object()
+            self._publication_gate = capability
+            return capability
+
+    def end_run_input_publication(self, capability: object) -> str:
+        return self._settle_run_input_publication(capability)
+
+    def _settle_run_input_publication(self, capability: object) -> str:
+        mouse = None
+        shutdown = False
+        with self._mac_virtual_hid_lock:
+            if getattr(self, '_publication_gate', None) is not capability:
+                return 'stale'
+            self._publication_gate = None
+            self._last_publication = capability
+            if getattr(self, '_deferred_shutdown', False):
+                self._deferred_shutdown = False
+                self._shutdown_in_progress = True
+                self._mac_virtual_hid_closed = True
+                mouse = self._mac_virtual_hid_mouse
+                self._mac_virtual_hid_mouse = None
+                shutdown = True
+        if shutdown:
+            self._finish_app_shutdown(mouse)
+        return 'shutdown' if shutdown else 'released'
+
+    def quarantine_run_input_publication(self, capability: object) -> None:
+        with self._mac_virtual_hid_lock:
+            if (getattr(self, '_publication_gate', None) is capability
+                    or getattr(self, '_last_publication', None) is capability):
+                self._publication_quarantined = True
+
+    def run_input_publication_valid(self, capability: object, expected_helper: MacVirtualHIDMouse | None) -> bool:
+        with self._mac_virtual_hid_lock:
+            return (getattr(self, '_publication_gate', None) is capability
+                    and getattr(self, '_retirement_gate', None) is None
+                    and getattr(self, '_managed_run_input', None) is None
+                    and not getattr(self, '_mac_virtual_hid_closed', False)
+                    and self._mac_virtual_hid_mouse is expected_helper
+                    and (expected_helper is None or expected_helper.is_running()))
+
+    def managed_run_helper(self, owner: RunInputAdmission, token: RunInputToken) -> MacVirtualHIDMouse | None:
+        with self._mac_virtual_hid_lock:
+            if getattr(self, '_managed_run_input', None) != (owner, token):
+                raise RunInputRejected('The controller belongs to a different input run')
+            return self._mac_virtual_hid_mouse
+
     def _get_mac_virtual_hid_mouse(self) -> MacVirtualHIDMouse:
         with self._mac_virtual_hid_lock:
+            if (getattr(self, '_retirement_gate', None) is not None
+                    or getattr(self, '_publication_gate', None) is not None
+                    or getattr(self, '_publication_quarantined', False)):
+                raise RunInputRejected('The previous input run is still retiring')
             if getattr(self, '_mac_virtual_hid_closed', False):
                 raise RuntimeError('Virtual HID controller is shutting down')
             if getattr(self, '_mac_virtual_hid_pinned', False) and (
@@ -236,13 +474,31 @@ class PcControllerBase(ControllerBase):
             ):
                 raise RuntimeError('The preflighted virtual HID helper is unavailable')
             if self._mac_virtual_hid_mouse is not None and not self._mac_virtual_hid_mouse.is_running():
+                if getattr(self, '_managed_run_input', None) is not None:
+                    raise RunInputRejected('The managed helper is unavailable')
                 self._mac_virtual_hid_mouse.close()
                 self._mac_virtual_hid_mouse = None
             if self._mac_virtual_hid_mouse is None:
+                binding = getattr(self, '_managed_run_input', None)
+                if binding is not None:
+                    require_run_input(*binding)
+                    if not binding[0].is_open(binding[1]):
+                        raise RunInputRevoked('The input run is no longer open')
                 try:
                     self._mac_virtual_hid_mouse = MacVirtualHIDMouse()
                 except (OSError, RuntimeError, TimeoutError) as e:
                     raise RuntimeError(gt('macOS 虚拟 HID 初始化失败，请检查 Karabiner 虚拟 HID 服务：{error}', model='log').format(error=e)) from e
+                if binding is not None:
+                    try:
+                        self._mac_virtual_hid_mouse.enroll_run_input(*binding)
+                    except BaseException:
+                        self._managed_enrollment_failed = True
+                        raise
+            if getattr(self, '_managed_enrollment_failed', False):
+                raise RunInputRejected('The managed helper enrollment failed')
+            binding = getattr(self, '_managed_run_input', None)
+            if binding is not None and getattr(self._mac_virtual_hid_mouse, '_run_input_binding', None) != binding:
+                raise RunInputRejected('The managed helper was replaced')
             return self._mac_virtual_hid_mouse
 
     @property
@@ -346,7 +602,7 @@ class PcControllerBase(ControllerBase):
                         if cursor_trace is not None:
                             cursor_trace.reason = 'window_not_active'
                         return False
-                    self.game_win.active()
+                    self._activate_owned()
                     time.sleep(self.MAC_ACTIVE_SETTLE)
                 if pc_alt:
                     # PlayCover 的 GCKeyboard 收不到 pynput 合成按键，Alt 必须走虚拟 HID
@@ -356,7 +612,7 @@ class PcControllerBase(ControllerBase):
                     time.sleep(0.15)
                 if cursor_trace is not None:
                     cursor_trace.mark('move_requested')
-                pyautogui.moveTo(click_pos.x, click_pos.y)
+                self._move_cursor_owned(click_pos.x, click_pos.y)
                 if cursor_trace is not None:
                     cursor_trace.record_position('after_move', self._read_prompt_cursor())
                 mouse.nudge_cursor()
@@ -454,8 +710,11 @@ class PcControllerBase(ControllerBase):
             log.error(gt('拖拽终点不在游戏窗口区域 (%(v)s)', model='log'), {'v': end})
             return
         if sys.platform == 'darwin':
+            binding = getattr(self, '_managed_run_input', None)
+            if binding is not None:
+                require_run_input(*binding)
             if not self.game_win.is_win_active:
-                self.game_win.active()
+                self._activate_owned()
                 time.sleep(self.MAC_ACTIVE_SETTLE)
             mouse = self._get_mac_virtual_hid_mouse()
             drag_mouse(
@@ -490,14 +749,17 @@ class PcControllerBase(ControllerBase):
         try:
             if sys.platform == 'darwin':
                 if not self.game_win.is_win_active:
-                    self.game_win.active()
+                    self._activate_owned()
                     time.sleep(self.MAC_ACTIVE_SETTLE)
                 mouse = self._get_mac_virtual_hid_mouse()
-                pyautogui.moveTo(win_pos.x, win_pos.y)
+                self._move_cursor_owned(win_pos.x, win_pos.y)
                 mouse.nudge_cursor()
                 time.sleep(self.MAC_MOUSE_MOVE_SETTLE)
                 self._before_hid_input()
                 mouse.press('left')
+                capture_hold = getattr(mouse, 'capture_run_hold', None)
+                hold = capture_hold('mouse:1') if capture_hold is not None else None
+                self._run_touch_hold = (mouse, hold) if hold is not None else None
             else:
                 pyautogui.moveTo(win_pos.x, win_pos.y)
                 pyautogui.mouseDown()
@@ -528,7 +790,7 @@ class PcControllerBase(ControllerBase):
         ddx, ddy = tx - self._touch_sent_pos.x, ty - self._touch_sent_pos.y
         if ddx == 0 and ddy == 0:
             return
-        pyautogui.moveTo(tx, ty)
+        self._move_cursor_owned(tx, ty)
         if sys.platform == 'darwin':
             self._get_mac_virtual_hid_mouse().move_relative(ddx, ddy)
         self._touch_sent_pos = Point(tx, ty)
@@ -540,9 +802,16 @@ class PcControllerBase(ControllerBase):
         self._touch_held = False
         self._touch_float_pos = None
         self._touch_sent_pos = None
+        managed_hold = getattr(self, '_run_touch_hold', None)
+        self._run_touch_hold = None
         try:
             if sys.platform == 'darwin':
-                self._get_mac_virtual_hid_mouse().release('left')
+                if managed_hold is None:
+                    self._get_mac_virtual_hid_mouse().release('left')
+                else:
+                    mouse, hold = managed_hold
+                    with bind_run_hold(hold):
+                        mouse.release('left')
             else:
                 pyautogui.mouseUp()
         except (OSError, RuntimeError, TimeoutError) as e:
@@ -588,7 +857,7 @@ class PcControllerBase(ControllerBase):
                 cx = int(from_pos.x + (to_pos.x - from_pos.x) * t)
                 cy = int(from_pos.y + (to_pos.y - from_pos.y) * t)
                 if sys.platform == 'darwin':
-                    pyautogui.moveTo(cx, cy)
+                    self._move_cursor_owned(cx, cy)
                 self.touch_move_relative(cx - prev_x, cy - prev_y)
                 prev_x, prev_y = cx, cy
                 time.sleep(move_time / steps)
@@ -613,10 +882,10 @@ class PcControllerBase(ControllerBase):
             return
         if sys.platform == 'darwin':
             if not self.game_win.is_win_active:
-                self.game_win.active()
+                self._activate_owned()
                 time.sleep(self.MAC_ACTIVE_SETTLE)
             mouse = self._get_mac_virtual_hid_mouse()
-            pyautogui.moveTo(win_pos.x, win_pos.y)
+            self._move_cursor_owned(win_pos.x, win_pos.y)
             mouse.nudge_cursor()
             time.sleep(self.MAC_MOUSE_MOVE_SETTLE)
             mouse.scroll(-down * 5)
@@ -629,6 +898,8 @@ class PcControllerBase(ControllerBase):
         Args:
             to_input: 文本
         """
+        if sys.platform == 'darwin' and getattr(self, '_managed_run_input', None) is not None:
+            raise RunInputRejected('Text input is not managed by the battle input owner')
         self.keyboard_controller.keyboard.type(to_input)
 
     def mouse_move(self, game_pos: Point) -> None:
@@ -637,7 +908,7 @@ class PcControllerBase(ControllerBase):
         """
         win_pos = self.game_win.game2win_pos(game_pos)
         if win_pos is not None:
-            pyautogui.moveTo(win_pos.x, win_pos.y)
+            self._move_cursor_owned(win_pos.x, win_pos.y)
             if sys.platform == 'darwin' and self._mac_virtual_hid_mouse is not None:
                 self._mac_virtual_hid_mouse.nudge_cursor()
             time.sleep(0.1)  # 原本 pyautogui 的操作会有0.1s延迟, 现在去掉了, 故在这里加上延迟
@@ -695,7 +966,7 @@ def drag_mouse(
     """
 
     # 移动到起点并按下
-    pyautogui.moveTo(start.x, start.y)
+    _move_cursor(start.x, start.y)
     (button_down or pyautogui.mouseDown)()
     try:
         if timing is not None and timing.press_wait > 0:
@@ -713,7 +984,7 @@ def drag_mouse(
             t = i / steps
             cx = int(start.x + (end.x - start.x) * t)
             cy = int(start.y + (end.y - start.y) * t)
-            pyautogui.moveTo(cx, cy)
+            _move_cursor(cx, cy)
             if move_step is not None:
                 move_step(cx - prev_x, cy - prev_y)
             prev_x = cx

@@ -69,7 +69,43 @@ class ContextInstanceEventEnum(Enum):
 
 class OneDragonContext(ContextEventBus, OneDragonEnvContext):
 
+    @property
+    def controller(self) -> ControllerBase | None:
+        return getattr(self, '_controller', None)
+
+    @controller.setter
+    def controller(self, value: ControllerBase | None) -> None:
+        with self._controller_lock:
+            old = getattr(self, '_controller', None)
+            if old is value:
+                if not hasattr(self, '_controller'):
+                    self._controller = value
+                return
+            if getattr(self, '_controller_init_claim', None) is not None:
+                raise RuntimeError('Controller replacement is blocked during initialization')
+            if value is not None and getattr(self, '_controller_shutting_down', False):
+                raise RuntimeError('Controller replacement is blocked during application shutdown')
+            lock = getattr(old, '_mac_virtual_hid_lock', None)
+            if lock is None:
+                self._controller = value
+                self._controller_init_claim = None
+                return
+            with lock:
+                if getattr(old, '_publication_gate', None) is not None:
+                    raise RuntimeError('Controller replacement is blocked during input publication')
+                self._controller = value
+                self._controller_init_claim = None
+
+    def _begin_controller_shutdown(self) -> None:
+        with self._controller_lock:
+            self._controller_shutting_down = True
+            self._controller_init_claim = None
+
     def __init__(self):
+        self._controller_lock = threading.Lock()
+        self._controller: ControllerBase | None = None
+        self._controller_shutting_down = False
+        self._controller_init_claim = None
         ContextEventBus.__init__(self)
         OneDragonEnvContext.__init__(self)
 
@@ -641,6 +677,7 @@ class OneDragonContext(ContextEventBus, OneDragonEnvContext):
         App关闭后进行的操作 关闭一切可能资源操作
         @return:
         """
+        self._begin_controller_shutdown()
         self._stop_btn_listener()
         if self.controller is not None:
             self.controller.cleanup_after_app_shutdown()

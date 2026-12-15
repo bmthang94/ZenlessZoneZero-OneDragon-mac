@@ -2,9 +2,11 @@ import time
 from abc import abstractmethod
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import cached_property, partial
 from threading import Event, Lock
+from typing import TYPE_CHECKING
 
 from one_dragon.base.conditional_operation.atomic_op import AtomicOp
 from one_dragon.base.conditional_operation.execution_info import ExecutionInfo
@@ -30,8 +32,15 @@ from one_dragon.utils import thread_utils
 from one_dragon.utils.i18_utils import gt
 from one_dragon.utils.log_utils import log
 
+if TYPE_CHECKING:
+    from one_dragon.base.operation.run_input_admission import (
+        RunInputAdmission,
+        RunInputToken,
+    )
+
 # 当前运行的场景一个 打断的新场景一个 处理事件更新状态一个
 _od_conditional_op_executor = ThreadPoolExecutor(thread_name_prefix='od_conditional_op', max_workers=4)
+_normal_input_token: ContextVar['RunInputToken | None'] = ContextVar('normal_input_token', default=None)
 
 
 @dataclass(frozen=True)
@@ -39,6 +48,17 @@ class _QueuedTrigger:
     run_stop: Event
     record: StateRecord
     deferred: bool
+    preemption: '_ManagedPreemption | None' = None
+
+
+@dataclass(eq=False)
+class _ManagedPreemption:
+    run_stop: Event
+    executor: OperationExecutor
+    ticket: Future[None]
+    claim: object | None
+    placeholder: Future[bool]
+    ready: bool = False
 
 
 class ConditionalOperator(ConditionalOperatorLoader):
@@ -76,6 +96,9 @@ class ConditionalOperator(ConditionalOperatorLoader):
         self._run_stop: Event = Event()
         self._task_future: Future[bool] | None = None
         self._pending_triggers: dict[str, StateRecord] = {}
+        self._managed_preemption: _ManagedPreemption | None = None
+        self._input_admission: RunInputAdmission | None = None
+        self._input_token: RunInputToken | None = None
 
     def init(self) -> None:
         """
@@ -141,17 +164,36 @@ class ConditionalOperator(ConditionalOperatorLoader):
             self._run_stop = Event()
             self.is_running = True
             if self.normal_scene is not None:
+                run_stop, input_token = self._run_stop, self._input_token
+                managed = input_token is not None and getattr(self, '_managed_stop_token', None) is input_token
+                lease = self._input_admission.acquire_lifetime(input_token) if managed else None
+                if managed and lease is None:
+                    self._end_run()
+                    return False
+
+                def run_normal() -> None:
+                    context_token = _normal_input_token.set(input_token)
+                    try:
+                        self._normal_scene_loop(run_stop)
+                    finally:
+                        _normal_input_token.reset(context_token)
+
                 try:
-                    future = _od_conditional_op_executor.submit(
-                        self._normal_scene_loop, self._run_stop
-                    )
+                    handoff = getattr(self, '_managed_handoff', None) if managed else None
+                    future = (_od_conditional_op_executor.submit(run_normal) if handoff is None
+                              else handoff.submit_worker(_od_conditional_op_executor, run_normal))
                 except Exception:
+                    if lease is not None:
+                        lease.release(failed=True)
                     self._end_run()
                     raise
+                if lease is not None:
+                    lease.until_done(future)
                 future.add_done_callback(thread_utils.handle_future_result)
         return True
 
     def _normal_scene_loop(self, run_stop: Event | None = None) -> None:
+        input_token = _normal_input_token.get()
         if run_stop is None:
             run_stop = self._run_stop
         normal_scene_id = id(self.normal_scene)
@@ -180,7 +222,7 @@ class ConditionalOperator(ConditionalOperatorLoader):
             if future is not None:
                 future.add_done_callback(self._on_task_done)
             elif idle and self.is_running and run_stop is self._run_stop:
-                self._on_normal_scene_idle(now)
+                self._on_normal_scene_idle(now, input_token)
 
             if cooldown > 0:
                 if run_stop.wait(cooldown):
@@ -198,7 +240,7 @@ class ConditionalOperator(ConditionalOperatorLoader):
             return None, False
         return info, info is None
 
-    def _on_normal_scene_idle(self, trigger_time: float) -> None:
+    def _on_normal_scene_idle(self, trigger_time: float, input_token: 'RunInputToken | None' = None) -> None:
         """
         无触发场景匹配时的空闲回调
         :param trigger_time: 本次匹配的触发时间
@@ -213,9 +255,44 @@ class ConditionalOperator(ConditionalOperatorLoader):
             run_stop = queued.run_stop
         if run_stop is None:
             run_stop = self._run_stop
+        preemption_to_start: _ManagedPreemption | None = None
         with self._task_lock:
             if not self.is_running or run_stop is not self._run_stop:
                 return
+            preemption = getattr(self, '_managed_preemption', None)
+            if queued is not None and queued.preemption is not None and queued.preemption is not preemption:
+                return
+            if preemption is not None:
+                if queued is not None and queued.preemption is None:
+                    candidate = self.trigger_2_scene.get(state_name)
+                    if candidate is not None and self.state_record_service.is_current_event(
+                        queued.record, candidate.usage_states, time.time(), deferred=True
+                    ):
+                        self._pending_triggers[state_name] = queued.record
+                if not preemption.ready:
+                    return
+                records, self._pending_triggers = self._pending_triggers, {}
+                self._managed_preemption = None
+                if self.running_executor is preemption.executor:
+                    self.running_executor = None
+                if self._task_future is preemption.placeholder:
+                    self._task_future = None
+                self.running_executor_cnt.set(0)
+                selected: tuple[str, StateRecord, Scene] | None = None
+                for name, record in records.items():
+                    candidate = self.trigger_2_scene.get(name)
+                    if candidate is None or not self.state_record_service.is_current_event(
+                        record, candidate.usage_states, time.time(), deferred=True
+                    ):
+                        continue
+                    if selected is None or selected[2].priority is None or (
+                        candidate.priority is not None and candidate.priority > selected[2].priority
+                    ):
+                        selected = name, record, candidate
+                if selected is None:
+                    return
+                state_name, record, _ = selected
+                queued = _QueuedTrigger(run_stop, record, True)
             scene = self.trigger_2_scene.get(state_name)
             if scene is None:
                 return
@@ -249,27 +326,135 @@ class ConditionalOperator(ConditionalOperatorLoader):
                 ):
                     return
 
-            self._stop_running_task()
+            managed = (self._input_token is not None
+                       and getattr(self, '_managed_stop_token', None) is self._input_token)
+            if managed and self.running_executor is not None:
+                if queued is None:
+                    return
+                self._pending_triggers[state_name] = queued.record
+                executor = self.running_executor
+                ticket, claim = executor.claim_managed_stop()
+                placeholder: Future[bool] = Future()
+                preemption_to_start = _ManagedPreemption(run_stop, executor, ticket, claim, placeholder)
+                self._managed_preemption = preemption_to_start
+                self._task_future = placeholder
+            else:
+                self._stop_running_task()
 
-            log.debug(gt('当前场景 {state_name} 当前条件 {expr_display}', model='log').format(state_name=state_name, expr_display=new_execution_info.expr_display))
-            self._emit_debug_decision(
-                trigger=state_name,
-                expression=new_execution_info.expr_display,
-                status="TRIGGERED",
-                execution_info=new_execution_info,
-            )
+                log.debug(gt('当前场景 {state_name} 当前条件 {expr_display}', model='log').format(state_name=state_name, expr_display=new_execution_info.expr_display))
+                self._emit_debug_decision(
+                    trigger=state_name,
+                    expression=new_execution_info.expr_display,
+                    status="TRIGGERED",
+                    execution_info=new_execution_info,
+                )
 
-            new_execution_info.trigger = state_name
-            future = self._start_task(new_execution_info, trigger_scene_id, trigger_time)
+                new_execution_info.trigger = state_name
+                future = self._start_task(new_execution_info, trigger_scene_id, trigger_time)
 
         # An already finished future runs this callback on the registering thread.
-        future.add_done_callback(self._on_task_done)
+        if preemption_to_start is not None:
+            self._start_managed_preemption(preemption_to_start)
+        else:
+            future.add_done_callback(self._on_task_done)
+
+    def _start_managed_preemption(self, preemption: _ManagedPreemption) -> None:
+        token = self._input_token
+        admission = self._input_admission
+
+        def fail_locked() -> None:
+            if token is not None and admission is not None:
+                admission.record_failure(token)
+            if self.running_executor is preemption.executor:
+                self.running_executor = None
+            if self._task_future is preemption.placeholder:
+                self._task_future = None
+            self.running_executor_cnt.set(0)
+            self._end_run()
+
+        def idle_completed(idle: Future[bool]) -> None:
+            if not idle.result():
+                return
+            with self._task_lock:
+                if (getattr(self, '_managed_preemption', None) is not preemption
+                        or not self.is_running or self._run_stop is not preemption.run_stop):
+                    return
+                if (token is None or admission is None or self._input_token is not token
+                        or self._input_admission is not admission or admission.failed(token)
+                        or not admission.is_open(token)):
+                    fail_locked()
+                    return
+                if not admission.resume(token):
+                    fail_locked()
+                    return
+                preemption.ready = True
+                if not self._pending_triggers:
+                    self._managed_preemption = None
+                    if self.running_executor is preemption.executor:
+                        self.running_executor = None
+                    if self._task_future is preemption.placeholder:
+                        self._task_future = None
+                    self.running_executor_cnt.set(0)
+                    return
+                state_name, record = next(iter(self._pending_triggers.items()))
+            try:
+                self._submit_trigger(state_name, _QueuedTrigger(preemption.run_stop, record, True, preemption))
+            except BaseException:
+                with self._task_lock:
+                    if getattr(self, '_managed_preemption', None) is preemption:
+                        fail_locked()
+                raise
+
+        def completed(ticket: Future[None]) -> None:
+            try:
+                ticket.result()
+            except BaseException:
+                with self._task_lock:
+                    if getattr(self, '_managed_preemption', None) is preemption:
+                        fail_locked()
+                return
+            if token is None or admission is None:
+                return
+            idle = admission.wait_preemption_idle(token, lambda callback: _od_conditional_op_executor.submit(callback))
+            idle.add_done_callback(idle_completed)
+
+        preemption.ticket.add_done_callback(completed)
+        if preemption.claim is not None:
+            try:
+                _od_conditional_op_executor.submit(preemption.executor.finish_managed_claim, preemption.claim)
+            except BaseException as exc:
+                preemption.executor.fail_managed_claim(preemption.claim, exc)
+
+    def _submit_trigger(self, state_name: str, trigger: _QueuedTrigger) -> None:
+        token = self._input_token
+        managed = token is not None and getattr(self, '_managed_stop_token', None) is token
+        lease = self._input_admission.acquire_lifetime(token) if managed else None
+        if managed and lease is None:
+            return
+        try:
+            handoff = getattr(self, '_managed_handoff', None) if managed else None
+            def action() -> None:
+                self._trigger_scene(state_name, trigger)
+            future = (_od_conditional_op_executor.submit(action) if handoff is None
+                      else handoff.submit_worker(_od_conditional_op_executor, action))
+        except BaseException:
+            if lease is not None:
+                lease.release(failed=True)
+            raise
+        if lease is not None:
+            lease.until_done(future)
+        future.add_done_callback(thread_utils.handle_future_result)
 
     def _start_task(
         self, info: ExecutionInfo, scene_id: int, trigger_time: float
     ) -> Future[bool]:
         """Publish a single owner under the task lock only after submission succeeds."""
-        executor = OperationExecutor(info.op_list, trigger_time)
+        managed = (self._input_token is not None
+                   and getattr(self, '_managed_stop_token', None) is self._input_token)
+        executor = OperationExecutor(info.op_list, trigger_time, self._input_admission, self._input_token,
+                                     managed_cleanup=managed)
+        if managed:
+            executor.input_handoff = getattr(self, '_managed_handoff', None)
         try:
             future = executor.run_async()
         except Exception:
@@ -285,6 +470,7 @@ class ConditionalOperator(ConditionalOperatorLoader):
 
     def _end_run(self) -> None:
         self._pending_triggers.clear()
+        self._managed_preemption = None
         if self.is_running:
             self.is_running = False
             self.state_record_service.invalidate_pending_updates()
@@ -298,6 +484,17 @@ class ConditionalOperator(ConditionalOperatorLoader):
                 self._stop_running_task()
             finally:
                 self._end_run()
+
+    def stop_running_managed(self) -> Future[None] | None:
+        with self._task_lock:
+            executor = self.running_executor
+            self.running_executor = None
+            self._task_future = None
+            self.running_executor_cnt.set(0)
+            self._end_run()
+        if executor is not None:
+            return executor.stop_managed()
+        return None
 
     def _stop_running_task(self) -> None:
         """Release the previous task before permitting another scene to dispatch."""
@@ -370,7 +567,8 @@ class ConditionalOperator(ConditionalOperatorLoader):
             with self._task_lock:
                 if not self.is_running or run_stop is not self._run_stop:
                     return
-                pending, self._pending_triggers = self._pending_triggers, {}
+                if getattr(self, '_managed_preemption', None) is None:
+                    pending, self._pending_triggers = self._pending_triggers, {}
             if pending:
                 state_records = [*state_records, *pending.values()]
 
@@ -408,6 +606,7 @@ class ConditionalOperator(ConditionalOperatorLoader):
             top_priority_record is not None
             and pending.get(top_priority_record.state_name) is top_priority_record
         )
+        interrupt_preemption: _ManagedPreemption | None = None
         if top_priority_record is None or deferred:
             # 没有场景需要触发 看是否需要打断当前操作
             with self._task_lock:
@@ -426,7 +625,17 @@ class ConditionalOperator(ConditionalOperatorLoader):
                         snapshot = self._state_snapshot(self.current_execution_info.interrupt_cal_tree, now)
                         log.debug(gt('复合中断条件满足，执行中断\n%(v)s', model='log'), {'v': '\n'.join(snapshot)})
                 if interrupt:
-                    self._stop_running_task()
+                    managed = (self._input_token is not None
+                               and getattr(self, '_managed_stop_token', None) is self._input_token)
+                    if managed and self.running_executor is not None:
+                        executor = self.running_executor
+                        ticket, claim = executor.claim_managed_stop()
+                        placeholder: Future[bool] = Future()
+                        interrupt_preemption = _ManagedPreemption(run_stop, executor, ticket, claim, placeholder)
+                        self._managed_preemption = interrupt_preemption
+                        self._task_future = placeholder
+                    else:
+                        self._stop_running_task()
                     bus = self._get_debug_trace_bus()
                     if bus is not None and bus.enabled:
                         bus.add_decision(
@@ -445,12 +654,12 @@ class ConditionalOperator(ConditionalOperatorLoader):
                         level="WARNING",
                     )
 
+        if interrupt_preemption is not None:
+            self._start_managed_preemption(interrupt_preemption)
+
         if top_priority_record is not None:
             trigger = _QueuedTrigger(run_stop, top_priority_record, deferred)
-            future = _od_conditional_op_executor.submit(
-                self._trigger_scene, top_priority_record.state_name, trigger
-            )
-            future.add_done_callback(thread_utils.handle_future_result)
+            self._submit_trigger(top_priority_record.state_name, trigger)
 
     @staticmethod
     def _state_snapshot(cal_tree: StateCalNode, now: float) -> list[str]:

@@ -165,6 +165,8 @@ def test_split_attack_interruption(
         finished.put(future)
 
     monkeypatch.setattr(op, '_on_task_done', done)
+    op._input_token = op._input_admission.start()
+    assert op._input_token is not None
     op.is_running = True
     with op._task_lock:
         old = op._start_task(info, id(op.normal_scene), time.time())
@@ -470,6 +472,8 @@ def test_cancel_during_mouse_settle(
         completed.put(future)
 
     monkeypatch.setattr(op, '_on_task_done', finish)
+    op._input_token = op._input_admission.start()
+    assert op._input_token is not None
     op.is_running = True
     with op._task_lock:
         old = op._start_task(info, id(scene), time.time())

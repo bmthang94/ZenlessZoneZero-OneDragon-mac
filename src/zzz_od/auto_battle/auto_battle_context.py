@@ -1,12 +1,14 @@
 from __future__ import annotations
 
+import os
 import threading
 import time
 from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext, suppress
 from functools import partial
 from typing import TYPE_CHECKING
+from uuid import uuid4
 
 import cv2
 import numpy as np
@@ -16,6 +18,15 @@ from one_dragon.base.conditional_operation.state_recorder import StateRecord
 from one_dragon.base.controller.macos_vhid import MouseCursorTrace, observe_mouse_input
 from one_dragon.base.debug.debug_trace_bus import TimelineTraceItem
 from one_dragon.base.matcher.match_result import MatchResult
+from one_dragon.base.operation.run_input_admission import (
+    RunInputAdmission,
+    RunInputRejected,
+    RunInputRevoked,
+    RunInputToken,
+    bind_cleanup_noop_device,
+    bind_run_cleanup,
+    bind_run_input,
+)
 from one_dragon.base.screen import screen_utils
 from one_dragon.base.screen.screen_area import ScreenArea
 from one_dragon.base.screen.screen_utils import FindAreaResultEnum
@@ -36,6 +47,7 @@ from zzz_od.auto_battle.auto_battle_state_record_service import (
     AutoBattleStateRecordService,
 )
 from zzz_od.auto_battle.auto_battle_target_context import AutoBattleTargetContext
+from zzz_od.auto_battle.managed_run_trace import ManagedRunIdentity, ManagedRunState
 from zzz_od.auto_battle.playcover_chain_capture import ChainFrameCapture
 from zzz_od.auto_battle.playcover_prompts import (
     MISSED_CHAIN_HUD_MAX_AGE,
@@ -177,10 +189,12 @@ class AutoBattleContext:
         self.target_context: AutoBattleTargetContext = AutoBattleTargetContext(self.ctx)
         self.atomic_op_factory: AtomicOpFactory = AtomicOpFactory(self)
         self.state_record_service: _BattleRecords = _BattleRecords()
+        self.input_admission: RunInputAdmission = RunInputAdmission()
 
         self._lifecycle_lock = threading.Lock()
         self._stop_generation: int = 0
         self._stopping: bool = False
+        self._last_cleanup_token: RunInputToken | None = None
         self._released_inputs: set[Callable[..., None]] = set()
         self.auto_op: AutoBattleOperator | None = None
         self._op_cache: dict[str, AutoBattleOperator] = {}  # 缓存自动战斗配置
@@ -259,6 +273,15 @@ class AutoBattleContext:
             sub_dir: 子文件夹
             op_name: 模板名称
         """
+        configuration = self.input_admission.reserve_configuration()
+        if configuration is None:
+            raise RuntimeError('Cannot replace the operator while an input run is active or draining')
+        try:
+            self._load_auto_op(op_name, sub_dir)
+        finally:
+            configuration.release()
+
+    def _load_auto_op(self, op_name: str, sub_dir: str) -> None:
         key = f'{sub_dir}-{op_name}'
         read_from_merged = self.ctx.battle_assistant_config.use_merged_file
         pending = self._verified_selection
@@ -317,11 +340,14 @@ class AutoBattleContext:
         self._launch_auto_battle(resume=True)
 
     def _launch_auto_battle(self, *, resume: bool) -> None:
+        if getattr(self, '_managed_launch_enabled', False):
+            self._launch_managed_auto_battle(resume=resume)
+            return
         # Take the generation before waiting behind another reset. A stop
         # also cancels launch requests that have not acquired the session lock.
         with self._lifecycle_lock:
             op = self.auto_op
-            if op is None or op.is_running or self._stopping:
+            if op is None or op.is_running or self._stopping or not self.input_admission.can_start():
                 return
             generation = self._stop_generation
 
@@ -346,6 +372,140 @@ class AutoBattleContext:
 
         # Audio starts outside the record lock. A complete stop and a later
         # restart can both occur here, so is_running alone is insufficient.
+        if started:
+            with self._lifecycle_lock:
+                if generation == self._stop_generation and op is self.auto_op and op.is_running:
+                    self.start_context_async()
+
+    def _launch_managed_auto_battle(self, *, resume: bool) -> None:
+        with self._lifecycle_lock:
+            prior_op = self.auto_op
+            prior_token = getattr(prior_op, '_managed_stop_token', None)
+            prior_controller = getattr(prior_op, '_managed_run_controller', None)
+            controller = self.ctx.controller
+            if prior_token is not None and (prior_op.is_running or prior_controller is not controller):
+                return
+        if prior_token is not None:
+            if not self.input_admission.can_retire_run(prior_token):
+                return
+            try:
+                if not controller.detach_run_input(self.input_admission, prior_token, pending=False):
+                    return
+            except RunInputRejected:
+                return
+        service = self.state_record_service
+        with service.session_lock:
+            with self._lifecycle_lock:
+                op = self.auto_op
+                controller = self.ctx.controller
+                if op is None or op.is_running or self._stopping or not self.input_admission.can_start():
+                    return
+                token = self.input_admission.reserve_launch()
+                if token is None:
+                    return
+                generation = self._stop_generation
+                pending = (op, controller, token, generation)
+                self._pending_managed_launch = pending
+            try:
+                if not resume:
+                    self.auto_ultimate_enabled = True
+                    self.init_battle_context()
+                service.started_at = time.time()
+                self._playcover_prompts = PlayCoverPrompts()
+                self._playcover_capture_frames.clear()
+                self._last_chain_capture_trace_at = 0
+                self._last_assist_capture_trace_at = 0
+                self.clear_all_states()
+                started_at = service.started_at
+            except BaseException:
+                with self._lifecycle_lock:
+                    if getattr(self, '_pending_managed_launch', None) is pending:
+                        self._pending_managed_launch = None
+                self.input_admission.abort_launch(token)
+                raise
+
+        registered = False
+        opened = False
+        started = False
+        run_state: ManagedRunState | None = None
+        try:
+            controller.register_run_input(self.input_admission, token)
+            registered = True
+            scope_owner = getattr(self, '_managed_scope_owner', None)
+            trace = getattr(self, '_managed_trace', None)
+            if scope_owner is not None:
+                run_context = getattr(self, '_managed_run_context', None)
+                if (trace is None or run_context is not self.ctx.run_context
+                        or getattr(run_context, 'input_handoff', None) is not None):
+                    raise RunInputRejected('The managed application scope changed')
+                run_state = ManagedRunState(ManagedRunIdentity.create(token.generation, started_at), token,
+                                            op, controller, run_context, scope_owner, trace, Future())
+            with service.session_lock, self._lifecycle_lock:
+                if (getattr(self, '_pending_managed_launch', None) is not pending
+                        or generation != self._stop_generation or op is not self.auto_op
+                        or controller is not self.ctx.controller or self._stopping
+                        or (run_state is not None and (getattr(self, '_managed_scope_owner', None) is not scope_owner
+                            or self.ctx.run_context is not run_state.run_context
+                            or getattr(run_state.run_context, 'input_handoff', None) is not None))
+                        or service.started_at != started_at):
+                    return
+                if not self.input_admission.open_launch(token):
+                    return
+                opened = True
+                self._pending_managed_launch = None
+                self._released_inputs.clear()
+                op._managed_stop_token = token
+                op._managed_run_controller = controller
+                op._input_token = token
+                if run_state is not None:
+                    self._managed_run_state = run_state
+                started = op.start_running_async(started_at=started_at, managed_token=token)
+        finally:
+            if not started:
+                with self._lifecycle_lock:
+                    if getattr(self, '_pending_managed_launch', None) is pending:
+                        self._pending_managed_launch = None
+                    if getattr(op, '_managed_stop_token', None) is token:
+                        op._managed_stop_token = None
+                    if run_state is not None and getattr(self, '_managed_run_state', None) is run_state:
+                        self._managed_run_state = None
+                    if opened:
+                        self._last_cleanup_token = token
+                if opened:
+                    cleanup = self.input_admission.close(token)
+                    if cleanup is not None:
+                        cleanup.finish()
+                if registered:
+                    if not opened or self.input_admission.can_retire_run(token):
+                        controller.detach_run_input(self.input_admission, token, pending=not opened)
+                    else:
+                        idle = self.input_admission.wait_closed_idle(
+                            token, lambda callback: _battle_state_check_executor.submit(callback),
+                        )
+
+                        def retire_aborted_run(done: Future[bool]) -> None:
+                            try:
+                                if done.result():
+                                    controller.detach_run_input(self.input_admission, token, pending=False)
+                            except Exception:
+                                self.input_admission.record_failure(token)
+
+                        idle.add_done_callback(retire_aborted_run)
+                        self._managed_abort_future = idle
+                if not opened:
+                    self.input_admission.abort_launch(token)
+
+        if started and run_state is not None:
+            try:
+                run_state.trace.write('start', run_state.identity, handoff='absent')
+            except Exception:
+                run_state.start_written.set_result(False)
+                self.input_admission.record_failure(token)
+                self.stop_auto_battle()
+                raise
+            else:
+                run_state.start_written.set_result(True)
+
         if started:
             with self._lifecycle_lock:
                 if generation == self._stop_generation and op is self.auto_op and op.is_running:
@@ -377,20 +537,333 @@ class AutoBattleContext:
         Returns:
             None
         """
+        self._stop_auto_battle(None, None)
+
+    def _stop_managed_operator(self, operator: AutoBattleOperator, token: RunInputToken) -> None:
+        self._stop_auto_battle(operator, token)
+
+    def _observe_managed_stop(
+        self, state: ManagedRunState, stop_id: str, generation: int, requested_ns: int,
+    ) -> None:
+        written: Future[bool] = Future()
+        self._managed_stop_written = written
+
+        def write_stop() -> None:
+            try:
+                if not state.start_written.result():
+                    raise RuntimeError('The start record failed')
+                state.trace.write('stop_issued', state.identity, stop_id=stop_id,
+                                  stop_generation=generation, requested_ns=requested_ns)
+            except Exception:
+                self.input_admission.record_failure(state.token)
+                written.set_result(False)
+            else:
+                written.set_result(True)
+
+        def schedule(_: Future[bool]) -> None:
+            try:
+                _battle_state_check_executor.submit(write_stop)
+            except Exception:
+                self.input_admission.record_failure(state.token)
+                written.set_result(False)
+
+        state.start_written.add_done_callback(schedule)
+
+    def _wait_for_managed_drain(
+        self, state: ManagedRunState, stop_id: str, generation: int, error: BaseException | None,
+    ) -> None:
+        token = state.token
+        terminal: Future[bool] = Future()
+        self._managed_drain_future = terminal
+        written = self._managed_stop_written
+        idle = self.input_admission.wait_closed_idle(
+            token, lambda callback: _battle_state_check_executor.submit(callback),
+        )
+        scheduling_lock = threading.Lock()
+        scheduled = False
+
+        def finish() -> None:
+            success = False
+            committed = False
+            admission_publication = None
+            controller_publication = None
+
+            def finish_publication() -> str | None:
+                issue = None
+                if controller_publication is not None:
+                    try:
+                        result = state.controller.end_run_input_publication(controller_publication)
+                        if result not in ('released', 'shutdown'):
+                            raise RunInputRejected('Controller publication capability is stale')
+                        if result == 'shutdown':
+                            issue = 'controller_shutdown'
+                    except Exception:
+                        issue = 'controller_handoff_failed'
+                    if issue is not None:
+                        self.input_admission.quarantine(token)
+                        with suppress(Exception):
+                            state.controller.quarantine_run_input_publication(controller_publication)
+                        if issue == 'controller_handoff_failed':
+                            with suppress(Exception):
+                                state.controller._settle_run_input_publication(controller_publication)
+                if admission_publication is not None:
+                    try:
+                        if not self.input_admission.end_publication(admission_publication):
+                            raise RunInputRejected('Admission publication capability is stale')
+                    except Exception:
+                        self.input_admission.quarantine(token)
+                        if controller_publication is not None:
+                            with suppress(Exception):
+                                state.controller.quarantine_run_input_publication(controller_publication)
+                        issue = 'admission_handoff_failed' if issue is None else 'multiple_handoff_failures'
+                return issue
+
+            try:
+                if error is not None or not idle.result() or not written.result():
+                    raise RunInputRejected('Managed cleanup did not drain')
+                with self._lifecycle_lock:
+                    valid = (self._managed_run_state is state and self.auto_op is state.operator
+                             and self._stop_generation == generation and not self._stopping
+                             and self.ctx.controller is state.controller and self.ctx.run_context is state.run_context
+                             and getattr(state.run_context, 'input_handoff', None) is None
+                             and getattr(self, '_managed_scope_owner', None) is state.scope_owner
+                             and state.identity.pid == os.getpid()
+                             and self.state_record_service.started_at == state.identity.session_started
+                             and getattr(state.operator, '_input_token', None) is token)
+                if not valid or not self.input_admission.begin_retirement(token):
+                    raise RunInputRejected('Managed run identity changed')
+                helper = state.controller.managed_run_helper(self.input_admission, token)
+                if not state.controller.detach_run_input(self.input_admission, token, pending=False,
+                                                         retain_gate=True, expected_helper=helper):
+                    raise RunInputRejected('Managed controller could not be retired')
+                if state.controller.managed_run_helper(self.input_admission, token) is not helper:
+                    raise RunInputRejected('The managed helper changed during retirement')
+                if not state.controller.finish_run_input_retirement(self.input_admission, token, helper):
+                    raise RunInputRejected('Managed controller retirement could not finish')
+                admission_publication = self.input_admission.prepare_publication(token)
+                if not admission_publication:
+                    raise RunInputRejected('Managed admission publication gate could not be claimed')
+                controller_publication = state.controller.prepare_run_input_publication(self.input_admission, token)
+                if not controller_publication:
+                    raise RunInputRejected('Managed controller publication gate could not be claimed')
+                if not state.controller.release_run_input_retirement(self.input_admission, token):
+                    raise RunInputRejected('Managed controller retirement gate changed')
+                if not self.input_admission.end_retirement(token):
+                    raise RunInputRejected('Managed admission retirement reservation changed')
+                with self._lifecycle_lock:
+                    valid = (self._managed_run_state is state and self.auto_op is state.operator
+                             and self._stop_generation == generation and not self._stopping
+                             and self.ctx.controller is state.controller and self.ctx.run_context is state.run_context
+                             and getattr(state.run_context, 'input_handoff', None) is None
+                             and getattr(self, '_managed_scope_owner', None) is state.scope_owner
+                             and state.identity.pid == os.getpid()
+                             and self.state_record_service.started_at == state.identity.session_started
+                             and getattr(state.operator, '_input_token', None) is token)
+                if not valid:
+                    raise RunInputRejected('Managed run changed during retirement')
+                if not self.input_admission.publication_valid(admission_publication, token):
+                    raise RunInputRejected('Managed admission changed before publication')
+                if not state.controller.run_input_publication_valid(controller_publication, helper):
+                    raise RunInputRejected('Managed controller changed before publication')
+                # Both gates prevent new input until the completed record is written.
+                # Every operation that can reject retirement has already succeeded.
+                state.trace.write('stop_complete', state.identity, stop_id=stop_id,
+                                  stop_generation=generation, handoff='absent', helper_ack='not_asserted',
+                                  physical_neutral='unverified')
+                committed = True
+                success = True
+                with self._lifecycle_lock:
+                    self._managed_run_state = None
+                    self._managed_trace = None
+                    state.scope_owner._managed_trace = None
+                    state.operator._managed_stop_token = None
+                    if getattr(state.scope_owner, '_managed_finished', False):
+                        self._managed_launch_enabled = False
+                        self._managed_scope_owner = None
+                close_failed = False
+                try:
+                    state.trace.close()
+                except Exception:
+                    close_failed = True
+                    self.input_admission.quarantine(token)
+                    with suppress(Exception):
+                        state.controller.quarantine_run_input_publication(controller_publication)
+                issue = finish_publication()
+                if close_failed:
+                    issue = 'trace_close_failed' if issue is None else 'multiple_handoff_failures'
+                self._managed_handoff_failure = issue
+                if issue is not None and issue != 'controller_shutdown':
+                    log.error('Managed run completed, but publication handoff failed: %s', issue)
+                    success = False
+            except Exception:
+                if not committed:
+                    self.input_admission.quarantine(token)
+                    if controller_publication is not None:
+                        with suppress(Exception):
+                            state.controller.quarantine_run_input_publication(controller_publication)
+                    try:
+                        if written.done() and written.result():
+                            state.trace.write('stop_incomplete', state.identity, stop_id=stop_id,
+                                              stop_generation=generation, reason='drain_or_identity_failed')
+                    except Exception:
+                        pass
+                    issue = finish_publication()
+                    self._managed_handoff_failure = issue or 'retirement_failed'
+                    with suppress(Exception):
+                        state.trace.close()
+                else:
+                    self.input_admission.quarantine(token)
+                    if controller_publication is not None:
+                        with suppress(Exception):
+                            state.controller.quarantine_run_input_publication(controller_publication)
+                    self._managed_handoff_failure = 'post_commit_finalization_failed'
+                    with suppress(Exception):
+                        finish_publication()
+                    success = False
+            terminal.set_result(success)
+
+        def schedule_if_ready(_: Future[bool]) -> None:
+            nonlocal scheduled
+            with scheduling_lock:
+                if scheduled or not idle.done() or not written.done():
+                    return
+                scheduled = True
+            try:
+                _battle_state_check_executor.submit(finish)
+            except Exception:
+                self.input_admission.record_failure(token)
+                terminal.set_result(False)
+
+        idle.add_done_callback(schedule_if_ready)
+        written.add_done_callback(schedule_if_ready)
+
+    def _stop_auto_battle(
+        self, expected_operator: AutoBattleOperator | None, expected_token: RunInputToken | None,
+    ) -> None:
         # Invalidate pending launches before releasing inputs. Release can
         # publish records and must not hold the lifecycle or session lock.
+        stop_requested_ns = time.monotonic_ns()
+        stop_id = uuid4().hex
         with self._lifecycle_lock:
             if self._stopping:
                 return
-            self._stopping = True
-            self._stop_generation += 1
+            if expected_operator is None and getattr(self, '_pending_managed_launch', None) is not None:
+                self._pending_managed_launch = None
+                self._stop_generation += 1
+                return
             op = self.auto_op
+            token = getattr(op, '_input_token', None)
+            if expected_operator is not None and (op is not expected_operator or token is not expected_token):
+                return
+            if token is not None and token is self._last_cleanup_token:
+                return
+            cleanup_lease = self.input_admission.retain_cleanup(token) if token is not None else None
+            if token is not None and cleanup_lease is None:
+                raise RuntimeError('Cannot clean up a superseded input run')
+            self._stopping = True
+            if token is not None:
+                self._last_cleanup_token = token
+            self._stop_generation += 1
+            managed = token is not None and getattr(op, '_managed_stop_token', None) is token
+            state = getattr(self, '_managed_run_state', None)
+            if state is not None and (state.operator is not op or state.token is not token):
+                state = None
+            stop_generation = self._stop_generation
+            cleanup = self.input_admission.close(token, reserve_retirement=state is not None) if managed else None
+            if managed and cleanup is None:
+                self._stopping = False
+                if cleanup_lease is not None:
+                    cleanup_lease.release(failed=True)
+                return
+        failed = False
+        if managed:
+            if state is not None:
+                self._observe_managed_stop(state, stop_id, stop_generation, stop_requested_ns)
+
+            def release_context() -> None:
+                controller = getattr(op, '_managed_run_controller', None)
+                if controller is not None and controller is not self.ctx.controller:
+                    raise RunInputRejected('The managed controller was replaced')
+                helper = controller.managed_run_helper(self.input_admission, token) if controller is not None else None
+                scope = helper if helper is not None else controller
+                with bind_cleanup_noop_device(scope) if scope is not None else nullcontext():
+                    self.stop_context()
+
+            outcome: Future[None] = Future()
+            self._managed_cleanup_future = outcome
+
+            def complete(error: BaseException | None) -> None:
+                cleanup.finish(failed=error is not None)
+                if cleanup_lease is not None:
+                    cleanup_lease.release(failed=error is not None)
+                with self._lifecycle_lock:
+                    self._stopping = False
+                if state is not None:
+                    self._wait_for_managed_drain(state, stop_id, stop_generation, error)
+                if error is None:
+                    outcome.set_result(None)
+                else:
+                    outcome.set_exception(error)
+
+            def finish_context(ticket: Future[None] | None, prior_error: BaseException | None) -> None:
+                errors: list[BaseException] = []
+                if prior_error is not None:
+                    errors.append(prior_error)
+                if ticket is not None:
+                    try:
+                        ticket.result()
+                    except BaseException as exc:
+                        errors.append(exc)
+                try:
+                    with bind_run_cleanup(cleanup):
+                        release_context()
+                except BaseException as exc:
+                    errors.append(exc)
+                error = errors[0] if len(errors) == 1 else BaseExceptionGroup('Auto Battle cleanup failed', errors) if errors else None
+                complete(error)
+
+            def schedule_context(ticket: Future[None]) -> None:
+                try:
+                    _battle_state_check_executor.submit(finish_context, ticket, None)
+                except BaseException as exc:
+                    complete(exc)
+
+            def finish_managed() -> None:
+                try:
+                    with bind_run_cleanup(cleanup):
+                        ticket = op._stop_managed_owned(cleanup)
+                except BaseException as exc:
+                    finish_context(None, exc)
+                    return
+                if ticket is not None and not ticket.done():
+                    ticket.add_done_callback(schedule_context)
+                else:
+                    finish_context(ticket, None)
+
+            try:
+                _battle_state_check_executor.submit(finish_managed)
+            except BaseException as exc:
+                complete(exc)
+                raise
+            outcome.add_done_callback(thread_utils.handle_future_result)
+            return
         try:
             if op is None:
                 self.stop_context()
             else:
-                _cleanup(op.stop_running, self.stop_context)
+                stop_with_context = getattr(op, 'stop_running_with_context', None)
+                if stop_with_context is None:
+                    _cleanup(op.stop_running, self.stop_context)
+                else:
+                    stop_with_context(self.stop_context)
+        except BaseException:
+            failed = True
+            raise
         finally:
+            if cleanup is not None:
+                cleanup.finish(failed=failed)
+            if cleanup_lease is not None:
+                cleanup_lease.release(failed=failed)
             with self._lifecycle_lock:
                 self._stopping = False
 
@@ -1351,7 +1824,11 @@ class AutoBattleContext:
         if screen is None:
             return self.last_check_in_battle
 
-        generation = self._stop_generation
+        with self._lifecycle_lock:
+            generation = self._stop_generation
+            detector_operator = self.auto_op
+            detector_token = getattr(detector_operator, '_input_token', None)
+            detector_session = self.state_record_service.started_at
         timing = self._playcover_capture_timing(screenshot_time)
         if timing is not None:
             timing.mark('battle_check_start_ms')
@@ -1429,9 +1906,23 @@ class AutoBattleContext:
             if timing is not None:
                 timing.mark('agent_queued_ms')
             if targeted_playcover:
-                future_list.append(_battle_state_check_executor.submit(
-                    self._check_playcover_agent_and_assist, screen, screenshot_time, generation,
-                ))
+                if detector_token is not None:
+                    lease = self.input_admission.acquire(detector_token)
+                    if lease is not None:
+                        try:
+                            future = _battle_state_check_executor.submit(
+                                self._check_playcover_for_run, screen, screenshot_time, generation,
+                                detector_session, detector_operator, detector_token,
+                            )
+                        except BaseException:
+                            lease.release(failed=True)
+                            raise
+                        lease.until_done(future)
+                        future_list.append(future)
+                elif detector_operator is None or not detector_operator.is_running:
+                    future_list.append(_battle_state_check_executor.submit(
+                        self._check_playcover_agent_and_assist, screen, screenshot_time, generation,
+                    ))
             else:
                 future_list.append(_battle_state_check_executor.submit(
                     self.agent_context.check_agent_related, screen, screenshot_time,
@@ -1456,13 +1947,31 @@ class AutoBattleContext:
             if not targeted_playcover:
                 run_context = getattr(self.ctx, 'run_context', None)
                 handoff = getattr(run_context, 'input_handoff', None)
-                if handoff is None:
-                    future_list.append(_battle_state_check_executor.submit(self.check_chain_attack, screen, screenshot_time))
-                else:
-                    future_list.append(handoff.submit_worker(
-                        _battle_state_check_executor,
-                        lambda: self.check_chain_attack(screen, screenshot_time),
-                    ))
+                if detector_token is not None:
+                    lease = self.input_admission.acquire(detector_token)
+                    if lease is not None:
+                        def check_chain() -> None:
+                            self._check_chain_for_run(
+                                screen, screenshot_time, generation, detector_session,
+                                detector_operator, detector_token,
+                            )
+
+                        try:
+                            future = (_battle_state_check_executor.submit(check_chain) if handoff is None
+                                      else handoff.submit_worker(_battle_state_check_executor, check_chain))
+                        except BaseException:
+                            lease.release(failed=True)
+                            raise
+                        lease.until_done(future)
+                        future_list.append(future)
+                elif detector_operator is None or not detector_operator.is_running:
+                    if handoff is None:
+                        future_list.append(_battle_state_check_executor.submit(self.check_chain_attack, screen, screenshot_time))
+                    else:
+                        future_list.append(handoff.submit_worker(
+                            _battle_state_check_executor,
+                            lambda: self.check_chain_attack(screen, screenshot_time),
+                        ))
 
             # 战斗结束
             check_battle_end = check_battle_end_normal_result or check_battle_end_hollow_result or check_battle_end_defense_result
@@ -1487,6 +1996,29 @@ class AutoBattleContext:
 
         return in_battle
 
+    def _check_playcover_for_run(
+        self, screen: MatLike, screenshot_time: float, generation: int, session: float,
+        operator: AutoBattleOperator, token: RunInputToken,
+    ) -> None:
+        if (self._stopping or generation != self._stop_generation or operator is not self.auto_op
+                or session != self.state_record_service.started_at or screenshot_time < session):
+            return
+        try:
+            with bind_run_input(self.input_admission, token):
+                self._check_playcover_agent_and_assist(screen, screenshot_time, generation)
+        except RunInputRevoked:
+            return
+
+    def _check_chain_for_run(
+        self, screen: MatLike, screenshot_time: float, generation: int, session: float,
+        operator: AutoBattleOperator, token: RunInputToken,
+    ) -> None:
+        if (self._stopping or generation != self._stop_generation or operator is not self.auto_op
+                or session != self.state_record_service.started_at or screenshot_time < session):
+            return
+        with bind_run_input(self.input_admission, token):
+            self.check_chain_attack(screen, screenshot_time)
+
     def check_chain_attack(self, screen: MatLike, screenshot_time: float) -> None:
         """
         识别连携技
@@ -1501,6 +2033,8 @@ class AutoBattleContext:
             self._last_check_chain_time = screenshot_time
 
             self._check_chain_attack_in_parallel(screen, screenshot_time)
+        except RunInputRevoked:
+            return
         except Exception:
             log.error(gt('识别连携技出错', model='log'), exc_info=True)
         finally:

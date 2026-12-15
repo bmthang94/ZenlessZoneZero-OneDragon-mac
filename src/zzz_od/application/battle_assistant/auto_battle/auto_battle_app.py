@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import os
 from contextlib import suppress
+from pathlib import Path
 from time import perf_counter_ns, time
 from typing import TYPE_CHECKING, ClassVar
 
@@ -10,11 +12,16 @@ from one_dragon.base.operation.operation_base import OperationResult
 from one_dragon.base.operation.operation_edge import node_from
 from one_dragon.base.operation.operation_node import operation_node
 from one_dragon.base.operation.operation_round_result import OperationRoundResult
+from one_dragon.utils.log_utils import log
 from zzz_od.application.battle_assistant.auto_battle import auto_battle_const
+from zzz_od.application.battle_assistant.auto_battle.managed_p3_scope import (
+    verify_managed_p3,
+)
 from zzz_od.application.battle_assistant.battle_assistant_input_mode import (
     apply_battle_assistant_input_mode,
 )
 from zzz_od.application.zzz_application import ZApplication
+from zzz_od.auto_battle.managed_run_trace import ManagedRunTrace
 from zzz_od.auto_battle.playcover_chain_capture import capture_from_environment
 from zzz_od.auto_battle.playcover_prompts import PlayCoverCaptureTiming
 from zzz_od.controller.button_dispatch import playcover_trace_enabled, trace_playcover
@@ -41,6 +48,11 @@ class AutoBattleApp(ZApplication):
         )
         self._capture_timing: PlayCoverCaptureTiming | None = None
         self._chain_capture_paused: bool = False
+        self._managed_requested: bool = False
+        self._managed_started: bool = False
+        self._managed_starting: bool = False
+        self._managed_finished: bool = False
+        self._managed_trace: ManagedRunTrace | None = None
 
     def handle_init(self) -> None:
         """
@@ -65,22 +77,79 @@ class AutoBattleApp(ZApplication):
         加载战斗指令
         :return:
         """
+        battle = self.ctx.auto_battle_context
+        requested = os.environ.get('OD_REMIELLE_GUARDED_RUN')
+        self._managed_requested = requested is not None
+        self._managed_started = False
+        self._managed_finished = False
+        if self._managed_requested and requested != '1':
+            log.warning('Managed P3 admission refused: invalid opt-in')
+            return self.round_fail(status='Managed P3 refused: invalid opt-in')
+        name = self.ctx.battle_assistant_config.auto_battle_config
+        pending = getattr(battle, '_verified_selection', None)
+        verified = pending is not None and pending[0] == name
+        if self._managed_requested and not verified:
+            log.warning('Managed P3 admission refused: verified selection required')
+            return self.round_fail(status='Managed P3 refused: verified selection required')
         try:
-            self.ctx.auto_battle_context.init_auto_op(
+            battle.init_auto_op(
                 sub_dir='auto_battle',
-                op_name=self.ctx.battle_assistant_config.auto_battle_config,
+                op_name=name,
             )
-            self.ctx.auto_battle_context.auto_ultimate_enabled = self.ctx.battle_assistant_config.auto_ultimate_enabled
+            battle.auto_ultimate_enabled = self.ctx.battle_assistant_config.auto_ultimate_enabled
+            if self._managed_requested:
+                verify_managed_p3(self.ctx, battle.auto_op, verified_selection=verified)
+                trace_path = os.environ.get('OD_REMIELLE_GUARD_TRACE')
+                if not trace_path:
+                    raise ValueError('Managed P3 requires a private trace file')
+                self._managed_trace = ManagedRunTrace(Path(trace_path))
+                battle.auto_op._managed_handoff = getattr(self.ctx.run_context, 'input_handoff', None)
+                battle._managed_scope_owner = self
+                battle._managed_trace = self._managed_trace
+                battle._managed_run_context = self.ctx.run_context
+                battle._managed_handoff = battle.auto_op._managed_handoff
+                battle._managed_launch_enabled = True
         except Exception:
             # 捕获异常，显式返回 Fail，防止框架自动重试
+            if self._managed_requested:
+                if self._managed_trace is not None:
+                    self._managed_trace.close()
+                    self._managed_trace = None
+                log.warning('Managed P3 admission refused: selection or scope validation failed')
+                return self.round_fail(status='Managed P3 refused: selection or scope validation failed')
             return self.round_fail(status='加载指令失败')
 
         self.ctx.dispatch_event(
             AutoBattleApp.EVENT_OP_LOADED,
             self.ctx.auto_battle_context.auto_op,
         )
-        self.ctx.auto_battle_context.start_auto_battle()
-        battle = self.ctx.auto_battle_context
+        try:
+            self._managed_starting = self._managed_requested
+            battle.start_auto_battle()
+        except Exception:
+            if self._managed_requested:
+                if not battle.auto_op.is_running and getattr(battle, '_managed_run_state', None) is None:
+                    battle._managed_launch_enabled = False
+                    if self._managed_trace is not None:
+                        self._managed_trace.close()
+                        self._managed_trace = None
+                log.warning('Managed P3 admission refused: launch failed')
+                return self.round_fail(status='Managed P3 refused: launch failed')
+            raise
+        finally:
+            self._managed_starting = False
+        if self._managed_requested:
+            op = battle.auto_op
+            if not op.is_running or getattr(op, '_managed_stop_token', None) is not op._input_token:
+                if getattr(battle, '_managed_run_state', None) is None:
+                    battle._managed_launch_enabled = False
+                    if self._managed_trace is not None:
+                        self._managed_trace.close()
+                        self._managed_trace = None
+                log.warning('Managed P3 admission refused: launch was not committed')
+                return self.round_fail(status='Managed P3 refused: launch was not committed')
+            self._managed_started = True
+            log.info('Managed P3 admission enabled')
         self._chain_capture_paused = False
         try:
             battle._chain_frame_capture = capture_from_environment(
@@ -171,13 +240,25 @@ class AutoBattleApp(ZApplication):
 
     def handle_pause(self, e=None):
         try:
-            self.ctx.auto_battle_context.stop_auto_battle()
+            if not self._managed_requested or self._managed_started or self._managed_starting:
+                self.ctx.auto_battle_context.stop_auto_battle()
         finally:
             self._end_chain_capture('paused')
 
     def handle_resume(self, e=None):
         if self.current_node.node is not None and self.current_node.node.cn == '画面识别':
-            self.ctx.auto_battle_context.resume_auto_battle()
+            battle = self.ctx.auto_battle_context
+            if self._managed_requested:
+                if getattr(battle, '_managed_run_state', None) is not None or not battle.input_admission.can_start():
+                    log.warning('Managed P3 resume refused: the previous run has not retired')
+                    return
+                try:
+                    self._managed_trace = ManagedRunTrace(Path(os.environ['OD_REMIELLE_GUARD_TRACE']))
+                    battle._managed_trace = self._managed_trace
+                except Exception:
+                    log.warning('Managed P3 resume refused: trace unavailable')
+                    return
+            battle.resume_auto_battle()
             if self._chain_capture_paused:
                 with suppress(Exception):
                     trace_playcover('chain_capture_resume_uncovered', reason='capture_ended_on_pause')
@@ -200,7 +281,20 @@ class AutoBattleApp(ZApplication):
         # try/finally 保证基类 after_operation_done 必跑(运行记录/通知/APPLICATION_STOP),
         # 即便 stop_auto_battle(多步收尾)抛异常也不跳过(CodeRabbit review)。
         try:
-            self.ctx.auto_battle_context.stop_auto_battle()
+            self._managed_finished = True
+            if not self._managed_requested or self._managed_started or self._managed_starting:
+                self.ctx.auto_battle_context.stop_auto_battle()
         finally:
+            battle = self.ctx.auto_battle_context
+            with battle._lifecycle_lock:
+                if (self._managed_requested and getattr(battle, '_managed_scope_owner', None) is self
+                        and getattr(battle, '_managed_run_state', None) is None):
+                    battle._managed_launch_enabled = False
+                    battle._managed_scope_owner = None
+                    trace, self._managed_trace = self._managed_trace, None
+                else:
+                    trace = None
+            if trace is not None:
+                trace.close()
             self._end_chain_capture('session_ended')
             ZApplication.after_operation_done(self, result)

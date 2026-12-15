@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import os
 import time
+from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import nullcontext
 from contextvars import ContextVar
 from threading import Event, Lock
 from typing import TYPE_CHECKING, Any
@@ -15,6 +17,14 @@ from one_dragon.base.conditional_operation.operator import (
     _QueuedTrigger,
 )
 from one_dragon.base.conditional_operation.state_recorder import StateRecord
+from one_dragon.base.operation.run_input_admission import (
+    RunInputCleanup,
+    RunInputRejected,
+    RunInputRevoked,
+    RunInputToken,
+    bind_run_cleanup,
+    bind_run_input,
+)
 from one_dragon.utils import thread_utils
 from one_dragon.utils.i18_utils import gt
 from one_dragon.utils.log_utils import log
@@ -126,6 +136,8 @@ class AutoBattleOperator(ConditionalOperator):
         self._pending_start: Event | None = None
         self._stop_event = Event()
         self._periodic_generation: int = 0  # 会话代际计数器
+        self._input_admission = ctx.input_admission
+        self._periodic_tokens: dict[int, RunInputToken] = {}
         self._guard_states: set[str] = set()
         self._guard_started_at: float = 0.0
 
@@ -531,29 +543,58 @@ class AutoBattleOperator(ConditionalOperator):
             return max(self._guard_started_at, since)
         return self._guard_started_at
 
-    def start_running_async(self, *, started_at: float | None = None) -> bool:
+    def start_running_async(self, *, started_at: float | None = None,
+                            managed_token: RunInputToken | None = None) -> bool:
         with self._lifecycle_lock:
             if self.is_running or self._pending_start is not None:
                 return False
             if not self._inited:
+                if managed_token is not None:
+                    return False
                 return super().start_running_async()
+            token = managed_token if managed_token is not None else self._input_admission.start()
+            if token is None:
+                return False
+            if managed_token is not None and not self._input_admission.is_open(token):
+                return False
+            self._input_token = token
             ready = self._pending_start = Event()
             generation = self._periodic_generation + 1
+            self._periodic_tokens[generation] = token
 
         # Reserve the periodic worker before the scheduler can accept any input.
         # A stop or a newer start may supersede us during submission.
         started = False
+        lifetime = self._input_admission.acquire_lifetime(token) if managed_token is not None else None
+        if managed_token is not None and lifetime is None:
+            with self._lifecycle_lock:
+                if self._pending_start is ready:
+                    self._pending_start = None
+                self._periodic_tokens.pop(generation, None)
+            ready.set()
+            return False
 
         def run_when_ready() -> None:
-            ready.wait()
-            if started and generation == self._periodic_generation:
-                self.operate_periodically(generation)
+            try:
+                ready.wait()
+                if started and generation == self._periodic_generation:
+                    self.operate_periodically(generation)
+            finally:
+                with self._lifecycle_lock:
+                    self._periodic_tokens.pop(generation, None)
 
         try:
             run_context = getattr(self.ctx.ctx, 'run_context', None)
             handoff = getattr(run_context, 'input_handoff', None)
+            if managed_token is not None:
+                expected_handoff = getattr(self, '_managed_handoff', None)
+                if handoff is not expected_handoff:
+                    raise RuntimeError('The managed input handoff was replaced')
+                handoff = expected_handoff
             future = (_auto_battle_operator_executor.submit(run_when_ready) if handoff is None
                       else handoff.submit_worker(_auto_battle_operator_executor, run_when_ready))
+            if lifetime is not None:
+                lifetime.until_done(future)
             future.add_done_callback(thread_utils.handle_future_result)
             with self._lifecycle_lock:
                 if self._pending_start is not ready:
@@ -566,9 +607,15 @@ class AutoBattleOperator(ConditionalOperator):
                     self._stop_event.clear()
                 return started
         finally:
+            if lifetime is not None and not lifetime._bound:
+                lifetime.release(failed=True)
             with self._lifecycle_lock:
                 if self._pending_start is ready:
                     self._pending_start = None
+            if not started:
+                cleanup = self._input_admission.close(token)
+                if cleanup is not None:
+                    cleanup.finish()
             ready.set()
 
     def operate_periodically(self, generation: int) -> None:
@@ -579,6 +626,10 @@ class AutoBattleOperator(ConditionalOperator):
         2. 转向 - 有机会找到后方太远的敌人；迷失之地可以转动下层入口
         :return:
         """
+        with self._lifecycle_lock:
+            input_token = self._periodic_tokens.get(generation)
+        if input_token is None:
+            return
         if self.auto_lock_interval <= 0 and self.auto_turn_interval <= 0:  # 不开启自动锁定 和 自动转向
             return
         lock_op = AtomicBtnLock(self.ctx)
@@ -595,21 +646,63 @@ class AutoBattleOperator(ConditionalOperator):
             if not self.is_running:
                 break
             if self.auto_lock_interval > 0 and now - self.last_lock_time > self.auto_lock_interval:
-                lock_op.execute()
-                self.last_lock_time = now
+                lease = self._input_admission.acquire(input_token)
+                if lease is None:
+                    if self._input_admission.is_paused(input_token):
+                        if self._stop_event.wait(timeout=0.2):
+                            break
+                        continue
+                    return
+                try:
+                    with bind_run_input(self._input_admission, input_token):
+                        lock_op.execute()
+                except RunInputRevoked:
+                    lease.release()
+                    if self._input_admission.is_paused(input_token):
+                        if self._stop_event.wait(timeout=0.2):
+                            break
+                        continue
+                    return
+                except BaseException:
+                    lease.release(failed=True)
+                    raise
+                else:
+                    self.last_lock_time = now
+                    lease.release()
                 any_done = True
             if not self.is_running:
                 break
             if self.auto_turn_interval > 0 and now - self.last_turn_time > self.auto_turn_interval:
-                turn_op.execute()
-                self.last_turn_time = now
+                lease = self._input_admission.acquire(input_token)
+                if lease is None:
+                    if self._input_admission.is_paused(input_token):
+                        if self._stop_event.wait(timeout=0.2):
+                            break
+                        continue
+                    return
+                try:
+                    with bind_run_input(self._input_admission, input_token):
+                        turn_op.execute()
+                except RunInputRevoked:
+                    lease.release()
+                    if self._input_admission.is_paused(input_token):
+                        if self._stop_event.wait(timeout=0.2):
+                            break
+                        continue
+                    return
+                except BaseException:
+                    lease.release(failed=True)
+                    raise
+                else:
+                    self.last_turn_time = now
+                    lease.release()
                 any_done = True
 
             if not any_done:
                 if self._stop_event.wait(timeout=0.2):
                     break
 
-    def _on_normal_scene_idle(self, trigger_time: float) -> None:
+    def _on_normal_scene_idle(self, trigger_time: float, input_token: RunInputToken | None = None) -> None:
         """战斗中未匹配到执行信息时兜底普攻，避免角色站立不动。"""
         if not self.is_running or self.running_executor_cnt.get() > 0:
             return
@@ -621,22 +714,83 @@ class AutoBattleOperator(ConditionalOperator):
         now = time.time()
         if now - self._last_fallback_attack_time < FALLBACK_ATTACK_INTERVAL:
             return
-        self._last_fallback_attack_time = now
-
         controller = self.ctx.ctx.controller
         if controller is None:
             return
-        controller.normal_attack()
+        if input_token is None:
+            return
+        lease = self._input_admission.acquire(input_token)
+        if lease is None:
+            return
+        try:
+            self._last_fallback_attack_time = now
+            with bind_run_input(self._input_admission, input_token):
+                controller.normal_attack()
+        except RunInputRevoked:
+            lease.release()
+            return
+        except BaseException:
+            lease.release(failed=True)
+            raise
+        else:
+            lease.release()
+
+    def _end_run(self) -> None:
+        super()._end_run()
+        token = self._input_token
+        if token is not None:
+            cleanup = self._input_admission.close(token)
+            if cleanup is not None:
+                cleanup.finish(failed=True)
 
     def stop_running(self) -> None:
         """
         停止执行
         """
+        token = getattr(self, '_managed_stop_token', None)
+        if token is not None:
+            self.ctx._stop_managed_operator(self, token)
+            return
+        self._stop_running_with_context(None)
+
+    def _stop_managed_owned(self, cleanup: RunInputCleanup) -> Future[None] | None:
+        if cleanup._owner is not self._input_admission or cleanup._token is not self._input_token:
+            raise RunInputRejected('The cleanup does not belong to this input run')
         with self._lifecycle_lock:
             self._pending_start = None
             self._periodic_generation += 1
             self._stop_event.set()
-        super().stop_running()
+        return super().stop_running_managed()
+
+    def stop_running_with_context(self, context_cleanup: Callable[[], None]) -> None:
+        self._stop_running_with_context(context_cleanup)
+
+    def _stop_running_with_context(self, context_cleanup: Callable[[], None] | None) -> None:
+        from zzz_od.auto_battle.auto_battle_context import _cleanup
+
+        with self._lifecycle_lock:
+            token = self._input_token
+            cleanup = self._input_admission.close(token) if token is not None else None
+            self._pending_start = None
+            self._periodic_generation += 1
+            self._stop_event.set()
+        if token is not None and cleanup is None:
+            if context_cleanup is not None:
+                context_cleanup()
+            return
+        try:
+            with bind_run_cleanup(cleanup) if cleanup is not None else nullcontext():
+                if context_cleanup is None:
+                    super().stop_running()
+                else:
+                    _cleanup(super().stop_running, context_cleanup)
+        except BaseException:
+            if cleanup is not None:
+                cleanup.finish(failed=True)
+            raise
+        else:
+            if cleanup is not None:
+                cleanup.finish()
 
     @staticmethod
     def after_app_shutdown() -> None:

@@ -5,18 +5,29 @@ import sys
 import threading
 import time
 from collections import deque
+from contextlib import nullcontext
 from typing import TYPE_CHECKING
 from weakref import ref
 
 import pyautogui
 from cv2.typing import MatLike
 
-from one_dragon.base.controller.macos_vhid import MouseClickTrace, observe_mouse_input
+from one_dragon.base.controller.macos_vhid import (
+    MouseClickTrace,
+    observe_mouse_input,
+    resolve_macos_hid_key,
+)
+from one_dragon.base.controller.pc_button import pc_button_utils
 from one_dragon.base.controller.pc_button.keyboard_mouse_controller import (
     KeyboardMouseController,
 )
 from one_dragon.base.controller.pc_controller_base import PcControllerBase
 from one_dragon.base.geometry.point import Point
+from one_dragon.base.operation.run_input_admission import (
+    RunInputRejected,
+    bind_run_hold,
+    is_run_cleanup,
+)
 from one_dragon.utils import cv2_utils
 from zzz_od.config.game_config import GameConfig
 from zzz_od.const import game_const
@@ -25,6 +36,7 @@ from zzz_od.controller.button_dispatch import (
     check_dispatch,
     check_release,
     current_input_trace_id,
+    is_cleanup_dispatch,
     playcover_trace_enabled,
     trace_playcover,
 )
@@ -150,12 +162,55 @@ class ZPcController(PcControllerBase):
         """按住键:触屏模式下移动键改为按住摇杆偏转。"""
         if self._route_touch_key(key, 'press', press_time):
             return
+        dispatch = None
+        pending = None
+        if (sys.platform == 'darwin' and press_time is None
+                and getattr(self, '_managed_run_input', None) is not None):
+            dispatch = check_dispatch()
+            if dispatch is not None:
+                helper = self._get_mac_virtual_hid_mouse()
+                if pc_button_utils.is_mouse_button(key):
+                    button = pc_button_utils.get_mouse_button(key).name
+                    button_id = {'left': 1, 'right': 2, 'middle': 3}[button]
+                    resource = f'mouse:{button_id}'
+                else:
+                    kind, code = resolve_macos_hid_key(key)
+                    resource = f'{kind}:{code}'
+                pending = (key, helper, resource)
+                dispatch.managed_pending = pending
         PcControllerBase.btn_press(self, key, press_time)
+        if dispatch is not None and pending is not None:
+            _, helper, resource = pending
+            hold = helper.capture_run_hold(resource, action=dispatch)
+            if hold is not None:
+                dispatch.managed_hold = (key, helper, hold)
 
     def btn_release(self, key: str) -> None:
         """释放键:触屏模式下移动键松开摇杆回中。"""
         if self._route_touch_key(key, 'release', None):
             return
+        if sys.platform == 'darwin' and getattr(self, '_managed_run_input', None) is not None:
+            dispatch = check_dispatch()
+            stored = dispatch.managed_hold if dispatch is not None else None
+            pending = dispatch.managed_pending if dispatch is not None else None
+            if stored is None and pending is not None and pending[0] == key:
+                _, helper, resource = pending
+                hold = helper.capture_run_hold(resource, action=dispatch)
+                if hold is None:
+                    dispatch.managed_pending = None
+                    return
+                stored = (key, helper, hold)
+            if stored is not None and stored[0] == key:
+                _, helper, hold = stored
+                dispatch.managed_hold = None
+                dispatch.managed_pending = None
+                with bind_run_hold(hold):
+                    if pc_button_utils.is_mouse_button(key):
+                        helper.release(pc_button_utils.get_mouse_button(key).name)
+                    else:
+                        kind, code = resolve_macos_hid_key(key)
+                        (helper.modifier_up if kind == 'mod' else helper.key_up)(code)
+                return
         PcControllerBase.btn_release(self, key)
 
     def _touch_action_for_key(self, key: str) -> str | None:
@@ -202,6 +257,12 @@ class ZPcController(PcControllerBase):
         with self._touch_lock:
             if action_kind == 'release':
                 if self._touch_owner == 'move':
+                    binding = getattr(self, '_managed_run_input', None)
+                    if binding is not None and is_run_cleanup(*binding):
+                        self.touch_up()
+                        return
+                    if binding is not None and is_cleanup_dispatch() and len(self._touch_move_actions) > 1:
+                        raise RunInputRejected('Cannot move a shared joystick during action cleanup')
                     self._touch_move_tokens.pop(action, None)
                     self._touch_move_actions.discard(action)
                     self._apply_touch_move()
@@ -385,7 +446,11 @@ class ZPcController(PcControllerBase):
                 if not pressed:
                     if submission.unconfirmed_press_mouse is not None:
                         # A missing acknowledgement can leave the mouse held.
-                        submission.unconfirmed_press_mouse.release('left')
+                        mouse = submission.unconfirmed_press_mouse
+                        capture = getattr(mouse, 'capture_run_hold', None)
+                        hold = capture('mouse:1') if capture is not None else None
+                        with bind_run_hold(hold) if hold is not None else nullcontext():
+                            mouse.release('left')
                         raise RuntimeError('Mouse press was not acknowledged')
                     return False
                 self._touch_owner = owner
