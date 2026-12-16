@@ -1,3 +1,6 @@
+import os
+from pathlib import Path
+
 from PySide6.QtCore import Qt, QThread, Signal
 from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import QHBoxLayout, QVBoxLayout, QWidget
@@ -15,6 +18,7 @@ from one_dragon.base.operation.application.application_run_context import (
     ApplicationRunResult,
 )
 from one_dragon.base.operation.context_event_bus import ContextEventItem
+from one_dragon.base.operation.guarded_start import GuardedStartPermit, GuardedStartRejected, GuardedStartRequest
 from one_dragon.base.operation.one_dragon_context import (
     ContextKeyboardEventEnum,
     OneDragonContext,
@@ -35,6 +39,7 @@ class AppRunner(QThread):
         self.ctx: OneDragonContext = ctx
         self.app_id: str = ''
         self.run_result: ApplicationRunResult | None = None
+        self.guarded_start: GuardedStartRequest | None = None
 
     def run(self):
         """
@@ -46,13 +51,22 @@ class AppRunner(QThread):
         self.ctx.run_context.event_bus.listen_event(ApplicationRunContextStateEventEnum.STOP, self._on_state_changed)
         self.ctx.run_context.event_bus.listen_event(ApplicationRunContextStateEventEnum.RESUME, self._on_state_changed)
 
-        self.run_result = self.ctx.run_context.run_application(
-            app_id=self.app_id,
-            instance_idx=self.ctx.current_instance_idx,
-            group_id=application_const.DEFAULT_GROUP_ID,
-        )
-
-        self.ctx.run_context.event_bus.unlisten_all_event(self)
+        request = self.guarded_start
+        try:
+            if request is not None:
+                request.check()
+            args = {'app_id': self.app_id, 'instance_idx': self.ctx.current_instance_idx,
+                    'group_id': application_const.DEFAULT_GROUP_ID}
+            if request is not None:
+                args['guarded_start'] = request
+            self.run_result = self.ctx.run_context.run_application(**args)
+        except (GuardedStartRejected, OSError):
+            log.warning('Managed Start was revoked before the runner began')
+        finally:
+            if request is not None:
+                self.ctx.run_context.finish_guarded_start(request)
+            self.guarded_start = None
+            self.ctx.run_context.event_bus.unlisten_all_event(self)
 
     def _on_state_changed(self, ignored) -> None:
         """
@@ -162,8 +176,28 @@ class AppRunInterface(VerticalScrollInterface):
         if self.app_runner.isRunning():
             log.error(gt('已有应用在运行中', model='log'))
             return
+        request = None
+        if self.app_id == 'auto_battle' and os.environ.get('OD_REMIELLE_GUARDED_RUN') is not None:
+            try:
+                if os.environ.get('OD_REMIELLE_GUARDED_RUN') != '1':
+                    raise GuardedStartRejected('Managed Start opt-in is invalid')
+                permit = GuardedStartPermit.claim(Path(os.environ['OD_REMIELLE_START_DIRECTORY']), os.getpid())
+                request = GuardedStartRequest(permit)
+                if not self.ctx.run_context.register_guarded_start(request):
+                    raise GuardedStartRejected('Another managed Start is pending')
+            except (GuardedStartRejected, OSError, KeyError):
+                log.warning('Managed Start refused: permit unavailable')
+                return
         self.app_runner.app_id = self.app_id
-        self.app_runner.start()
+        self.app_runner.guarded_start = request
+        try:
+            self.app_runner.start()
+        except Exception:
+            if request is not None:
+                request.cancel()
+                self.ctx.run_context.finish_guarded_start(request)
+            self.app_runner.guarded_start = None
+            raise
 
     def on_context_state_changed(self) -> None:
         """

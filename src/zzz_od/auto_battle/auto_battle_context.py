@@ -433,13 +433,19 @@ class AutoBattleContext:
             registered = True
             scope_owner = getattr(self, '_managed_scope_owner', None)
             trace = getattr(self, '_managed_trace', None)
+            request = getattr(scope_owner, '_managed_start_request', None)
+            if os.environ.get('OD_REMIELLE_GUARDED_RUN') is not None and request is None:
+                raise RunInputRejected('Managed Start permission is unavailable')
             if scope_owner is not None:
                 run_context = getattr(self, '_managed_run_context', None)
                 if (trace is None or run_context is not self.ctx.run_context
                         or getattr(run_context, 'input_handoff', None) is not None):
                     raise RunInputRejected('The managed application scope changed')
-                run_state = ManagedRunState(ManagedRunIdentity.create(token.generation, started_at), token,
+                permit_session = request.permit.session if request is not None else None
+                run_state = ManagedRunState(ManagedRunIdentity.create(token.generation, started_at, permit_session), token,
                                             op, controller, run_context, scope_owner, trace, Future())
+            if request is not None:
+                request.permit.commit()
             with service.session_lock, self._lifecycle_lock:
                 if (getattr(self, '_pending_managed_launch', None) is not pending
                         or generation != self._stop_generation or op is not self.auto_op
@@ -449,16 +455,23 @@ class AutoBattleContext:
                             or getattr(run_state.run_context, 'input_handoff', None) is not None))
                         or service.started_at != started_at):
                     return
-                if not self.input_admission.open_launch(token):
-                    return
-                opened = True
-                self._pending_managed_launch = None
-                self._released_inputs.clear()
-                op._managed_stop_token = token
-                op._managed_run_controller = controller
-                op._input_token = token
-                if run_state is not None:
-                    self._managed_run_state = run_state
+                with request.lock if request is not None else nullcontext():
+                    if request is not None and request.cancelled:
+                        return
+                    if not self.input_admission.open_launch(token):
+                        return
+                    opened = True
+                    self._pending_managed_launch = None
+                    self._released_inputs.clear()
+                    op._managed_stop_token = token
+                    op._managed_run_controller = controller
+                    op._input_token = token
+                    if run_state is not None:
+                        self._managed_run_state = run_state
+                    if request is not None:
+                        request.owner_stop = lambda: _battle_state_check_executor.submit(
+                            self._stop_managed_operator, op, token,
+                        )
                 started = op.start_running_async(started_at=started_at, managed_token=token)
         finally:
             if not started:

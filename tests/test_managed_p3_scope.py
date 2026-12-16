@@ -1,4 +1,6 @@
 import json
+import os
+import time
 from collections import Counter
 from pathlib import Path
 from types import SimpleNamespace
@@ -7,6 +9,7 @@ import pytest
 
 from one_dragon.base.controller.pc_screenshot.pil_screencapper import PilScreencapper
 from one_dragon.base.operation.input_handoff import InputHandoff
+from one_dragon.base.operation.guarded_start import GuardedStartPermit, GuardedStartRequest
 from one_dragon.base.operation.run_input_admission import (
     RunInputRejected,
     bind_run_input,
@@ -22,6 +25,13 @@ from zzz_od.application.battle_assistant.combo_editor.team_generator import (
 from zzz_od.auto_battle.auto_battle_context import AutoBattleContext
 from zzz_od.auto_battle.auto_battle_operator import AutoBattleOperator
 from zzz_od.controller.zzz_pc_controller import ZPcController
+
+
+def guarded_request(tmp_path: Path) -> GuardedStartRequest:
+    directory = tmp_path / 'start-permit'
+    directory.mkdir(mode=0o700)
+    GuardedStartPermit.arm(directory, os.getpid(), time.monotonic_ns() + 7_000_000_000)
+    return GuardedStartRequest(GuardedStartPermit.claim(directory, os.getpid()))
 
 
 @pytest.fixture
@@ -178,6 +188,7 @@ def test_real_app_load_enables_only_verified_p3(
     monkeypatch.setenv('OD_REMIELLE_GUARD_TRACE', str(trace))
     monkeypatch.setattr(auto_battle_app, 'capture_from_environment', lambda *args, **kwargs: None)
     app = object.__new__(AutoBattleApp)
+    app._managed_start_request = guarded_request(tmp_path)
     app.ctx = ctx
     app._managed_requested = False
     app._managed_started = False
@@ -270,7 +281,7 @@ def test_real_app_load_enables_only_verified_p3(
             app._managed_trace.close()
 
 
-def test_real_app_refuses_opt_in_without_verified_selection(native_scope, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_real_app_refuses_opt_in_without_verified_selection(native_scope, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from zzz_od.application.battle_assistant.auto_battle.auto_battle_app import (
         AutoBattleApp,
     )
@@ -280,6 +291,7 @@ def test_real_app_refuses_opt_in_without_verified_selection(native_scope, monkey
                                                   auto_ultimate_enabled=False)
     monkeypatch.setenv('OD_REMIELLE_GUARDED_RUN', '1')
     app = object.__new__(AutoBattleApp)
+    app._managed_start_request = guarded_request(tmp_path)
     app.ctx = ctx
     app._managed_requested = False
     app._managed_started = False
@@ -374,6 +386,7 @@ def test_stop_during_start_trace_keeps_order_and_retires(
     app = object.__new__(AutoBattleApp)
     app.ctx = ctx
     app._managed_requested = app._managed_started = app._managed_starting = False
+    app._managed_start_request = guarded_request(tmp_path)
     app._managed_trace = None
     app._end_chain_capture = lambda reason: None
     app.round_success = lambda status=None: SimpleNamespace(is_success=True, status=status)

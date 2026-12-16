@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import os
+import threading
 import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
@@ -9,6 +11,7 @@ from functools import wraps
 from typing import TYPE_CHECKING, ParamSpec, TypeVar
 
 from one_dragon.base.operation.context_event_bus import ContextEventBus
+from one_dragon.base.operation.guarded_start import GuardedStartRejected, GuardedStartRequest
 from one_dragon.base.operation.notify_pool import NotifyPool
 from one_dragon.base.operation.operation_base import OperationResult
 from one_dragon.utils import thread_utils
@@ -110,6 +113,9 @@ class ApplicationRunContext:
         self._run_state: ApplicationRunContextStateEnum = (
             ApplicationRunContextStateEnum.STOP
         )
+        self._guarded_start_lock = threading.Lock()
+        self._guarded_start_pending: GuardedStartRequest | None = None
+        self._guarded_start_stopped_ns = 0
         self._executor = ThreadPoolExecutor(
             thread_name_prefix="one_dragon_app_run_context", max_workers=1
         )
@@ -404,7 +410,7 @@ class ApplicationRunContext:
         return result
 
     @_serialize_transition
-    def start_running(self) -> bool:
+    def start_running(self, guarded_start: GuardedStartRequest | None = None) -> bool:
         """
         开始运行。
 
@@ -425,9 +431,26 @@ class ApplicationRunContext:
             log.error(gt('未初始化控制器', model='log'))
             return False
 
+        if guarded_start is not None:
+            try:
+                guarded_start.check()
+                guarded_start.permit.begin_initialization()
+            except (GuardedStartRejected, OSError):
+                return False
         if self.ctx.controller.init_before_context_run():
-            self.last_run_result = None
-            self._run_state = ApplicationRunContextStateEnum.RUNNING
+            if guarded_start is not None:
+                try:
+                    guarded_start.check()
+                except (GuardedStartRejected, OSError):
+                    return False
+                with guarded_start.lock:
+                    if guarded_start.cancelled:
+                        return False
+                    self.last_run_result = None
+                    self._run_state = ApplicationRunContextStateEnum.RUNNING
+            else:
+                self.last_run_result = None
+                self._run_state = ApplicationRunContextStateEnum.RUNNING
             self.event_bus.dispatch_event(
                 ApplicationRunContextStateEventEnum.START, self._run_state
             )
@@ -444,8 +467,30 @@ class ApplicationRunContext:
         将上下文状态设置为停止，如果正在运行则先暂停，然后发送停止事件。
         已经停止时返回首次收口结果，不重复发送停止事件或覆盖结束原因。
         """
+        with self._guarded_start_lock:
+            self._guarded_start_stopped_ns = time.monotonic_ns()
+            pending = self._guarded_start_pending
+        stop_owner = pending.cancel() if pending is not None else None
+        if stop_owner is not None:
+            try:
+                stop_owner()
+            except Exception:
+                log.exception('Managed Stop could not be scheduled')
         result = self._create_run_result(RunFinishReason.STOPPED)
         return self._finish_running(result)
+
+    def register_guarded_start(self, request: GuardedStartRequest) -> bool:
+        with self._guarded_start_lock:
+            if (self._guarded_start_pending is not None
+                    or request.permit.armed_ns <= self._guarded_start_stopped_ns):
+                return False
+            self._guarded_start_pending = request
+            return True
+
+    def finish_guarded_start(self, request: GuardedStartRequest) -> None:
+        with self._guarded_start_lock:
+            if self._guarded_start_pending is request:
+                self._guarded_start_pending = None
 
     @_serialize_transition
     def switch_context_pause_and_run(self):
@@ -484,6 +529,7 @@ class ApplicationRunContext:
         instance_idx: int,
         group_id: str,
         init_timeout: int = 60,
+        guarded_start: GuardedStartRequest | None = None,
     ) -> ApplicationRunResult:
         """
         同步运行指定的应用。
@@ -499,11 +545,15 @@ class ApplicationRunContext:
         Returns:
             ApplicationRunResult: 应用运行结束结果。
         """
+        def run():
+            args = (app_id, instance_idx, group_id, init_timeout)
+            return self._run_application(*args) if guarded_start is None else self._run_application(*args, guarded_start)
+
         handoff = getattr(self, 'input_handoff', None)
         if handoff is None:
-            return self._run_application(app_id, instance_idx, group_id, init_timeout)
+            return run()
         with handoff.application():
-            result = self._run_application(app_id, instance_idx, group_id, init_timeout)
+            result = run()
             last_result = self.last_application_result
             if last_result is not None and (last_result.status or '').startswith('执行异常:'):
                 handoff.fail('Application execution or cleanup failed')
@@ -511,7 +561,11 @@ class ApplicationRunContext:
 
     def _run_application(
         self, app_id: str, instance_idx: int, group_id: str, init_timeout: int,
+        guarded_start: GuardedStartRequest | None = None,
     ) -> ApplicationRunResult:
+        if (app_id == 'auto_battle' and os.environ.get('OD_REMIELLE_GUARDED_RUN') is not None
+                and guarded_start is None):
+            return self._create_run_result(RunFinishReason.NOT_STARTED, app_id, instance_idx, group_id)
         start_time = time.time()
         while not self.ctx.ready_for_application:
             now = time.time()
@@ -529,7 +583,8 @@ class ApplicationRunContext:
                 RunFinishReason.NOT_STARTED, app_id, instance_idx, group_id
             )
 
-        if not self.start_running():
+        started = self.start_running() if guarded_start is None else self.start_running(guarded_start)
+        if not started:
             return self._create_run_result(
                 RunFinishReason.NOT_STARTED, app_id, instance_idx, group_id
             )
@@ -537,6 +592,8 @@ class ApplicationRunContext:
         self.last_application_result = None
         try:
             app = self.get_application(app_id, instance_idx, group_id)
+            if guarded_start is not None:
+                app._managed_start_request = guarded_start
         except Exception:
             log.error(gt('创建应用 %(v)s 失败', model='log'), {'v': app_id}, exc_info=True)
             return self._finish_running(

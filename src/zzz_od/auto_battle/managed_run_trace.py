@@ -20,10 +20,11 @@ class ManagedRunIdentity:
     generation: int
     session_started: float
     started_ns: int
+    start_permit_session: str | None = None
 
     @classmethod
-    def create(cls, generation: int, session_started: float) -> ManagedRunIdentity:
-        return cls(os.getpid(), uuid4().hex, generation, session_started, time.monotonic_ns())
+    def create(cls, generation: int, session_started: float, start_permit_session: str | None = None) -> ManagedRunIdentity:
+        return cls(os.getpid(), uuid4().hex, generation, session_started, time.monotonic_ns(), start_permit_session)
 
 
 @dataclass(frozen=True)
@@ -64,6 +65,8 @@ class ManagedRunTrace:
             'session_started': run.session_started, 'started_ns': run.started_ns,
             'monotonic_ns': time.monotonic_ns(), **fields,
         }
+        if run.start_permit_session is not None:
+            record['start_permit_session'] = run.start_permit_session
         data = (json.dumps(record, ensure_ascii=True, separators=(',', ':')) + '\n').encode('utf-8')
         if len(data) > 4096:
             raise ValueError('Managed trace record is too large')

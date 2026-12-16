@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, ClassVar
 from cv2.typing import MatLike
 
 from one_dragon.base.operation.operation_base import OperationResult
+from one_dragon.base.operation.guarded_start import GuardedStartRejected
 from one_dragon.base.operation.operation_edge import node_from
 from one_dragon.base.operation.operation_node import operation_node
 from one_dragon.base.operation.operation_round_result import OperationRoundResult
@@ -67,6 +68,11 @@ class AutoBattleApp(ZApplication):
         启用前台键鼠控制
         :return:
         """
+        if os.environ.get('OD_REMIELLE_GUARDED_RUN') is not None:
+            try:
+                self._managed_start_request.check()
+            except (AttributeError, GuardedStartRejected, OSError):
+                return self.round_fail(status='Managed Start is unavailable')
         success, status = apply_battle_assistant_input_mode(self.ctx)
         return self.round_success(status=status) if success else self.round_fail(status=status)
 
@@ -85,6 +91,11 @@ class AutoBattleApp(ZApplication):
         if self._managed_requested and requested != '1':
             log.warning('Managed P3 admission refused: invalid opt-in')
             return self.round_fail(status='Managed P3 refused: invalid opt-in')
+        if self._managed_requested:
+            try:
+                self._managed_start_request.check()
+            except (AttributeError, GuardedStartRejected, OSError):
+                return self.round_fail(status='Managed Start is unavailable')
         name = self.ctx.battle_assistant_config.auto_battle_config
         pending = getattr(battle, '_verified_selection', None)
         verified = pending is not None and pending[0] == name
