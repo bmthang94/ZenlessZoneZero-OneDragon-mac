@@ -3,7 +3,9 @@ from __future__ import annotations
 from functools import cached_property
 
 from one_dragon.base.operation.one_dragon_context import OneDragonContext
+from one_dragon.base.operation.one_dragon_env_context import ONE_DRAGON_CONTEXT_EXECUTOR
 from one_dragon.utils.i18_utils import gt
+from one_dragon.utils.log_utils import log
 from zzz_od.context.zzz_screen_context import ZScreenContext
 
 
@@ -126,25 +128,115 @@ class ZContext(OneDragonContext):
 
     def init_controller(self) -> None:
         from one_dragon.base.config.game_account_config import GamePlatformEnum
-        if self.game_account_config.platform == GamePlatformEnum.PC.value.value:
-            if self.controller is not None:
-                self.controller.cleanup_after_app_shutdown()
+        if self.game_account_config.platform != GamePlatformEnum.PC.value.value:
+            return
+        with self._controller_lock:
+            if getattr(self, '_controller_shutting_down', False):
+                return
+            claim = object()
+            previous = getattr(self, '_controller', None)
+            self._controller_init_claim = claim
+            self._controller_init_error = None
+        if previous is not None:
+            try:
+                cleaned = previous.cleanup_after_app_shutdown()
+            except Exception:
+                self._controller_init_failed(claim, 'controller_cleanup_failed')
+                raise
+            if cleaned is False:
+                on_complete = getattr(previous, 'on_shutdown_complete', None)
+                if on_complete is None:
+                    self._controller_init_failed(claim, 'controller_cleanup_unavailable')
+                    return
+                try:
+                    on_complete(lambda ok: self._resume_controller_init(claim, previous, ok))
+                except Exception:
+                    self._controller_init_failed(claim, 'controller_continuation_registration_failed')
+                    raise
+                return
+        self._continue_controller_init(claim, previous)
+
+    def _controller_init_failed(self, claim: object, reason: str) -> None:
+        reported = False
+        with self._controller_lock:
+            if getattr(self, '_controller_init_claim', None) is claim:
+                self._controller_init_claim = None
+                self._controller_init_error = reason
+                reported = True
+        if reported:
+            log.error('Controller initialization failed: %s', reason)
+
+    def _resume_controller_init(self, claim: object, previous: object, cleaned: bool) -> None:
+        if not cleaned:
+            self._controller_init_failed(claim, 'controller_cleanup_failed')
+            return
+        with self._controller_lock:
+            valid = (not getattr(self, '_controller_shutting_down', False)
+                     and getattr(self, '_controller_init_claim', None) is claim
+                     and getattr(self, '_controller', None) is previous)
+        if not valid:
+            return
+        try:
+            future = ONE_DRAGON_CONTEXT_EXECUTOR.submit(self._continue_controller_init, claim, previous)
+        except Exception:
+            self._controller_init_failed(claim, 'controller_continuation_unavailable')
+            return
+
+        def report(done) -> None:
+            try:
+                done.result()
+            except Exception:
+                log.exception('Deferred controller initialization failed')
+
+        future.add_done_callback(report)
+
+    def _continue_controller_init(self, claim: object, previous: object | None) -> None:
+        with self._controller_lock:
+            if (getattr(self, '_controller_shutting_down', False)
+                    or getattr(self, '_controller_init_claim', None) is not claim
+                    or getattr(self, '_controller', None) is not previous):
+                return
+        candidate = None
+        installed = False
+        try:
             from zzz_od.controller.zzz_pc_controller import ZPcController
-            self.controller: ZPcController = ZPcController(
+            candidate = ZPcController(
                 game_config=self.game_config,
                 screenshot_method=self.env_config.screenshot_method,
                 standard_width=self.project_config.screen_standard_width,
                 standard_height=self.project_config.screen_standard_height,
                 keyboard_mouse_controller=self.keyboard_mouse_controller,
             )
-            # 初始化窗口标题
-            self.controller.set_window_title(self._get_win_title())
-            from one_dragon.utils.log_utils import log
+            candidate.set_window_title(self._get_win_title())
+            with self._controller_lock:
+                if (not getattr(self, '_controller_shutting_down', False)
+                        and getattr(self, '_controller_init_claim', None) is claim
+                        and getattr(self, '_controller', None) is previous):
+                    self._controller = candidate
+                    self._controller_init_claim = None
+                    installed = True
+            if not installed:
+                return
             log.info(
                 gt('游戏窗口检测: 已找到', model='log')
-                if self.controller.is_game_window_ready
+                if candidate.is_game_window_ready
                 else gt('游戏窗口检测: 未找到', model='log')
             )
+        except Exception:
+            self._controller_init_failed(claim, 'controller_construction_failed')
+            raise
+        finally:
+            if candidate is not None and not installed:
+                try:
+                    cleaned = candidate.cleanup_after_app_shutdown()
+                except Exception:
+                    with self._controller_lock:
+                        self._controller_cleanup_error = 'unused_controller_cleanup_failed'
+                    raise
+                if cleaned is False:
+                    with self._controller_lock:
+                        self._controller_cleanup_error = 'unused_controller_cleanup_incomplete'
+                    log.error('Unused controller cleanup did not complete')
 
     def init_for_application(self) -> None:
         self.map_service.reload()  # 传送需要用的数据
@@ -159,6 +251,7 @@ class ZContext(OneDragonContext):
         """
         App关闭后进行的操作 关闭一切可能资源操作
         """
+        self._begin_controller_shutdown()
         if hasattr(self, 'telemetry') and self.telemetry:
             self.telemetry.shutdown()
 

@@ -27,6 +27,10 @@ std::mutex state_mutex;
 std::condition_variable state_changed;
 bool pointing_ready = false;
 bool keyboard_ready = false;
+bool connection_closed = false;
+bool driver_connected = false;
+bool driver_was_connected = false;
+bool driver_lost = false;
 std::string startup_error;
 
 void set_startup_error(const std::string& message) {
@@ -37,18 +41,30 @@ void set_startup_error(const std::string& message) {
   state_changed.notify_all();
 }
 
-void stop_client(std::unique_ptr<Client>& client) {
+// The service reports readiness per peer. A false status confirms that its
+// device client was removed, not that the physical input state was observed.
+bool stop_client(std::unique_ptr<Client>& client, bool check_completion) {
+  bool completed = false;
+  if (client && check_completion) {
+    std::unique_lock<std::mutex> lock(state_mutex);
+    if (pointing_ready && driver_connected && startup_error.empty() && !connection_closed && !driver_lost) {
+      client->async_virtual_hid_keyboard_reset();
+      client->async_virtual_hid_pointing_reset();
+      client->async_virtual_hid_keyboard_terminate();
+      client->async_virtual_hid_pointing_terminate();
+      state_changed.wait_for(lock, std::chrono::seconds(3), [] {
+        return (!pointing_ready && !keyboard_ready) || connection_closed || driver_lost || !startup_error.empty();
+      });
+      completed = !pointing_ready && !keyboard_ready && driver_connected &&
+                  !connection_closed && !driver_lost && startup_error.empty();
+    }
+  }
   if (client) {
-    KeyboardInput release_keys;
-    PointingInput release_report;
-    client->async_post_report(release_keys);
-    client->async_post_report(release_report);
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
     client->async_stop();
     client.reset();
-    std::this_thread::sleep_for(std::chrono::milliseconds(100));
   }
   pqrs::dispatcher::extra::terminate_shared_dispatcher();
+  return completed;
 }
 
 bool keyboard_is_ready() {
@@ -88,6 +104,21 @@ int run() {
     client->async_virtual_hid_pointing_initialize();
     client->async_virtual_hid_keyboard_initialize(KeyboardParameters());
   });
+  client->closed.connect([] {
+    std::lock_guard<std::mutex> lock(state_mutex);
+    connection_closed = true;
+    state_changed.notify_all();
+  });
+  client->driver_connected.connect([](bool connected) {
+    std::lock_guard<std::mutex> lock(state_mutex);
+    driver_connected = connected;
+    if (connected) {
+      driver_was_connected = true;
+    } else if (driver_was_connected) {
+      driver_lost = true;
+    }
+    state_changed.notify_all();
+  });
   client->connect_failed.connect([](const auto& error_code) {
     set_startup_error("无法连接 Karabiner 虚拟 HID 服务: " + error_code.message());
   });
@@ -123,7 +154,7 @@ int run() {
                                : startup_error;
       std::cout << "ERROR " << message << std::endl;
       lock.unlock();
-      stop_client(client);
+      stop_client(client, false);
       return 1;
     }
     // 键盘没就绪也不要挡住鼠标。按键命令会单独返回错误。
@@ -140,6 +171,16 @@ int run() {
   while (std::getline(std::cin, line)) {
     if (line == "quit") {
       break;
+    }
+    if (line == "ready") {
+      std::lock_guard<std::mutex> lock(state_mutex);
+      if (pointing_ready && keyboard_ready && driver_connected && startup_error.empty() &&
+          !connection_closed && !driver_lost) {
+        std::cout << "OK" << std::endl;
+      } else {
+        std::cout << "ERROR Keyboard and pointing devices are not both ready" << std::endl;
+      }
+      continue;
     }
 
     std::istringstream input(line);
@@ -337,7 +378,11 @@ int run() {
     std::cout << "OK" << std::endl;
   }
 
-  stop_client(client);
+  if (!stop_client(client, true)) {
+    std::cout << "ERROR HID service closure was not confirmed" << std::endl;
+    return 1;
+  }
+  std::cout << "CLOSED" << std::endl;
   return 0;
 }
 

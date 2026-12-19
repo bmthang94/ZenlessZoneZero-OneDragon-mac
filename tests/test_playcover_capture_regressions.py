@@ -55,6 +55,10 @@ def mac_capture(monkeypatch: pytest.MonkeyPatch) -> CaptureHarness:
     monkeypatch.setattr(pil_screencapper, 'ScreenCaptureKit', backend, raising=False)
     monkeypatch.setattr(pil_screencapper, 'Quartz', SimpleNamespace(
         CGWindowListCreateImage=quartz,
+        CGImageGetWidth=lambda _image: 200,
+        CGImageGetHeight=lambda _image: 200,
+        CGImageGetColorSpace=lambda _image: object(),
+        CGColorSpaceGetName=lambda _space: 'test-color-space',
         CGRectNull=None,
         kCGWindowListOptionIncludingWindow=0,
         kCGWindowImageBoundsIgnoreFraming=0,
@@ -67,8 +71,44 @@ def mac_capture(monkeypatch: pytest.MonkeyPatch) -> CaptureHarness:
     return CaptureHarness(capture, window, viewport, capability, native, convert, cli, quartz, clock)
 
 
+@pytest.mark.parametrize('backend', ['screen_capture_kit', 'screencapture_png', 'quartz'])
+def test_mac_capture_trace_reports_only_the_backend_that_returned_the_frame(
+    mac_capture: CaptureHarness, monkeypatch: pytest.MonkeyPatch, backend: str,
+) -> None:
+    monkeypatch.delenv('OD_PLAYCOVER_TRACE', raising=False)
+    assert mac_capture.capture.capture(mac_capture.viewport) is not None
+    assert mac_capture.capture.take_mac_capture_trace() is None
+    assert mac_capture.capture.take_mac_capture_viewport() == (42, mac_capture.viewport)
+    assert mac_capture.capture.take_mac_capture_viewport() is None
+
+    monkeypatch.setenv('OD_PLAYCOVER_TRACE', '1')
+    if backend != 'screen_capture_kit':
+        mac_capture.capability.return_value = None
+    if backend == 'quartz':
+        mac_capture.cli.return_value = SimpleNamespace(returncode=1)
+
+    assert mac_capture.capture.capture(mac_capture.viewport) is not None
+    assert mac_capture.capture.take_mac_capture_viewport() == (42, mac_capture.viewport)
+    trace = mac_capture.capture.take_mac_capture_trace()
+    assert trace is not None
+    assert trace['backend'] == backend
+    assert trace['outer_size_pt'] == (100, 100)
+    assert trace['viewport_pt'] == (0, 10, 100, 100)
+    assert trace['source_size_px'] == (200, 200)
+    assert trace['viewport_px'] == (0, 20, 200, 200)
+    if backend == 'screencapture_png':
+        assert trace['rgb_conversion'] == 'bgr_to_rgb'
+    else:
+        assert trace['rgb_conversion'] == 'quartz_srgb'
+        assert trace['source_color_space'] == 'test-color-space'
+    assert mac_capture.capture.take_mac_capture_trace() is None
+
+
 @pytest.mark.parametrize('backend', ['screen_capture_kit', 'cli', 'quartz'])
-def test_capture_rejects_changed_accessibility_viewport(mac_capture: CaptureHarness, backend: str) -> None:
+def test_capture_rejects_changed_accessibility_viewport(
+    mac_capture: CaptureHarness, monkeypatch: pytest.MonkeyPatch, backend: str,
+) -> None:
+    monkeypatch.setenv('OD_PLAYCOVER_TRACE', '1')
     def change_viewport() -> None:
         mac_capture.window.win_rect = Rect(100, 225, 200, 300)
 
@@ -96,6 +136,8 @@ def test_capture_rejects_changed_accessibility_viewport(mac_capture: CaptureHarn
             mac_capture.quartz.side_effect = capture_quartz
 
     assert mac_capture.capture.capture(mac_capture.viewport) is None
+    assert mac_capture.capture.take_mac_capture_viewport() is None
+    assert mac_capture.capture.take_mac_capture_trace() is None
     if backend == 'screen_capture_kit':
         mac_capture.cli.assert_not_called()
     if backend != 'quartz':

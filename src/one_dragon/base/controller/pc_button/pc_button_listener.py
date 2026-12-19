@@ -146,7 +146,11 @@ class PcButtonListener:
         if self.listen_mouse:
             self.mouse_listener.start()
 
-    def stop(self):
+    def stop(self, wait: bool = False) -> None:
         self.keyboard_listener.stop()
         self.mouse_listener.stop()
-        self._executor.shutdown(wait=False, cancel_futures=True)
+        if wait:
+            for listener in (self.keyboard_listener, self.mouse_listener):
+                if listener.is_alive():
+                    listener.join()
+        self._executor.shutdown(wait=wait, cancel_futures=True)

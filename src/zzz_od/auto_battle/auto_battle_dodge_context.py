@@ -244,47 +244,78 @@ class AudioRecorder:
     @staticmethod
     def _load_macos_sck_audio_lib() -> ctypes.CDLL | None:
         """加载或构建 macOS ScreenCaptureKit 音频回环动态库。"""
-        dylib_path = Path(
-            os_utils.get_path_under_work_dir('.install', 'macos-vhid', 'libod_sck_audio.dylib')
-        )
-        build_script = Path(
-            os_utils.get_path_under_work_dir('tools', 'macos', 'build_vhid_click_client.sh')
-        )
+        # These are file paths, so avoid the directory-creating helper.
+        work_dir = Path(os_utils.get_work_dir())
+        dylib_path = work_dir / '.install' / 'macos-vhid' / 'libod_sck_audio.dylib'
+        build_script = work_dir / 'tools' / 'macos' / 'build_vhid_click_client.sh'
         source_path = build_script.with_name('sck_audio_capture.mm')
+
+        if dylib_path.is_dir():
+            log.warning(
+                gt('The macOS ScreenCaptureKit audio library path is a directory and is left untouched: %(path)s', model='log'),
+                {'path': dylib_path},
+            )
+            return None
+
         needs_build = not dylib_path.is_file() or (
             source_path.is_file() and source_path.stat().st_mtime > dylib_path.stat().st_mtime
         )
+        build_failed = False
         if needs_build and build_script.is_file():
             try:
                 subprocess.run(
-                    ['/bin/bash', str(build_script)],
+                    ['/bin/bash', str(build_script), '--audio-only'],
                     check=True,
                     capture_output=True,
                     text=True,
                     timeout=30,
                 )
-            except Exception:
+            except Exception as error:
+                build_failed = True
                 log.warning(gt('构建 macOS ScreenCaptureKit 音频库失败', model='log'), exc_info=True)
+                if isinstance(error, subprocess.TimeoutExpired):
+                    detail = f'timed out after {error.timeout} seconds'
+                elif isinstance(error, subprocess.CalledProcessError):
+                    output = (error.stderr or error.stdout or '').strip()
+                    detail = f'exit code {error.returncode}: {output[-500:]}'
+                else:
+                    detail = str(error)
+                log.warning(
+                    gt('macOS ScreenCaptureKit audio library build detail: %(detail)s', model='log'),
+                    {'detail': detail},
+                )
 
         if not dylib_path.is_file():
+            if not build_failed:
+                log.warning(
+                    gt('The macOS ScreenCaptureKit audio library is unavailable: %(path)s', model='log'),
+                    {'path': dylib_path},
+                )
             return None
 
-        lib = ctypes.CDLL(str(dylib_path))
-        lib.od_sck_audio_start.argtypes = [ctypes.c_int]
-        lib.od_sck_audio_start.restype = ctypes.c_int
-        if hasattr(lib, 'od_sck_audio_start_for_window'):
-            lib.od_sck_audio_start_for_window.argtypes = [ctypes.c_int, ctypes.c_uint32]
-            lib.od_sck_audio_start_for_window.restype = ctypes.c_int
-        lib.od_sck_audio_read.argtypes = [
-            ctypes.POINTER(ctypes.c_float),
-            ctypes.c_int,
-            ctypes.c_int,
-        ]
-        lib.od_sck_audio_read.restype = ctypes.c_int
-        lib.od_sck_audio_stop.argtypes = []
-        lib.od_sck_audio_stop.restype = None
-        lib.od_sck_audio_last_error.argtypes = []
-        lib.od_sck_audio_last_error.restype = ctypes.c_char_p
+        try:
+            lib = ctypes.CDLL(str(dylib_path))
+            lib.od_sck_audio_start.argtypes = [ctypes.c_int]
+            lib.od_sck_audio_start.restype = ctypes.c_int
+            if hasattr(lib, 'od_sck_audio_start_for_window'):
+                lib.od_sck_audio_start_for_window.argtypes = [ctypes.c_int, ctypes.c_uint32]
+                lib.od_sck_audio_start_for_window.restype = ctypes.c_int
+            lib.od_sck_audio_read.argtypes = [
+                ctypes.POINTER(ctypes.c_float),
+                ctypes.c_int,
+                ctypes.c_int,
+            ]
+            lib.od_sck_audio_read.restype = ctypes.c_int
+            lib.od_sck_audio_stop.argtypes = []
+            lib.od_sck_audio_stop.restype = None
+            lib.od_sck_audio_last_error.argtypes = []
+            lib.od_sck_audio_last_error.restype = ctypes.c_char_p
+        except (OSError, AttributeError) as error:
+            log.warning(
+                gt('Failed to load the macOS ScreenCaptureKit audio library %(path)s: %(error)s', model='log'),
+                {'path': dylib_path, 'error': error},
+            )
+            return None
         return lib
 
     def _record_loop_macos_fallback(self) -> None:
