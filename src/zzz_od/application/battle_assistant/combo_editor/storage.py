@@ -412,8 +412,13 @@ def verify_selection(ctx: ZContext, name: str, draft: dict[str, Any]) -> None:
             return _checked_operator(battle, name, merged, expected)
 
         isolated = AutoBattleContext(cast('ZContext', SimpleNamespace()))
-        load(isolated, merged).dispose()
-        ctx.auto_battle_context.prepare_verified_selection(name, load)
+        preview = load(isolated, merged)
+        from zzz_od.application.battle_assistant.auto_battle.managed_p3_scope import (
+            is_guarded_p3_selection,
+        )
+        guarded_p3 = is_guarded_p3_selection(preview)
+        preview.dispose()
+        ctx.auto_battle_context.prepare_verified_selection(name, load, guarded_p3=guarded_p3)
     except (
         OSError,
         yaml.YAMLError,

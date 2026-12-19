@@ -29,6 +29,16 @@ _P3_NATIVE_TYPES = {
 }
 
 
+def is_guarded_p3_selection(operator: AutoBattleOperator) -> bool:
+    """Identify the approved preset without input or a running controller."""
+    try:
+        encoded = json.dumps(operator._raw_data, sort_keys=True, ensure_ascii=False,
+                             separators=(',', ':'), allow_nan=False).encode('utf-8')
+        return hashlib.sha256(encoded).hexdigest() == P3_CANONICAL_SHA256
+    except (TypeError, ValueError):
+        return False
+
+
 def verify_managed_p3(ctx: ZContext, operator: AutoBattleOperator, *, verified_selection: bool) -> None:
     """Validate the already loaded operator and handoff without performing input or capture."""
     if sys.platform != 'darwin' or not getattr(ctx, 'is_playcover_touch_ui', False):

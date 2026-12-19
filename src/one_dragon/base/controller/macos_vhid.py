@@ -17,15 +17,20 @@ from one_dragon.base.operation.run_input_admission import (
     RunInputAdmission,
     RunInputHold,
     RunInputNativeRejected,
+    RunInputPrewriteRejected,
     RunInputRejected,
     RunInputRevoked,
     RunInputToken,
+    acknowledge_managed_release,
+    guard_bound_native_write,
     mark_bound_device_uncertain,
+    pending_start_resources,
     reject_unmanaged_run_release,
     require_run_input,
     reserve_managed_release,
     reserve_run_input,
 )
+from one_dragon.utils.log_utils import log
 
 
 @dataclass
@@ -228,6 +233,14 @@ def resolve_macos_hid_key(key: str) -> tuple[Literal['key', 'mod'], int]:
     raise ValueError(f'不支持的 macOS 虚拟键盘按键：{key}')
 
 
+class HelperStartupUnconfirmed(RuntimeError):
+    """Preserve the exact helper when constructor-owned teardown was not proven."""
+
+    def __init__(self, helper: MacVirtualHIDMouse) -> None:
+        super().__init__('Startup helper teardown is unconfirmed')
+        self.helper = helper
+
+
 class MacVirtualHIDMouse:
     """通过 Karabiner 虚拟 HID 发送鼠标和键盘输入。"""
 
@@ -236,29 +249,49 @@ class MacVirtualHIDMouse:
     CLOSE_TIMEOUT: float = 5
 
     def __init__(self) -> None:
+        self._diagnostic_facts: list[tuple[str, str, int, int, int]] = []
+        self._diagnostic_started = monotonic()
+        self._diagnostic_event("startup", "begin")
         project_dir = Path(__file__).resolve().parents[4]
         client_path = project_dir / '.install' / 'macos-vhid' / 'vhid-click-client'
         if not client_path.is_file():
+            self._diagnostic_event("first_failure", "helper_missing")
             raise FileNotFoundError(
                 f'找不到虚拟 HID 点击客户端：{client_path}。'
                 '请先双击仓库根目录的启动一条龙.command'
             )
 
-        self._process = subprocess.Popen(
-            ['/usr/bin/sudo', '-n', str(client_path)],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            # EOF must never flush any buffered part of a failed command.
-            bufsize=0,
-            encoding='utf-8',
-            errors='replace',
-        )
+        try:
+            guard_bound_native_write()
+        except Exception:
+            self._diagnostic_event("first_failure", "guard_pre_ready")
+            raise
+        try:
+            self._process = subprocess.Popen(
+                ['/usr/bin/sudo', '-n', str(client_path)],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                # EOF must never flush any buffered part of a failed command.
+                bufsize=0,
+                encoding='utf-8',
+                errors='replace',
+            )
+        except Exception:
+            self._diagnostic_event("first_failure", "spawn_failure")
+            raise
+        self._diagnostic_event("startup", "spawned")
         self._lock = threading.Lock()
         self._pipe_retired: bool = False
+        response = None
         try:
             response = self._read_line(self.READY_TIMEOUT)
+            classification = ("ready" if response == "READY" else
+                              "sudo_auth_rejected" if "password is required" in response.lower() else
+                              "sudo_exec_failure_signature" if response.startswith("sudo: unable to execute ") else
+                              "native_error" if response.startswith("ERROR ") else "unexpected_reply")
+            self._diagnostic_event("startup" if response == "READY" else "first_failure", classification)
             if response != 'READY':
                 if 'password is required' in response.lower():
                     raise RuntimeError(
@@ -267,10 +300,56 @@ class MacVirtualHIDMouse:
                     )
                 raise RuntimeError(response.removeprefix('ERROR ').strip() or
                                    '虚拟鼠标设备未就绪')
-        except Exception:
-            with suppress(OSError, RuntimeError, TimeoutError):
+            try:
+                guard_bound_native_write()
+            except Exception:
+                self._diagnostic_event("first_failure", "guard_post_ready")
+                raise
+            self._diagnostic_flush()
+        except Exception as startup_error:
+            if response is None:
+                self._diagnostic_event("first_failure", "timeout" if isinstance(startup_error, TimeoutError) else
+                                       "eof" if getattr(self, "_diagnostic_eof", False) else "read_failure")
+            startup_status = None
+            if pending_start_resources() is None and response != 'READY':
+                startup_status = self._process.poll()
+                self._diagnostic_event("cleanup", "poll", startup_status)
+            if startup_status is not None:
+                if self._process.stdin is not None:
+                    self._process.stdin.close()
+                if self._process.stdout is not None:
+                    self._process.stdout.close()
+                self._diagnostic_event("cleanup", "pipes_closed")
+                self._diagnostic_flush()
+                raise
+            try:
                 self.close()
+            except (OSError, RuntimeError, TimeoutError) as cleanup_error:
+                raise HelperStartupUnconfirmed(self) from cleanup_error
             raise
+
+    def _diagnostic_event(self, phase: str, outcome: str, status: int | None = None) -> None:
+        """Log only fixed classifications and already observed process facts."""
+        if not hasattr(self, "_diagnostic_started"):
+            return
+        process = getattr(self, "_process", None)
+        pid = getattr(process, "pid", None)
+        elapsed = min(2147483647, max(0, int((monotonic() - self._diagnostic_started) * 1000)))
+        if len(self._diagnostic_facts) < 64:
+            self._diagnostic_facts.append((phase, outcome, pid if type(pid) is int else -1, elapsed,
+                                           status if type(status) is int else -2147483648))
+        if outcome in ("helper_missing", "guard_pre_ready", "spawn_failure", "unconfirmed"):
+            self._diagnostic_flush()
+
+    def _diagnostic_flush(self) -> None:
+        facts = getattr(self, "_diagnostic_facts", [])
+        self._diagnostic_facts = []
+        with suppress(Exception):
+            for phase, outcome, pid, elapsed, status in facts:
+                log.info(
+                    "hid_startup phase=%s outcome=%s route=sudo_n parent_pid=%d pid=%d elapsed_ms=%d status=%d",
+                    phase, outcome, os.getpid(), pid, elapsed, status,
+                )
 
     def enroll_run_input(self, owner: RunInputAdmission, token: RunInputToken, *, blocking: bool = True) -> None:
         """Bind this concrete helper to one run; no helper is created here."""
@@ -440,6 +519,12 @@ class MacVirtualHIDMouse:
                         response = self._exchange_locked(stdin, line, self.RESPONSE_TIMEOUT if timeout is None else timeout)
                         if response != 'OK':
                             raise RunInputNativeRejected(response.removeprefix('ERROR ').strip() or error_msg)
+                        if managed is not None and release:
+                            acknowledge_managed_release(*managed, self, resource)
+                    except RunInputPrewriteRejected:
+                        if hold is not None:
+                            managed[0].reject_hold(hold)
+                        raise
                     except RunInputNativeRejected:
                         if hold is not None:
                             managed[0].reject_hold(hold)
@@ -468,6 +553,7 @@ class MacVirtualHIDMouse:
     def _exchange_locked(
         self, stdin: TextIO, line: str, timeout: float, click_trace: MouseClickTrace | None = None,
     ) -> str:
+        guard_bound_native_write()
         try:
             command = f'{line}\n'
             if stdin.write(command) != len(command):
@@ -568,6 +654,12 @@ class MacVirtualHIDMouse:
                         if response != 'OK':
                             raise RunInputNativeRejected(response.removeprefix('ERROR ').strip() or
                                                        '虚拟 HID 鼠标操作失败')
+                        if managed is not None and command == 'release':
+                            acknowledge_managed_release(*managed, self, resource)
+                    except RunInputPrewriteRejected:
+                        if hold is not None:
+                            managed[0].reject_hold(hold)
+                        raise
                     except RunInputNativeRejected:
                         if hold is not None:
                             managed[0].reject_hold(hold)
@@ -586,10 +678,19 @@ class MacVirtualHIDMouse:
                         trace.mark('click_ack')
 
     def close(self) -> None:
-        """Check service closure for this peer and successful process exit.
+        """Preserve handshake behavior and publish facts after releasing the lock."""
+        self._diagnostic_close_failure = "close_failure"
+        try:
+            self._close_protocol()
+        except BaseException:
+            self._diagnostic_event("cleanup_failure", getattr(self, "_diagnostic_close_failure", "close_failure"))
+            self._diagnostic_event("cleanup", "unconfirmed")
+            raise
+        finally:
+            self._diagnostic_flush()
 
-        CLOSED does not confirm reset success or independently observe input.
-        """
+    def _close_protocol(self) -> None:
+        """CLOSED and clean exit do not independently prove physical neutrality."""
         process = getattr(self, '_process', None)
         if process is None:
             return
@@ -599,14 +700,22 @@ class MacVirtualHIDMouse:
             if self._pipe_retired:
                 self._finish_retired_locked()
                 return
-            if process.poll() is not None:
-                raise RuntimeError(f'Virtual HID helper exited before closure ({process.poll()})')
+            close_status = process.poll()
+            self._diagnostic_event("cleanup", "poll", close_status)
+            if close_status is not None:
+                self._diagnostic_close_failure = "already_exited"
+                repeat_status = process.poll()
+                self._diagnostic_event("cleanup", "poll", repeat_status)
+                raise RuntimeError(f'Virtual HID helper exited before closure ({repeat_status})')
             if process.stdin is None:
+                self._diagnostic_close_failure = "input_unavailable"
                 raise RuntimeError('Virtual HID helper input is unavailable')
             try:
+                self._diagnostic_event("cleanup", "quit_attempt")
                 if process.stdin.write('quit\n') != 5:
                     raise OSError('Incomplete virtual HID quit command')
                 process.stdin.flush()
+                self._diagnostic_event("cleanup", "quit_flushed")
                 self._finish_close_locked(allow_late_reply=False)
             except BaseException:
                 self._pipe_retired = True
@@ -630,20 +739,28 @@ class MacVirtualHIDMouse:
             if allow_late_reply and (reply == 'OK' or reply.startswith('ERROR ')):
                 reply = self._read_line(max(0, deadline - monotonic()))
             if reply != 'CLOSED':
+                self._diagnostic_close_failure = "closure_reply_rejected"
                 self._protocol_corrupt = True
                 raise RuntimeError(f'Virtual HID helper closure was not confirmed: {reply}')
+            self._diagnostic_event("cleanup", "closed_reply")
             self._close_acknowledged = True
         try:
             return_code = process.wait(timeout=max(0, deadline - monotonic()))
         except subprocess.TimeoutExpired as exc:
+            self._diagnostic_close_failure = "wait_timeout"
+            self._diagnostic_event("cleanup", "wait_timeout")
             raise TimeoutError('Virtual HID helper did not exit after closure') from exc
+        self._diagnostic_event("cleanup", "reaped", return_code)
         if return_code != 0:
+            self._diagnostic_close_failure = "nonzero_exit"
             raise RuntimeError(f'Virtual HID helper exited without clean shutdown ({return_code})')
         self._closed = True
+        self._diagnostic_event("cleanup", "closure_confirmed")
         if process.stdin is not None:
             process.stdin.close()
         if process.stdout is not None:
             process.stdout.close()
+        self._diagnostic_event("cleanup", "pipes_closed")
 
     def _read_line(self, timeout: float) -> str:
         stdout = self._process.stdout
@@ -660,13 +777,23 @@ class MacVirtualHIDMouse:
                     if line:
                         self._protocol_corrupt = True
                     raise TimeoutError('等待虚拟 HID 点击客户端响应超时')
+                if monotonic() >= deadline:
+                    self._protocol_corrupt = True
+                    raise TimeoutError('Native helper reply exceeded its absolute deadline')
                 chunk = os.read(stdout.fileno(), 1)
                 if not chunk:
+                    self._diagnostic_eof = True
+                    self._diagnostic_event("protocol", "eof")
                     if line:
                         self._protocol_corrupt = True
-                    raise RuntimeError(f'虚拟 HID 点击客户端意外退出，退出码：{self._process.poll()}')
+                    eof_status = self._process.poll()
+                    self._diagnostic_event("protocol", "eof_poll", eof_status)
+                    raise RuntimeError(f'虚拟 HID 点击客户端意外退出，退出码：{eof_status}')
                 line.extend(chunk)
                 if b'\n' in chunk:
+                    if monotonic() >= deadline:
+                        self._protocol_corrupt = True
+                        raise TimeoutError('Native helper final byte exceeded its absolute deadline')
                     reply, _, trailing = line.partition(b'\n')
                     if trailing:
                         raise RuntimeError('Unexpected data after a virtual HID helper reply')

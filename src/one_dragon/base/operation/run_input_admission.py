@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import select
+import time
 from collections.abc import Callable, Iterator
 from concurrent.futures import Future
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
-from threading import Lock
+from pathlib import Path
+from socket import AF_UNIX, MSG_DONTWAIT, MSG_PEEK, SOCK_STREAM, socket
+from threading import Event, Lock
 from typing import Any
 from weakref import WeakKeyDictionary
 
@@ -46,6 +50,7 @@ class RunInputHold:
         self._resource: str = resource
         self._action: object | None = action
         self._state: str = 'pressing'
+        self._native_release_ack: bool = False
 
 
 class RunInputRelease:
@@ -53,6 +58,7 @@ class RunInputRelease:
         self._owner: RunInputAdmission = owner
         self._hold: RunInputHold = hold
         self._finished: bool = False
+        self._native_ack: bool = False
 
     def finish(self, *, confirmed: bool, outcome: str = 'unknown') -> None:
         self._owner._finish_release(self, confirmed=confirmed, outcome=outcome)
@@ -101,8 +107,15 @@ class RunInputAdmission:
         self._generation: int = 0
         self._current: RunInputToken | None = None
         self._reserved: RunInputToken | None = None
+        self._input_channel: tuple[RunInputToken, socket] | None = None
+        self._channel_ready: bool = False
+        self._channel_ready_ns: int | None = None
+        self._channel_limits: tuple[int, int, Path | None] | None = None
+        self._commit_pending: bool = False
+        self._revoked: WeakKeyDictionary[RunInputToken, Event] = WeakKeyDictionary()
         self._retiring: RunInputToken | None = None
         self._publishing: tuple[object, RunInputToken] | None = None
+        self._finalizing: RunInputToken | None = None
         self._configuration: RunInputConfiguration | None = None
         self._closed: bool = False
         self._paused: bool = False
@@ -113,19 +126,20 @@ class RunInputAdmission:
         self._device_uncertain: bool = False
         self._devices: dict[int, object] = {}
         self._holds: dict[tuple[int, str], RunInputHold] = {}
+        self._release_holds: list[RunInputHold] = []
         self._failures: WeakKeyDictionary[RunInputToken, bool] = WeakKeyDictionary()
         self._native_outcomes: WeakKeyDictionary[RunInputToken, set[str]] = WeakKeyDictionary()
         self._idle_waiters: list[tuple[RunInputToken, Future[bool], Callable[[Callable[[], None]], None], bool]] = []
 
     def can_start(self) -> bool:
         with self._lock:
-            return not self._device_uncertain and self._configuration is None and self._reserved is None and self._retiring is None and self._publishing is None and (
+            return self._finalizing is None and not self._device_uncertain and self._input_channel is None and self._configuration is None and self._reserved is None and self._retiring is None and self._publishing is None and (
                 self._current is None or (self._closed and self._cleanup_done and not self._pending and not self._holds and not self._devices)
             )
 
     def reserve_configuration(self) -> RunInputConfiguration | None:
         with self._lock:
-            if self._device_uncertain or self._configuration is not None or self._reserved is not None or self._retiring is not None or self._publishing is not None or (self._current is not None and (
+            if self._finalizing is not None or self._device_uncertain or self._input_channel is not None or self._configuration is not None or self._reserved is not None or self._retiring is not None or self._publishing is not None or (self._current is not None and (
                 not self._closed or not self._cleanup_done or self._pending or self._holds or self._devices
             )):
                 return None
@@ -139,37 +153,41 @@ class RunInputAdmission:
 
     def start(self) -> RunInputToken | None:
         with self._lock:
-            if self._device_uncertain or self._configuration is not None or self._reserved is not None or self._retiring is not None or self._publishing is not None or (self._current is not None and (
+            if self._finalizing is not None or self._device_uncertain or self._input_channel is not None or self._configuration is not None or self._reserved is not None or self._retiring is not None or self._publishing is not None or (self._current is not None and (
                 not self._closed or not self._cleanup_done or self._pending or self._holds or self._devices
             )):
                 return None
             self._generation += 1
             self._current = RunInputToken(self._generation)
+            self._revoked[self._current] = Event()
             self._closed = False
             self._paused = False
             self._cleanup_done = False
             self._cleanup_owner = None
             self._devices.clear()
+            self._release_holds.clear()
             self._failures[self._current] = False
             self._native_outcomes[self._current] = set()
             return self._current
 
     def reserve_launch(self) -> RunInputToken | None:
         with self._lock:
-            if self._device_uncertain or self._configuration is not None or self._reserved is not None or self._retiring is not None or self._publishing is not None or (self._current is not None and (
+            if self._finalizing is not None or self._device_uncertain or self._input_channel is not None or self._configuration is not None or self._reserved is not None or self._retiring is not None or self._publishing is not None or (self._current is not None and (
                 not self._closed or not self._cleanup_done or self._pending or self._holds or self._devices
             )):
                 return None
             self._generation += 1
             self._reserved = RunInputToken(self._generation)
+            self._revoked[self._reserved] = Event()
             return self._reserved
 
     def open_launch(self, token: RunInputToken) -> bool:
         with self._lock:
-            if self._reserved is not token:
+            if self._reserved is not token or self._revoked[token].is_set():
                 return False
             self._reserved = None
             self._current = token
+            self._release_holds.clear()
             self._closed = False
             self._paused = False
             self._cleanup_done = False
@@ -178,23 +196,140 @@ class RunInputAdmission:
             self._native_outcomes[token] = set()
             return True
 
+    def bind_input_channel(self, token: RunInputToken, channel: socket, *, startup_deadline_ns: int | None = None,
+                           hard_deadline_ns: int | None = None, cancel_path: Path | None = None,
+                           stop_latch: Event | None = None) -> bool:
+        """Bind a nonblocking channel to the exact pending input owner."""
+        if channel.getblocking() or channel.family != AF_UNIX or channel.type != SOCK_STREAM:
+            return False
+        with self._lock:
+            if self._reserved is not token or self._input_channel is not None:
+                return False
+            self._input_channel = (token, channel)
+            if stop_latch is not None:
+                if self._revoked[token].is_set():
+                    stop_latch.set()
+                self._revoked[token] = stop_latch
+            self._channel_ready = False
+            self._channel_ready_ns = None
+            now = time.monotonic_ns()
+            self._channel_limits = (now + 8_000_000_000 if startup_deadline_ns is None else startup_deadline_ns,
+                                    now + 180_000_000_000 if hard_deadline_ns is None else hard_deadline_ns, cancel_path)
+            self._commit_pending = False
+            return True
+
+    def fence(self, token: RunInputToken) -> None:
+        """Latch exact-token Stop independently of lifecycle and cleanup locks."""
+        revoked = self._revoked.get(token)
+        if revoked is not None:
+            revoked.set()
+
+    def commit_input_channel(self, token: RunInputToken, acknowledgment: Future[bool] | None = None) -> bool:
+        with self._lock:
+            binding = self._input_channel
+            limits = self._channel_limits
+            if (not self.is_token_live_locked(token) or binding is None or binding[0] is not token
+                    or limits is None or time.monotonic_ns() >= limits[0] or self._commit_pending
+                    or acknowledgment is None):
+                return False
+            self._commit_pending = True
+        try:
+            if time.monotonic_ns() >= limits[0] or binding[1].send(b'C') != 1:
+                return False
+            if not acknowledgment.result(timeout=max(0, (limits[0] - time.monotonic_ns()) / 1e9)):
+                return False
+        except (OSError, TimeoutError, RuntimeError):
+            return False
+        with self._lock:
+            if (not self.is_token_live_locked(token) or self._input_channel is not binding
+                    or time.monotonic_ns() >= limits[0]):
+                return False
+            self._channel_ready = True
+            completed_ns = time.monotonic_ns()
+            if completed_ns >= limits[0] or self._revoked[token].is_set():
+                self._channel_ready = False
+                return False
+            self._channel_ready_ns = completed_ns
+            return True
+
+    def channel_commit_evidence(self, token: RunInputToken) -> tuple[int | None, int | None]:
+        with self._lock:
+            if token is not self._current or self._channel_limits is None:
+                return None, None
+            return self._channel_ready_ns, self._channel_limits[0]
+
+    def is_token_live_locked(self, token: RunInputToken) -> bool:
+        limits = self._channel_limits if self._input_channel is not None else None
+        within_bounds = (limits is None or (time.monotonic_ns() < limits[1]
+                         and (limits[2] is None or not limits[2].exists())))
+        if not (within_bounds and token is self._current and not self._closed
+                and token in self._revoked and not self._revoked[token].is_set()):
+            return False
+        if self._input_channel is not None:
+            channel = self._input_channel[1]
+            try:
+                if select.select([channel], [], [], 0)[0] and channel.recv(1, MSG_PEEK | MSG_DONTWAIT) == b'':
+                    return False
+            except BlockingIOError:
+                pass
+            except (OSError, ValueError):
+                return False
+        # Socket observations may yield while a parent publishes cancellation.
+        if limits is not None and limits[2] is not None and limits[2].exists():
+            return False
+        return not self._revoked[token].is_set() and (limits is None or time.monotonic_ns() < limits[1])
+
+    def guard_native_write(self, token: RunInputToken) -> None:
+        with self._lock:
+            if self._input_channel is not None and (not self.is_token_live_locked(token) or not self._channel_ready):
+                raise RunInputPrewriteRejected('Managed native write is outside its exact input capability')
+
+    def unbind_input_channel(self, token: RunInputToken) -> bool:
+        with self._lock:
+            if (self._input_channel is None or self._input_channel[0] is not token
+                    or self._current is not token or not self._closed or not self._cleanup_done
+                    or self._pending or self._holds or self._devices or self._device_uncertain
+                    or self._failures.get(token, True)):
+                return False
+            self._input_channel = None
+            return True
+
     def abort_launch(self, token: RunInputToken) -> bool:
         with self._lock:
             if self._reserved is not token or self._devices:
                 return False
             self._reserved = None
+            if self._input_channel is not None and self._input_channel[0] is token:
+                self._input_channel = None
             return True
 
     def acquire(self, token: RunInputToken) -> RunInputLease | None:
         with self._lock:
-            if token is not self._current or self._closed or self._paused:
+            if (not self.is_token_live_locked(token) or self._paused
+                    or (self._input_channel is not None and not self._channel_ready)):
                 return None
             self._pending += 1
-            return RunInputLease(self, token)
+            lease = RunInputLease(self, token)
+            channel = self._input_channel
+        if channel is not None:
+            try:
+                if channel[0] is not token or channel[1].send(b'I') != 1:
+                    lease.release()
+                    return None
+            except OSError:
+                lease.release()
+                return None
+            with self._lock:
+                live = (self._input_channel is channel and self.is_token_live_locked(token)
+                        and not self._paused and self._channel_ready)
+            if not live:
+                lease.release()
+                return None
+        return lease
 
     def acquire_lifetime(self, token: RunInputToken) -> RunInputLease | None:
         with self._lock:
-            if token is not self._current or self._closed:
+            if not self.is_token_live_locked(token):
                 return None
             self._pending += 1
             self._lifetime_pending += 1
@@ -202,7 +337,7 @@ class RunInputAdmission:
 
     def is_open(self, token: RunInputToken) -> bool:
         with self._lock:
-            return self._current is token and not self._closed
+            return self.is_token_live_locked(token)
 
     def pause(self, token: RunInputToken) -> bool:
         with self._lock:
@@ -234,6 +369,7 @@ class RunInputAdmission:
         with self._lock:
             if token is not self._current or self._closed:
                 return None
+            self._revoked[token].set()
             self._closed = True
             if reserve_retirement:
                 self._retiring = token
@@ -392,6 +528,7 @@ class RunInputAdmission:
                 return None
             hold = RunInputHold(self, lease._token, device, resource, _run_action.get())
             self._holds[key] = hold
+            self._release_holds.append(hold)
             return hold
 
     def owns_hold(self, hold: RunInputHold) -> bool:
@@ -419,6 +556,7 @@ class RunInputAdmission:
             if self._holds.get(key) is hold and hold._state == 'pressing':
                 hold._state = 'rejected'
                 self._holds.pop(key)
+                self._release_holds.remove(hold)
             ready = self._take_idle_waiters_locked()
         self._finish_idle_waiters(ready)
 
@@ -469,6 +607,7 @@ class RunInputAdmission:
                 return
             if confirmed:
                 hold._state = 'released'
+                hold._native_release_ack = release._native_ack
                 self._holds.pop(key)
             else:
                 hold._state = 'unknown_release'
@@ -478,6 +617,31 @@ class RunInputAdmission:
                     self._native_outcomes[self._current].add(outcome)
             ready = self._take_idle_waiters_locked()
         self._finish_idle_waiters(ready)
+
+    def release_evidence(self, token: RunInputToken, helper: object | None) -> dict[str, object]:
+        """Summarize owned native holds only; software completion is not an ACK."""
+        with self._lock:
+            holds = self._release_holds
+            acknowledged = sum(hold._native_release_ack for hold in holds)
+            complete = (token is self._current and self._closed and self._cleanup_done
+                        and not self._pending and not self._holds and not self._device_uncertain
+                        and not self._failures.get(token, True)
+                        and all(hold._token is token and hold._device is helper
+                                and hold._state == 'released' and hold._native_release_ack for hold in holds))
+            return {'required': len(holds), 'acknowledged': acknowledged, 'complete': complete,
+                    'outcome': ('acknowledged' if holds else 'empty') if complete else 'incomplete'}
+
+    def begin_finalization(self, token: RunInputToken) -> None:
+        with self._lock:
+            if self._current is not token or self._publishing is None or self._finalizing is not None:
+                raise RunInputRejected('Finalization does not own the publication gate')
+            self._finalizing = token
+
+    def end_finalization(self, token: RunInputToken) -> None:
+        with self._lock:
+            if self._finalizing is not token:
+                raise RunInputRejected('Finalization ownership changed')
+            self._finalizing = None
 
     def record_device_uncertain(self, token: RunInputToken, *, outcome: str = 'unknown') -> None:
         with self._lock:
@@ -534,6 +698,10 @@ class RunInputNativeRejected(RuntimeError):
     """The helper explicitly rejected a command."""
 
 
+class RunInputPrewriteRejected(RunInputRevoked):
+    """The command was rejected before any native bytes were written."""
+
+
 _run_input: ContextVar[tuple[RunInputAdmission, RunInputToken] | None] = ContextVar(
     'run_input', default=None,
 )
@@ -552,6 +720,7 @@ _run_cleanup: ContextVar[RunInputCleanup | None] = ContextVar('run_input_cleanup
 _run_hold: ContextVar[RunInputHold | None] = ContextVar('run_input_hold', default=None)
 _cleanup_noop_device: ContextVar[object | None] = ContextVar('cleanup_noop_device', default=None)
 _run_action: ContextVar[object | None] = ContextVar('run_input_action', default=None)
+_native_release: ContextVar[RunInputRelease | None] = ContextVar('native_release', default=None)
 
 
 @contextmanager
@@ -596,6 +765,11 @@ def cleanup_has_no_device(owner: RunInputAdmission, token: RunInputToken, contro
             and _cleanup_noop_device.get() is controller and owner._cleanup_has_no_device(cleanup))
 
 
+def in_run_cleanup() -> bool:
+    """Identify cleanup before any controller lookup can create a helper."""
+    return _run_cleanup.get() is not None
+
+
 def is_run_cleanup(owner: RunInputAdmission, token: RunInputToken) -> bool:
     cleanup = _run_cleanup.get()
     return cleanup is not None and cleanup._owner is owner and cleanup._token is token
@@ -634,6 +808,7 @@ def reserve_managed_release(owner: RunInputAdmission, token: RunInputToken,
                 and hold._resource == resource and owner.hold_claimed_or_ended(hold)):
             raise RunInputRevoked('The input hold has already ended')
         raise RunInputRejected('The device release is not owned or was already attempted')
+    binding = _native_release.set(release)
     try:
         yield True
     except RunInputNativeRejected:
@@ -643,7 +818,69 @@ def reserve_managed_release(owner: RunInputAdmission, token: RunInputToken,
         release.finish(confirmed=False, outcome='unknown')
         raise
     else:
-        release.finish(confirmed=True)
+        release.finish(confirmed=release._native_ack)
+        if not release._native_ack:
+            raise RunInputRejected('The exact native release was not acknowledged')
+    finally:
+        _native_release.reset(binding)
+
+
+def acknowledge_managed_release(owner: RunInputAdmission, token: RunInputToken,
+                                device: object, resource: str) -> None:
+    """Called only after OK from the serialized, still-owned native exchange."""
+    release = _native_release.get()
+    if (release is None or release._owner is not owner or release._finished
+            or release._hold._token is not token or release._hold._device is not device
+            or release._hold._resource != resource or release._native_ack):
+        raise RunInputRejected('Native release acknowledgment has no exact owner')
+    release._native_ack = True
+
+
+_pending_start_guard: ContextVar[Callable[[], None] | None] = ContextVar('pending_start_guard', default=None)
+
+
+class PendingStartResources:
+    def __init__(self) -> None:
+        self.callbacks: list[Callable[[bool], None]] = []
+        self.admitted = False
+
+
+_pending_start_resources: ContextVar[PendingStartResources | None] = ContextVar('pending_start_resources', default=None)
+
+
+def pending_start_resources() -> PendingStartResources | None:
+    return _pending_start_resources.get()
+
+
+@contextmanager
+def bind_pending_start_guard(check: Callable[[], None]) -> Iterator[PendingStartResources]:
+    """Retain startup ownership until the application decides admission or abort."""
+    resources = PendingStartResources()
+    binding = _pending_start_guard.set(check)
+    resource_binding = _pending_start_resources.set(resources)
+    try:
+        yield resources
+    finally:
+        try:
+            for callback in resources.callbacks:
+                callback(resources.admitted)
+        finally:
+            _pending_start_resources.reset(resource_binding)
+            _pending_start_guard.reset(binding)
+
+
+def pending_start_guard_active() -> bool:
+    return _pending_start_guard.get() is not None
+
+
+def guard_bound_native_write() -> None:
+    """Apply absolute managed bounds at the write; owned cleanup stays permitted."""
+    pending = _pending_start_guard.get()
+    if pending is not None:
+        pending()
+    binding = _run_input.get()
+    if binding is not None and _native_release.get() is None:
+        binding[0].guard_native_write(binding[1])
 
 
 def mark_bound_device_uncertain() -> None:

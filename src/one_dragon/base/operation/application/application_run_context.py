@@ -11,9 +11,16 @@ from functools import wraps
 from typing import TYPE_CHECKING, ParamSpec, TypeVar
 
 from one_dragon.base.operation.context_event_bus import ContextEventBus
-from one_dragon.base.operation.guarded_start import GuardedStartRejected, GuardedStartRequest
+from one_dragon.base.operation.guarded_start import (
+    GuardedStartRejected,
+    GuardedStartRequest,
+)
 from one_dragon.base.operation.notify_pool import NotifyPool
 from one_dragon.base.operation.operation_base import OperationResult
+from one_dragon.base.operation.run_input_admission import (
+    RunInputRejected,
+    bind_pending_start_guard,
+)
 from one_dragon.utils import thread_utils
 from one_dragon.utils.i18_utils import gt
 from one_dragon.utils.log_utils import log
@@ -34,6 +41,7 @@ class RunFinishReason(StrEnum):
     """应用结束原因。"""
 
     COMPLETED = "COMPLETED"  # 正常完成
+    STOP_REQUESTED = "STOP_REQUESTED"
     STOPPED = "STOPPED"  # 用户、流程或程序停止
     FAILED = "FAILED"  # 执行失败或运行异常
     NOT_STARTED = "NOT_STARTED"  # 初始化失败、超时或未取得运行权
@@ -116,6 +124,8 @@ class ApplicationRunContext:
         self._guarded_start_lock = threading.Lock()
         self._guarded_start_pending: GuardedStartRequest | None = None
         self._guarded_start_stopped_ns = 0
+        self._guarded_deferred_stop: ApplicationRunResult | None = None
+        self._guarded_deferred_stop_request: GuardedStartRequest | None = None
         self._executor = ThreadPoolExecutor(
             thread_name_prefix="one_dragon_app_run_context", max_workers=1
         )
@@ -391,22 +401,32 @@ class ApplicationRunContext:
         self,
         result: ApplicationRunResult,
         dispatch_event: bool = True,
+        guarded_start: GuardedStartRequest | None = None,
     ) -> ApplicationRunResult:
         """统一收口运行结束逻辑。"""
+        if guarded_start is not None and self._guarded_start_pending is not guarded_start:
+            return self._create_run_result(RunFinishReason.NOT_STARTED)
         if self.is_context_stop:
             if self.last_run_result is None:
                 self.last_run_result = result
             return self.last_run_result
+        pending = self._guarded_start_pending
+        try:
+            self.last_run_result = result
+            if self.is_context_running:
+                self.switch_context_pause_and_run()
 
-        self.last_run_result = result
-        if self.is_context_running:
-            self.switch_context_pause_and_run()
-
-        self._run_state = ApplicationRunContextStateEnum.STOP
-        if dispatch_event:
-            self.event_bus.dispatch_event(
-                ApplicationRunContextStateEventEnum.STOP, result
-            )
+            self._run_state = ApplicationRunContextStateEnum.STOP
+            if dispatch_event:
+                self.event_bus.dispatch_event(
+                    ApplicationRunContextStateEventEnum.STOP, result
+                )
+        except Exception:
+            if pending is not None:
+                pending.software_stop.settle(False)
+            raise
+        if pending is not None:
+            pending.software_stop.settle(dispatch_event)
         return result
 
     @_serialize_transition
@@ -420,6 +440,11 @@ class ApplicationRunContext:
         Returns:
             bool: 是否成功开始运行
         """
+        if getattr(self, '_application_shutdown', False):
+            return False
+        if os.environ.get('OD_REMIELLE_GUARDED_RUN') is not None:
+            if guarded_start is None or guarded_start.target_check is None or guarded_start.permit.target is None:
+                return False
         handoff = getattr(self, 'input_handoff', None)
         if handoff is not None and not handoff.owns_application():
             log.error('Application input is unavailable in the local input session')
@@ -435,29 +460,62 @@ class ApplicationRunContext:
             try:
                 guarded_start.check()
                 guarded_start.permit.begin_initialization()
+                guarded_start.check()
             except (GuardedStartRejected, OSError):
                 return False
-        if self.ctx.controller.init_before_context_run():
-            if guarded_start is not None:
-                try:
-                    guarded_start.check()
-                except (GuardedStartRejected, OSError):
-                    return False
-                with guarded_start.lock:
-                    if guarded_start.cancelled:
+        if guarded_start is not None:
+            controller = self.ctx.controller
+            lifecycle = getattr(controller, 'startup_lifecycle_lock', lambda: guarded_start.lock)()
+            self._guarded_publication_lifecycle = lifecycle
+            def check() -> None:
+                guarded_start.check_initialization_submission()
+                if (self.ctx.controller is not controller or getattr(self, '_application_shutdown', False)
+                        or getattr(self.ctx, '_controller_shutting_down', False)):
+                    raise RunInputRejected('The startup controller or application changed')
+                validate = getattr(controller, 'check_startup_controller', None)
+                if validate is not None:
+                    validate()
+            with self._guarded_start_lock:
+                self._guarded_start_publication_active = True
+            try:
+                with bind_pending_start_guard(check) as resources:
+                    if not controller.init_before_context_run():
                         return False
-                    self.last_run_result = None
-                    self._run_state = ApplicationRunContextStateEnum.RUNNING
-            else:
-                self.last_run_result = None
-                self._run_state = ApplicationRunContextStateEnum.RUNNING
-            self.event_bus.dispatch_event(
-                ApplicationRunContextStateEventEnum.START, self._run_state
-            )
-            return True
+                    check()
+                    with lifecycle, guarded_start.lock:
+                        check()
+                        guarded_start.software_stop.require(controller)
+                        self.last_run_result = None
+                        self._run_state = ApplicationRunContextStateEnum.RUNNING
+                        # Transfer resources only after the required enqueue succeeds.
+                        try:
+                            self.event_bus.dispatch_event(ApplicationRunContextStateEventEnum.START, self._run_state)
+                        except Exception as error:
+                            self._run_state = ApplicationRunContextStateEnum.STOP
+                            self.last_run_result = self._create_run_result(RunFinishReason.FAILED)
+                            self._stop_publication_failed = True
+                            controller._publication_quarantined = True
+                            controller._stop_publication_failed = True
+                            guarded_start.stopped.set()
+                            raise RunInputRejected('Guarded START publication failed') from error
+                        resources.admitted = True
+                return True
+            except (GuardedStartRejected, OSError, RunInputRejected):
+                return False
+            finally:
+                self._complete_deferred_stop()
         else:
-            log.error(gt('运行前初始化失败', model='log'))
-            return False
+            try:
+                initialized = self.ctx.controller.init_before_context_run()
+            except RunInputRejected:
+                return False
+            if not initialized:
+                log.error(gt('运行前初始化失败', model='log'))
+                return False
+            self.last_run_result = None
+            self._run_state = ApplicationRunContextStateEnum.RUNNING
+        self.event_bus.dispatch_event(ApplicationRunContextStateEventEnum.START, self._run_state)
+        return True
 
     @_serialize_transition
     def stop_running(self) -> ApplicationRunResult:
@@ -477,11 +535,73 @@ class ApplicationRunContext:
             except Exception:
                 log.exception('Managed Stop could not be scheduled')
         result = self._create_run_result(RunFinishReason.STOPPED)
-        return self._finish_running(result)
+        controller = self.ctx.controller
+        lifecycle = getattr(controller, 'startup_lifecycle_lock', None)
+        lock = getattr(self, '_guarded_publication_lifecycle', None)
+        if pending is None or (lock is None and lifecycle is None):
+            return self._finish_stop_publication(result, pending)
+        if lock is None:
+            lock = lifecycle()
+        if not lock.acquire(blocking=False):
+            with self._guarded_start_lock:
+                active = getattr(self, '_guarded_start_publication_active', False)
+                if active and self._guarded_deferred_stop is None:
+                    self._guarded_deferred_stop = result
+                    self._guarded_deferred_stop_request = pending
+            if active:
+                return self._create_run_result(RunFinishReason.STOP_REQUESTED)
+            with lock:
+                return self._finish_stop_publication(result, pending)
+        try:
+            return self._finish_stop_publication(result, pending)
+        finally:
+            lock.release()
+
+    def _complete_deferred_stop(self) -> None:
+        with self._guarded_start_lock:
+            self._guarded_start_publication_active = False
+            result = self._guarded_deferred_stop
+            pending = self._guarded_deferred_stop_request
+            self._guarded_deferred_stop = None
+            self._guarded_deferred_stop_request = None
+        if result is None:
+            return
+        controller = self.ctx.controller
+        lock = (getattr(self, '_guarded_publication_lifecycle', None)
+                or getattr(controller, 'startup_lifecycle_lock', threading.RLock)())
+        with lock:
+            self._finish_stop_publication(result, pending)
+
+    def _finish_stop_publication(
+        self, result: ApplicationRunResult, pending: GuardedStartRequest | None = None,
+    ) -> ApplicationRunResult:
+        try:
+            return self._finish_running(result, guarded_start=pending)
+        except Exception:
+            self._stop_publication_failed = True
+            self._run_state = ApplicationRunContextStateEnum.STOP
+            self.last_run_result = self._create_run_result(RunFinishReason.FAILED)
+            controller = self.ctx.controller
+            if controller is not None and self._guarded_start_pending is not None:
+                # This one-way fence must not wait behind native preparation.
+                controller._publication_quarantined = True
+                controller._stop_publication_failed = True
+            log.exception('Software Stop publication failed; no terminal publication is confirmed')
+            return self.last_run_result
+
+    def fence_application_shutdown(self) -> Callable[[], None] | None:
+        """Latch final shutdown without invoking owner cleanup under arbitration."""
+        with self._guarded_start_lock:
+            self._application_shutdown = True
+            self._guarded_start_stopped_ns = time.monotonic_ns()
+            pending = self._guarded_start_pending
+        return pending.cancel() if pending is not None else None
 
     def register_guarded_start(self, request: GuardedStartRequest) -> bool:
         with self._guarded_start_lock:
-            if (self._guarded_start_pending is not None
+            if (getattr(self, '_application_shutdown', False)
+                    or getattr(self.ctx, '_controller_shutting_down', False)
+                    or self._guarded_start_pending is not None
                     or request.permit.armed_ns <= self._guarded_start_stopped_ns):
                 return False
             self._guarded_start_pending = request
@@ -563,9 +683,10 @@ class ApplicationRunContext:
         self, app_id: str, instance_idx: int, group_id: str, init_timeout: int,
         guarded_start: GuardedStartRequest | None = None,
     ) -> ApplicationRunResult:
-        if (app_id == 'auto_battle' and os.environ.get('OD_REMIELLE_GUARDED_RUN') is not None
-                and guarded_start is None):
-            return self._create_run_result(RunFinishReason.NOT_STARTED, app_id, instance_idx, group_id)
+        if os.environ.get('OD_REMIELLE_GUARDED_RUN') is not None:
+            if (app_id != 'auto_battle' or guarded_start is None or guarded_start.target_check is None
+                    or guarded_start.permit.target is None):
+                return self._create_run_result(RunFinishReason.NOT_STARTED, app_id, instance_idx, group_id)
         start_time = time.time()
         while not self.ctx.ready_for_application:
             now = time.time()
@@ -599,7 +720,7 @@ class ApplicationRunContext:
             return self._finish_running(
                 self._create_run_result(
                     RunFinishReason.FAILED, app_id, instance_idx, group_id
-                )
+                ), guarded_start=guarded_start,
             )
 
         finish_reason: RunFinishReason
@@ -625,7 +746,7 @@ class ApplicationRunContext:
         finally:
             if self.last_run_result is None:
                 run_result = self._finish_running(
-                    self._create_run_result(finish_reason)
+                    self._create_run_result(finish_reason), guarded_start=guarded_start,
                 )
             else:
                 run_result = self.last_run_result
@@ -686,6 +807,13 @@ class ApplicationRunContext:
 
         关闭应用运行上下文，包括停止当前运行任务、清除运行状态。
         """
+        controller = self.ctx.controller
+        lifecycle = getattr(controller, 'startup_lifecycle_lock', threading.RLock)()
+        with lifecycle:
+            self._application_shutdown = True
+            pending = self._guarded_start_pending
+            if pending is not None:
+                pending.cancel()
         # 首先停止当前运行的应用，清除运行状态
         if not self.is_context_stop:
             self.stop_running()

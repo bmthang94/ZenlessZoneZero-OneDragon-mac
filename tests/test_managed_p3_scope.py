@@ -1,11 +1,13 @@
 import json
 import os
+import socket
 import time
 from collections import Counter
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from guarded_peer_fixture import acknowledge_fixture_peer
 
 from one_dragon.base.controller.pc_screenshot.pil_screencapper import PilScreencapper
 from one_dragon.base.operation.input_handoff import InputHandoff
@@ -31,7 +33,13 @@ def guarded_request(tmp_path: Path) -> GuardedStartRequest:
     directory = tmp_path / 'start-permit'
     directory.mkdir(mode=0o700)
     GuardedStartPermit.arm(directory, os.getpid(), time.monotonic_ns() + 7_000_000_000)
-    return GuardedStartRequest(GuardedStartPermit.claim(directory, os.getpid()))
+    request = GuardedStartRequest(GuardedStartPermit.claim(directory, os.getpid()))
+    request.channel, request.test_peer = socket.socketpair()
+    request.channel.setblocking(False)
+    request.channel_identity = (request.permit.pid, request.permit.session)
+    if os.environ.get('OD_REMIELLE_GUARD_TRACE'):
+        acknowledge_fixture_peer(request, Path(os.environ['OD_REMIELLE_GUARD_TRACE']))
+    return request
 
 
 @pytest.fixture
@@ -118,7 +126,7 @@ def test_managed_scope_refuses_optional_handoff_host(native_scope) -> None:
 @pytest.mark.parametrize('end_mode', [
     'success', 'no_helper', 'cleanup_failure', 'helper_replaced', 'controller_replaced', 'helper_retired',
     'retirement_gate_failure', 'admission_retirement_failure', 'deferred_shutdown',
-    'controller_handoff_error', 'admission_handoff_error',
+    'controller_handoff_error', 'admission_handoff_error', 'trace_close_failure', 'deferred_shutdown_failure',
 ])
 def test_real_app_load_enables_only_verified_p3(
     native_scope, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, end_mode: str,
@@ -145,10 +153,14 @@ def test_real_app_load_enables_only_verified_p3(
     controller._mac_virtual_hid_pinned = False
     controller._managed_run_input = None
     closed: list[bool] = []
-    if end_mode == 'deferred_shutdown':
+    if end_mode in ('deferred_shutdown', 'deferred_shutdown_failure'):
         controller.btn_controller = SimpleNamespace(reset=lambda: None)
         controller.screenshot_controller.cleanup = lambda: None
         controller._mac_virtual_hid_mouse.close = lambda: closed.append(True)
+        if end_mode == 'deferred_shutdown_failure':
+            def fail_shutdown():
+                raise RuntimeError('fake deferred shutdown failure')
+            controller._mac_virtual_hid_mouse.close = fail_shutdown
     if end_mode == 'no_helper':
         controller._mac_virtual_hid_mouse = None
     battle.agent_context.init_auto_op = lambda **kwargs: None
@@ -178,10 +190,16 @@ def test_real_app_load_enables_only_verified_p3(
             starter.join(2)
             assert not starter.is_alive()
             assert op._input_token is captured
-            if end_mode == 'deferred_shutdown':
+            if end_mode in ('deferred_shutdown', 'deferred_shutdown_failure'):
                 assert controller.cleanup_after_app_shutdown() is False
                 assert not closed
-        return trace_write(self, event, *args, **kwargs)
+        result = trace_write(self, event, *args, **kwargs)
+        if event == 'stop_complete':
+            from one_dragon.base.operation.guarded_trace_evidence import accepted
+            first = json.loads(trace.read_text().splitlines()[0])
+            identity = (trace.stat().st_dev, trace.stat().st_ino, 0)
+            assert not accepted(trace, identity, os.getpid(), first['started_ns'] / 1e9, time.monotonic(), 3)
+        return result
 
     monkeypatch.setattr(ManagedRunTrace, 'write', checked_write)
     monkeypatch.setenv('OD_REMIELLE_GUARDED_RUN', '1')
@@ -199,6 +217,9 @@ def test_real_app_load_enables_only_verified_p3(
     try:
         assert result.is_success
         assert app._managed_started and op.is_running
+        assert battle._managed_input_monitor[0] is op._input_token
+        assert battle._managed_input_monitor[1].ready.result(timeout=1)
+        assert app._managed_start_request.test_peer.recv(1) == b'S'
         assert battle._managed_launch_enabled
         assert controller._managed_run_input == (battle.input_admission, op._input_token)
     finally:
@@ -233,6 +254,12 @@ def test_real_app_load_enables_only_verified_p3(
             # The write-boundary test also probes an unrelated capability.
             # Patch after that probe instead of changing its contract.
             monkeypatch.setattr(target, name, fail_owner)
+        if end_mode == 'trace_close_failure':
+            original_close = ManagedRunTrace.close
+            def fail_close(self):
+                original_close(self)
+                raise OSError('fake trace close failure')
+            monkeypatch.setattr(ManagedRunTrace, 'close', fail_close)
         battle.stop_auto_battle()
         if end_mode in ('cleanup_failure', 'controller_replaced'):
             with pytest.raises((RuntimeError, RunInputRejected)):
@@ -250,10 +277,16 @@ def test_real_app_load_enables_only_verified_p3(
         success = end_mode in ('success', 'no_helper', 'deferred_shutdown')
         assert battle._managed_drain_future.result(timeout=3) is success
         records = [json.loads(line) for line in trace.read_text().splitlines()]
-        committed = success or end_mode in ('controller_handoff_error', 'admission_handoff_error')
+        committed = success or end_mode in ('controller_handoff_error', 'admission_handoff_error',
+                                            'trace_close_failure', 'deferred_shutdown_failure')
         terminal = 'stop_complete' if committed else 'stop_incomplete'
         assert [record['event'] for record in records] == ['start', 'stop_issued', terminal]
         assert records[1]['stop_id'] == records[2]['stop_id']
+        from one_dragon.base.operation.guarded_trace_evidence import accepted
+        identity = (*((trace.stat().st_dev, trace.stat().st_ino)), 0)
+        assert accepted(trace, identity, os.getpid(), records[0]['started_ns'] / 1e9,
+                        time.monotonic(), 3) is success
+        assert trace.with_name(trace.name + '.finalized').exists() is success
         if success:
             assert records[2]['physical_neutral'] == 'unverified'
             assert controller._managed_run_input is None
@@ -279,6 +312,7 @@ def test_real_app_load_enables_only_verified_p3(
                 assert battle._managed_handoff_failure == end_mode.replace('_error', '_failed')
         if app._managed_trace is not None:
             app._managed_trace.close()
+        app._managed_start_request.test_peer.close()
 
 
 def test_real_app_refuses_opt_in_without_verified_selection(native_scope, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

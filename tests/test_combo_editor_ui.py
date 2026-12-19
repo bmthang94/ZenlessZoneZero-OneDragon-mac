@@ -1208,3 +1208,118 @@ def test_review_screenshots(editor: ComboEditorPage) -> None:
 
     modal(lambda: key(touch.route_issue), capture)
     dispose_widget(touch)
+
+
+def test_first_game_assistant_navigation_preserves_guarded_editor_lifecycle(
+    request: pytest.FixtureRequest,
+) -> None:
+    import subprocess
+    import sys
+
+    # A fresh QApplication must finish in its own process before Flow creates one.
+    if os.environ.get('OD_TEST_FIRST_SHOW_CHILD') != '1':
+        environment = dict(os.environ, OD_TEST_FIRST_SHOW_CHILD='1',
+                           QT_QPA_PLATFORM='offscreen', PYTHONDONTWRITEBYTECODE='1')
+        result = subprocess.run(
+            [sys.executable, '-m', 'pytest', '-c', '/dev/null', '-p', 'no:cacheprovider',
+             f'{Path(__file__).resolve()}::{request.node.name}', '-q', '--tb=short'],
+            cwd=ROOT, env=environment, capture_output=True, text=True, timeout=60,
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert '1 passed' in result.stdout, result.stdout + result.stderr
+        return
+
+    request.getfixturevalue('editor')
+    qt_app = request.getfixturevalue('qt_app')
+    tmp_path = request.getfixturevalue('tmp_path')
+    monkeypatch = request.getfixturevalue('monkeypatch')
+
+    from PySide6.QtWidgets import QStackedWidget, QWidget
+
+    from one_dragon.base.operation.guarded_start import GuardedStartRejected
+    from one_dragon_qt.windows.app_window_base import AppWindowBase
+    from zzz_od.application.battle_assistant.combo_editor.team_generator import (
+        compile_team_description,
+        dump_preset_yaml,
+        load_team_description,
+    )
+    from zzz_od.gui.view.game_assistant.game_assistant_interface import (
+        GameAssistantInterface,
+    )
+
+    preset = compile_team_description(load_team_description(ROOT / 'config/combo_teams/remielle_p3_rpv_depleted.combo.yml'), check_touch=True)
+    (tmp_path / 'config/auto_battle/Managed.yml').write_text(dump_preset_yaml(preset))
+    ctx = SimpleNamespace(
+        run_context=SimpleNamespace(run_status_text='Idle', is_context_stop=True,
+                                    is_context_running=False, is_context_pause=False),
+        key_start_running='f9', key_stop_running='f10', is_playcover_touch_ui=True,
+        listen_event=lambda *args: None, unlisten_all_event=lambda *args: None,
+        battle_assistant_config=SimpleNamespace(auto_battle_config=PRESET, use_merged_file=False,
+            auto_ultimate_enabled=False, dodge_assistant_config='', screenshot_interval=.02),
+        model_config=SimpleNamespace(flash_classifier_gpu=False),
+    )
+    ctx.auto_battle_context = AutoBattleContext(ctx)
+    ctx.current_instance_idx = 0
+    ctx.run_context.get_config = lambda **kwargs: SimpleNamespace(
+        pause_in_background=False, dialog_click_interval=.2, dialog_option='first',
+        story_mode='normal', dodge_config='', dodge_switch=False, auto_battle='',
+        auto_battle_switch=False, sleep_after_empty_screen=1,
+    )
+    errors: list[BaseException] = []
+    monkeypatch.setattr(sys, 'excepthook', lambda kind, error, tb: errors.append(error))
+    monkeypatch.setenv('OD_REMIELLE_GUARDED_RUN', '1')
+    game = GameAssistantInterface(ctx)
+    stack = QStackedWidget()
+    stack.addWidget(QWidget())
+    stack.addWidget(game)
+    navigator = SimpleNamespace(stackedWidget=stack, _last_stack_idx=0)
+    stack.currentChanged.connect(lambda index: AppWindowBase.init_interface_on_shown(navigator, index))
+    stack.resize(1280, 940)
+    stack.show()
+    try:
+        stack.setCurrentWidget(game)
+        qt_app.processEvents()
+        assert not errors, repr(errors)
+        battle = game.stacked_widget.currentWidget()
+        assert isinstance(battle, BattleAssistantInterface)
+        assert battle.battle_pages.currentWidget() is battle.battle_page
+        assert battle.mode_stacked.currentWidget() is battle.auto_battle_page
+        assert battle.start_btn.isVisible() and battle.config_opt.isVisible()
+        assert battle.guarded_target() is None
+        press(battle, 'Combo Editor')
+        page = battle.combo_editor
+        page.preset_choice.setCurrentIndex(choice_index(page.preset_choice, 'Managed'))
+        key(page.open_button)
+        assert page.use_button.isEnabled(), page.use_button.toolTip()
+        key(page.use_button)
+        target = battle.guarded_target()
+        assert target is not None
+        target[1]()
+        battle._refresh_guarded_identity()
+        assert battle.start_btn.accessibleName() == 'od-guarded-p3-start:' + target[0]
+        press(battle, 'Combo Editor')
+        with pytest.raises(GuardedStartRejected):
+            target[1]()
+        def unavailable() -> None:
+            battle._guarded_timer.timeout.emit()
+            assert battle.guarded_target() is None
+            assert battle.start_btn.accessibleName() == 'od-guarded-unavailable'
+        unavailable()
+        game.stacked_widget.setCurrentIndex(1)
+        unavailable()
+        game.stacked_widget.setCurrentIndex(0)
+        unavailable()
+        stack.setCurrentIndex(0)
+        unavailable()
+        stack.setCurrentWidget(game)
+        unavailable()
+        assert battle.battle_pages.currentWidget() is page
+        key(page.back_button)
+        assert battle.guarded_target() is not None
+        battle._refresh_guarded_identity()
+        assert battle.start_btn.accessibleName().startswith('od-guarded-p3-start:')
+        with pytest.raises(GuardedStartRejected):
+            target[1]()
+        assert not errors, repr(errors)
+    finally:
+        dispose_widget(stack)

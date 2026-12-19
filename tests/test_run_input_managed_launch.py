@@ -1,4 +1,5 @@
 from threading import Event, Lock, Thread
+import time
 from typing import Any
 
 import pytest
@@ -245,6 +246,7 @@ def test_old_native_ack_blocks_restart_and_late_stop_cannot_cancel_new_run(sessi
     assert writes == ['click 1 100\n']
     if op._task_future is not None:
         op._task_future.result(timeout=3)
+    assert battle.input_admission.wait_closed_idle(old, lambda callback: callback()).result(timeout=3)
     battle.resume_auto_battle()
     assert op.is_running and op._input_token is not old
     battle._stop_managed_operator(op, old)
@@ -598,7 +600,7 @@ def test_saturated_existing_cleanup_executor_keeps_stop_unconfirmed(
             assert entered.wait(2)
             monkeypatch.setattr(auto_battle_context, '_battle_state_check_executor', executor)
             battle.stop_auto_battle()
-            assert not battle._managed_cleanup_future.done()
+            battle._managed_cleanup_future.result(timeout=3)
             assert battle.input_admission.start() is None
             assert not writes
         finally:
@@ -748,7 +750,7 @@ def test_post_stop_ack_cannot_finish_before_queued_cleanup_claim(
             ack_proceed.set()
             assert outer.result(timeout=3) is False
             assert writes == ['press 1 0\n', 'release 1 0\n']
-            assert not battle._managed_cleanup_future.done()
+            battle._managed_cleanup_future.result(timeout=3)
         finally:
             ack_proceed.set()
             release_pool.set()
@@ -802,3 +804,36 @@ def test_managed_focus_and_text_are_not_available_without_owner(
     assert calls == ['focus']
     battle.stop_auto_battle()
     battle._managed_cleanup_future.result(timeout=3)
+
+
+def test_periodic_completion_callback_is_independent_of_scene_future(session: Session, monkeypatch) -> None:
+    controller, writes, op = prepare(session)
+    battle = session.battle
+    owner = battle.input_admission
+    entered, proceed = Event(), Event()
+    original = owner._release
+    def delayed(lease, *, failed, terminal):
+        if lease._lifetime and terminal:
+            entered.set()
+            assert proceed.wait(3)
+        return original(lease, failed=failed, terminal=terminal)
+    monkeypatch.setattr(owner, '_release', delayed)
+    battle.resume_auto_battle(); token = op._input_token
+    try:
+        battle.stop_auto_battle()
+        battle._managed_cleanup_future.result(timeout=3)
+        assert entered.wait(2)
+        if op._task_future is not None:
+            op._task_future.result(timeout=3)
+        assert not owner.can_retire_run(token)
+        battle.resume_auto_battle()
+        assert not op.is_running and op._input_token is token
+    finally:
+        proceed.set()
+    deadline = time.monotonic() + 3
+    while not owner.can_retire_run(token) and time.monotonic() < deadline:
+        time.sleep(.005)
+    assert owner.can_retire_run(token)
+    battle.resume_auto_battle()
+    assert op.is_running and op._input_token is not token
+    battle.stop_auto_battle()

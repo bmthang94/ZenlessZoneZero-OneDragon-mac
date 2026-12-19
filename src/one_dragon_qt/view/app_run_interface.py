@@ -1,7 +1,9 @@
 import os
+import socket
+from collections.abc import Callable
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QThread, Signal
+from PySide6.QtCore import Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import QHBoxLayout, QVBoxLayout, QWidget
 from qfluentwidgets import (
@@ -18,7 +20,11 @@ from one_dragon.base.operation.application.application_run_context import (
     ApplicationRunResult,
 )
 from one_dragon.base.operation.context_event_bus import ContextEventItem
-from one_dragon.base.operation.guarded_start import GuardedStartPermit, GuardedStartRejected, GuardedStartRequest
+from one_dragon.base.operation.guarded_start import (
+    GuardedStartPermit,
+    GuardedStartRejected,
+    GuardedStartRequest,
+)
 from one_dragon.base.operation.one_dragon_context import (
     ContextKeyboardEventEnum,
     OneDragonContext,
@@ -53,6 +59,8 @@ class AppRunner(QThread):
 
         request = self.guarded_start
         try:
+            if os.environ.get('OD_REMIELLE_GUARDED_RUN') is not None and (request is None or self.app_id != 'auto_battle'):
+                raise GuardedStartRejected('Guarded runner requires the exact P3 request')
             if request is not None:
                 request.check()
             args = {'app_id': self.app_id, 'instance_idx': self.ctx.current_instance_idx,
@@ -65,6 +73,8 @@ class AppRunner(QThread):
         finally:
             if request is not None:
                 self.ctx.run_context.finish_guarded_start(request)
+                if not getattr(request, 'channel_owned', False):
+                    request.channel.close()
             self.guarded_start = None
             self.ctx.run_context.event_bus.unlisten_all_event(self)
 
@@ -138,6 +148,10 @@ class AppRunInterface(VerticalScrollInterface):
 
         self.app_runner = AppRunner(self.ctx)
         self.app_runner.state_changed.connect(self.on_context_state_changed)
+        if os.environ.get('OD_REMIELLE_GUARDED_RUN') is not None:
+            self._guarded_timer: QTimer = QTimer(self)
+            self._guarded_timer.timeout.connect(self._refresh_guarded_identity)
+            self._guarded_timer.start(100)
 
         widget_at_bottom = self.get_widget_at_bottom()
         if widget_at_bottom is not None:
@@ -177,15 +191,32 @@ class AppRunInterface(VerticalScrollInterface):
             log.error(gt('已有应用在运行中', model='log'))
             return
         request = None
-        if self.app_id == 'auto_battle' and os.environ.get('OD_REMIELLE_GUARDED_RUN') is not None:
+        channel = None
+        if os.environ.get('OD_REMIELLE_GUARDED_RUN') is not None:
             try:
-                if os.environ.get('OD_REMIELLE_GUARDED_RUN') != '1':
+                target = getattr(self, 'guarded_target', lambda: None)()
+                if (os.environ.get('OD_REMIELLE_GUARDED_RUN') != '1' or self.app_id != 'auto_battle'
+                        or target is None):
                     raise GuardedStartRejected('Managed Start opt-in is invalid')
+                marker, target_check = target
+                target_check()
                 permit = GuardedStartPermit.claim(Path(os.environ['OD_REMIELLE_START_DIRECTORY']), os.getpid())
+                if permit.target != marker:
+                    raise GuardedStartRejected('Managed selection changed before dispatch')
                 request = GuardedStartRequest(permit)
+                request.target_check = target_check
+                descriptor = int(os.environ.pop('OD_REMIELLE_CHANNEL_FD'))
+                channel = socket.socket(fileno=descriptor)
+                if channel.family != socket.AF_UNIX or channel.type != socket.SOCK_STREAM:
+                    raise GuardedStartRejected('Managed channel is invalid')
+                channel.setblocking(False)
+                request.channel = channel
+                request.channel_identity = (permit.pid, permit.session)
                 if not self.ctx.run_context.register_guarded_start(request):
                     raise GuardedStartRejected('Another managed Start is pending')
-            except (GuardedStartRejected, OSError, KeyError):
+            except (GuardedStartRejected, OSError, KeyError, ValueError):
+                if channel is not None:
+                    channel.close()
                 log.warning('Managed Start refused: permit unavailable')
                 return
         self.app_runner.app_id = self.app_id
@@ -196,8 +227,18 @@ class AppRunInterface(VerticalScrollInterface):
             if request is not None:
                 request.cancel()
                 self.ctx.run_context.finish_guarded_start(request)
+                request.channel.close()
             self.app_runner.guarded_start = None
             raise
+
+    def guarded_target(self) -> tuple[str, Callable[[], None]] | None:
+        """Generic application controls never advertise a guarded P3 Start."""
+        return None
+
+    def _refresh_guarded_identity(self) -> None:
+        target = self.guarded_target() if self.ctx.run_context.is_context_stop else None
+        name = f'od-guarded-p3-start:{target[0]}' if target is not None else 'od-guarded-unavailable'
+        self.start_btn.setAccessibleName(name)
 
     def on_context_state_changed(self) -> None:
         """

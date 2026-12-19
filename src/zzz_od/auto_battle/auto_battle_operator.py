@@ -557,6 +557,11 @@ class AutoBattleOperator(ConditionalOperator):
                 return False
             if managed_token is not None and not self._input_admission.is_open(token):
                 return False
+            if managed_token is not None:
+                self._stop_event = Event()
+                request = getattr(self, '_managed_start_request', None)
+                if request is not None and request.stopped.is_set():
+                    self._stop_event.set()
             self._input_token = token
             ready = self._pending_start = Event()
             generation = self._periodic_generation + 1
@@ -599,12 +604,18 @@ class AutoBattleOperator(ConditionalOperator):
             with self._lifecycle_lock:
                 if self._pending_start is not ready:
                     return False
+                request = getattr(self, '_managed_start_request', None) if managed_token is not None else None
+                if request is not None:
+                    request.check_final_start()
+                    if not self._input_admission.is_open(token):
+                        return False
                 if self._guard_states:
                     self._guard_started_at = time.time() if started_at is None else started_at
                 started = super().start_running_async()
                 if started:
                     self._periodic_generation = generation
-                    self._stop_event.clear()
+                    if managed_token is None:
+                        self._stop_event.clear()
                 return started
         finally:
             if lifetime is not None and not lifetime._bound:

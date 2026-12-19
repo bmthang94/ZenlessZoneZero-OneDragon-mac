@@ -1,6 +1,7 @@
 import inspect
 import logging
 import threading
+from contextlib import nullcontext
 from enum import Enum
 from functools import cached_property
 from pathlib import Path
@@ -90,16 +91,44 @@ class OneDragonContext(ContextEventBus, OneDragonEnvContext):
                 self._controller = value
                 self._controller_init_claim = None
                 return
-            with lock:
+            lifecycle = getattr(old, 'startup_lifecycle_lock', nullcontext)()
+            with lifecycle, lock:
                 if getattr(old, '_publication_gate', None) is not None:
                     raise RuntimeError('Controller replacement is blocked during input publication')
+                if hasattr(old, 'check_startup_controller'):
+                    old._startup_shutdown = True
+                if getattr(old, '_startup_helper', None) is not None:
+                    raise RuntimeError('Controller replacement is waiting for startup cleanup')
                 self._controller = value
                 self._controller_init_claim = None
 
     def _begin_controller_shutdown(self) -> None:
         with self._controller_lock:
-            self._controller_shutting_down = True
-            self._controller_init_claim = None
+            controller = getattr(self, '_controller', None)
+            run = getattr(self, 'run_context', None)
+            arbitration = getattr(controller, 'terminal_proof_lock', nullcontext)()
+            with arbitration:
+                # Latch context shutdown and exact seal intent in the same decision.
+                self._controller_shutting_down = True
+                self._controller_init_claim = None
+                intent = getattr(controller, 'record_shutdown_intent', None)
+                if intent is not None:
+                    intent()
+                elif controller is not None and getattr(controller, '_managed_run_input', None) is not None:
+                    controller._deferred_shutdown = True
+        fence = getattr(run, 'fence_application_shutdown', None)
+        stop_owner = fence() if fence is not None else None
+        if stop_owner is not None:
+            try:
+                stop_owner()
+            except Exception:
+                log.exception('Pending application shutdown owner could not be stopped')
+        lifecycle = getattr(controller, 'startup_lifecycle_lock', nullcontext)()
+        with lifecycle:
+            if controller is not None and hasattr(controller, 'check_startup_controller'):
+                controller._startup_shutdown = True
+                if getattr(controller, '_managed_run_input', None) is not None:
+                    controller._deferred_shutdown = True
 
     def __init__(self):
         self._controller_lock = threading.Lock()
@@ -679,6 +708,8 @@ class OneDragonContext(ContextEventBus, OneDragonEnvContext):
         """
         self._begin_controller_shutdown()
         self._stop_btn_listener()
+        # The shared event executor must remain open through software Stop enqueue.
+        self.run_context.after_app_shutdown()
         if self.controller is not None:
             self.controller.cleanup_after_app_shutdown()
         self.one_dragon_config.clear_temp_instance_indices()
@@ -698,6 +729,5 @@ class OneDragonContext(ContextEventBus, OneDragonEnvContext):
         gpu_executor.shutdown(wait=False)
         from one_dragon.base.operation.application_base import Application
         Application.after_app_shutdown()
-        self.run_context.after_app_shutdown()
         self.push_service.after_app_shutdown()
         self.debug_trace_bus.clear()

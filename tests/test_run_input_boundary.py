@@ -804,7 +804,8 @@ def test_managed_context_duplicate_stop_waits_for_existing_owner_without_waiting
         entered.set()
         assert proceed.wait(3)
 
-    operator = SimpleNamespace(_input_token=token, _managed_stop_token=token, _stop_managed_owned=stop_owned)
+    operator = SimpleNamespace(_input_token=token, _managed_stop_token=token, _stop_managed_owned=stop_owned,
+                               _stop_event=Event(), _run_stop=Event())
     battle.auto_op = operator
     worker = Thread(target=battle.stop_auto_battle)
     worker.start()
@@ -843,7 +844,7 @@ def test_managed_context_cleanup_failure_is_recorded_and_not_retried() -> None:
 
     battle.stop_context = fail
     operator = SimpleNamespace(
-        _input_token=token, _managed_stop_token=token,
+        _input_token=token, _managed_stop_token=token, _stop_event=Event(), _run_stop=Event(),
         _stop_managed_owned=lambda cleanup: calls.append('operator'),
     )
     battle.auto_op = operator

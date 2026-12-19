@@ -13,6 +13,7 @@ from pynput import keyboard
 
 from one_dragon.base.controller.controller_base import ControllerBase
 from one_dragon.base.controller.macos_vhid import (
+    HelperStartupUnconfirmed,
     MacVirtualHIDMouse,
     current_mouse_cursor_trace,
     mouse_click_boundary,
@@ -38,7 +39,10 @@ from one_dragon.base.operation.run_input_admission import (
     RunInputToken,
     bind_run_hold,
     cleanup_has_no_device,
+    guard_bound_native_write,
+    in_run_cleanup,
     is_run_cleanup,
+    pending_start_resources,
     require_run_input,
     reserve_run_input,
 )
@@ -56,6 +60,7 @@ _PROMPT_CURSOR_QUANTUM_PT = 1 / 256
 def _move_cursor(x: int, y: int) -> None:
     if sys.platform == 'darwin':
         with reserve_run_input():
+            guard_bound_native_write()
             pyautogui.moveTo(x, y)
     else:
         pyautogui.moveTo(x, y)
@@ -116,19 +121,107 @@ class PcControllerBase(ControllerBase):
         if sys.platform == 'darwin':
             try:
                 self._get_mac_virtual_hid_mouse()
-            except (OSError, RuntimeError, TimeoutError) as e:
-                log.error(gt('初始化 macOS 虚拟鼠标失败: %(v)s', model='log'), {'v': e})
+            except (OSError, RuntimeError, TimeoutError, RunInputRejected):
+                log.error('HID startup failed; see classified helper diagnostics')
                 return False
+        guard_bound_native_write()
         self.init_game_win()
+        guard_bound_native_write()
         self.game_win.active()
+        guard_bound_native_write()
         return True
+
+    def _settle_startup_helper(self, owner: object, mouse: MacVirtualHIDMouse, admitted: bool) -> None:
+        with self._mac_virtual_hid_lock:
+            if getattr(self, '_startup_helper', None) != (owner, mouse):
+                return
+            if admitted and not getattr(self, '_startup_shutdown', False):
+                self._startup_helper = None
+                return
+            # Keep this exact reservation visible throughout external teardown.
+            self._startup_closing = True
+        failed = False
+        if not admitted:
+            record = getattr(mouse, '_diagnostic_event', None)
+            if record is not None:
+                record('admission', 'not_admitted')
+        try:
+            mouse.close()
+        except (OSError, RuntimeError, TimeoutError):
+            with self._mac_virtual_hid_lock:
+                self._publication_quarantined = True
+                failed = True
+            log.error('Startup helper teardown is unconfirmed')
+        else:
+            with self._mac_virtual_hid_lock:
+                if self._mac_virtual_hid_mouse is mouse:
+                    self._mac_virtual_hid_mouse = None
+                self._startup_helper = None
+        finally:
+            with self._mac_virtual_hid_lock:
+                self._startup_closing = False
+                resume = (getattr(self, '_deferred_shutdown', False)
+                          and getattr(self, '_startup_helper', None) is None)
+            if failed:
+                self._notify_startup_teardown_failure()
+            if resume:
+                self.cleanup_after_app_shutdown()
+
+    def _notify_startup_teardown_failure(self) -> None:
+        with self._mac_virtual_hid_lock:
+            self._shutdown_failed = True
+            self._shutdown_in_progress = False
+            callbacks = getattr(self, '_shutdown_callbacks', [])
+            self._shutdown_callbacks = []
+        for callback in callbacks:
+            try:
+                callback(False)
+            except Exception:
+                log.error('Startup teardown failure callback failed')
+
+    def startup_lifecycle_lock(self) -> threading.RLock:
+        existing = getattr(self, '_startup_lifecycle', None)
+        if existing is not None:
+            return existing
+        with self._mac_virtual_hid_lock:
+            if not hasattr(self, '_startup_lifecycle'):
+                self._startup_lifecycle = threading.RLock()
+            return self._startup_lifecycle
+
+    def terminal_proof_lock(self) -> threading.RLock:
+        """Serialize first shutdown intent and the prepared positive rename."""
+        return self.__dict__.setdefault('_terminal_proof_lock', threading.RLock())
+
+    def record_shutdown_intent(self) -> None:
+        # Do not wait for helper construction or invoke cleanup under this lock.
+        with self.terminal_proof_lock():
+            self._required_shutdown = True
+            if any(getattr(self, name, None) is not None for name in (
+                    '_managed_run_input', '_retirement_gate', '_publication_gate', '_finalization_gate')):
+                self._deferred_shutdown = True
+
+    def check_startup_controller(self) -> None:
+        if (getattr(self, '_startup_shutdown', False)
+                or getattr(self, '_mac_virtual_hid_closed', False)
+                or getattr(self, '_publication_quarantined', False)):
+            raise RunInputRejected('The captured startup controller is retiring')
 
     def cleanup_after_app_shutdown(self) -> bool:
         """
         清理资源
         """
+        with self.startup_lifecycle_lock():
+            self._startup_shutdown = True
         with self._mac_virtual_hid_lock:
-            if getattr(self, '_publication_gate', None) is not None:
+            if getattr(self, '_startup_helper', None) is not None:
+                self._deferred_shutdown = True
+                return False
+            final_gate = getattr(self, '_finalization_gate', None)
+            if getattr(self, '_shutdown_complete', False):
+                return True
+            if (getattr(self, '_managed_run_input', None) is not None
+                    or getattr(self, '_publication_gate', None) is not None
+                    or (final_gate is not None and getattr(self, '_finalization_decided', None) is not final_gate)):
                 self._deferred_shutdown = True
                 return False
             if getattr(self, '_shutdown_in_progress', False):
@@ -145,6 +238,8 @@ class PcControllerBase(ControllerBase):
         return True
 
     def _finish_app_shutdown(self, mouse: MacVirtualHIDMouse | None) -> None:
+        with self._mac_virtual_hid_lock:
+            self._shutdown_helper = mouse
         failed = True
         try:
             try:
@@ -170,6 +265,8 @@ class PcControllerBase(ControllerBase):
                 self._shutdown_in_progress = False
                 self._shutdown_complete = not failed
                 self._shutdown_failed = failed
+                if not failed:
+                    self._shutdown_helper = None
                 callbacks = getattr(self, '_shutdown_callbacks', [])
                 self._shutdown_callbacks = []
             for callback in callbacks:
@@ -233,6 +330,7 @@ class PcControllerBase(ControllerBase):
         if sys.platform == 'darwin' and binding is not None:
             require_run_input(*binding)
             with reserve_run_input():
+                guard_bound_native_write()
                 self.game_win.active()
         else:
             self.game_win.active()
@@ -279,7 +377,7 @@ class PcControllerBase(ControllerBase):
                 and cleanup_has_no_device(*binding, self)):
             return
         if sys.platform == 'darwin' and pc_button_utils.is_mouse_button(key):
-            self._get_mac_virtual_hid_mouse().release(
+            self._get_release_helper().release(
                 pc_button_utils.get_mouse_button(key).name
             )
             return
@@ -292,6 +390,7 @@ class PcControllerBase(ControllerBase):
         """用虚拟键盘把按键送进 PlayCover。窗口不在前台时先激活。"""
         binding = getattr(self, '_managed_run_input', None)
         owned_release = action == 'release' and binding is not None and is_run_cleanup(*binding)
+        hid = self._get_release_helper() if action == 'release' and (binding is not None or (in_run_cleanup() and getattr(self, '_managed_helper_intent', False))) else None
         if not owned_release and not self.game_win.is_win_active:
             self._activate_owned()
             time.sleep(self.MAC_ACTIVE_SETTLE)
@@ -300,7 +399,8 @@ class PcControllerBase(ControllerBase):
         except ValueError as error:
             log.error(gt('macOS 键盘输入失败: %(v)s', model='log'), {'v': error})
             raise
-        hid = self._get_mac_virtual_hid_mouse()
+        if hid is None:
+            hid = self._get_mac_virtual_hid_mouse()
         if action != 'release':
             self._before_hid_input()
         if (getattr(hid, '_run_input_binding', None) is not None
@@ -348,11 +448,16 @@ class PcControllerBase(ControllerBase):
             raise RunInputRejected('The controller is busy')
         try:
             existing = getattr(self, '_managed_run_input', None)
-            if (existing is not None or getattr(self, '_retirement_gate', None) is not None
+            if (existing is not None or getattr(self, '_startup_helper', None) is not None
+                    or getattr(self, '_startup_shutdown', False)
+                    or getattr(self, '_required_shutdown', False)
+                    or getattr(self, '_retirement_gate', None) is not None
                     or getattr(self, '_publication_gate', None) is not None
+                    or getattr(self, '_finalization_gate', None) is not None
                     or getattr(self, '_publication_quarantined', False)
                     or getattr(self, '_mac_virtual_hid_closed', False)):
                 raise RunInputRejected('The controller already has an input owner')
+            self._managed_helper_intent = True
             mouse = self._mac_virtual_hid_mouse
             if mouse is not None:
                 if not mouse.is_running():
@@ -384,7 +489,20 @@ class PcControllerBase(ControllerBase):
                 raise RunInputRejected('The input run is not ready for retirement')
             if not retain_gate:
                 self._managed_run_input = None
-            return True
+            resume = (not retain_gate and getattr(self, '_deferred_shutdown', False)
+                      and getattr(self, '_retirement_gate', None) is None
+                      and getattr(self, '_publication_gate', None) is None
+                      and getattr(self, '_finalization_gate', None) is None)
+        if resume:
+            try:
+                self.cleanup_after_app_shutdown()
+            except Exception:
+                # The shutdown owner has already recorded failure and notified observers.
+                if sys.platform == 'darwin':
+                    log.error('Detached input shutdown could not confirm helper closure')
+                else:
+                    log.exception('Detached input shutdown could not confirm helper closure')
+        return True
 
     def finish_run_input_retirement(
         self, owner: RunInputAdmission, token: RunInputToken, expected_helper: MacVirtualHIDMouse | None,
@@ -420,6 +538,44 @@ class PcControllerBase(ControllerBase):
 
     def end_run_input_publication(self, capability: object) -> str:
         return self._settle_run_input_publication(capability)
+
+    def begin_run_input_finalization(self, capability: object) -> None:
+        with self._mac_virtual_hid_lock:
+            if getattr(self, '_publication_gate', None) is not capability:
+                raise RunInputRejected('Finalization does not own controller publication')
+            self._finalization_gate: object | None = capability
+            self._finalization_decided: object | None = None
+
+    def publish_run_input_finalization(self, capability: object, publish: Callable[[], None]) -> None:
+        """Arbitrate requested teardown at the atomic seal, after all file syncing."""
+        while True:
+            with self.terminal_proof_lock(), self._mac_virtual_hid_lock:
+                if (getattr(self, '_finalization_gate', None) is not capability
+                        or getattr(self, '_shutdown_failed', False)
+                        or getattr(self, '_stop_publication_failed', False)
+                        or getattr(self, '_shutdown_in_progress', False)):
+                    raise RunInputRejected('Controller teardown is incomplete or failed')
+                if getattr(self, '_shutdown_complete', False):
+                    self._deferred_shutdown = False
+                elif getattr(self, '_required_shutdown', False):
+                    self._deferred_shutdown = True
+                if not getattr(self, '_deferred_shutdown', False):
+                    # Only the already-prepared atomic rename runs under this lock.
+                    publish()
+                    self._finalization_decided = capability
+                    return
+                self._deferred_shutdown = False
+                self._shutdown_in_progress = True
+                self._mac_virtual_hid_closed = True
+                mouse = self._mac_virtual_hid_mouse
+                self._mac_virtual_hid_mouse = None
+            self._finish_app_shutdown(mouse)
+
+    def end_run_input_finalization(self, capability: object) -> None:
+        with self._mac_virtual_hid_lock:
+            if getattr(self, '_finalization_gate', None) is not capability:
+                raise RunInputRejected('Controller finalization ownership changed')
+            self._finalization_gate = None
 
     def _settle_run_input_publication(self, capability: object) -> str:
         mouse = None
@@ -461,14 +617,43 @@ class PcControllerBase(ControllerBase):
                 raise RunInputRejected('The controller belongs to a different input run')
             return self._mac_virtual_hid_mouse
 
-    def _get_mac_virtual_hid_mouse(self) -> MacVirtualHIDMouse:
+    def _get_release_helper(self) -> MacVirtualHIDMouse:
+        binding = getattr(self, '_managed_run_input', None)
+        if binding is None and not getattr(self, '_managed_helper_intent', False):
+            return self._get_mac_virtual_hid_mouse()
+        if not in_run_cleanup():
+            return self._get_mac_virtual_hid_mouse()
+        if binding is None or not is_run_cleanup(*binding):
+            raise RunInputRejected('Cleanup has no exact controller enrollment')
         with self._mac_virtual_hid_lock:
+            mouse = self._mac_virtual_hid_mouse
+            if (getattr(self, '_managed_run_input', None) != binding
+                    or mouse is None or getattr(self, '_mac_virtual_hid_closed', False)
+                    or getattr(mouse, '_run_input_binding', None) != binding):
+                raise RunInputRejected('The exact cleanup helper is detached or retiring')
+            return mouse
+
+    def _get_mac_virtual_hid_mouse(self) -> MacVirtualHIDMouse:
+        try:
+            return self._lookup_mac_virtual_hid_mouse()
+        except HelperStartupUnconfirmed:
+            self._notify_startup_teardown_failure()
+            raise
+
+    def _lookup_mac_virtual_hid_mouse(self) -> MacVirtualHIDMouse:
+        with self._mac_virtual_hid_lock:
+            startup = getattr(self, '_startup_helper', None)
+            resources = pending_start_resources()
+            if startup is not None and (startup[0] is not resources or getattr(self, '_startup_closing', False)):
+                raise RunInputRejected('Startup helper is reserved or its teardown is unconfirmed')
             if (getattr(self, '_retirement_gate', None) is not None
                     or getattr(self, '_publication_gate', None) is not None
+                    or getattr(self, '_finalization_gate', None) is not None
                     or getattr(self, '_publication_quarantined', False)):
                 raise RunInputRejected('The previous input run is still retiring')
             if getattr(self, '_mac_virtual_hid_closed', False):
                 raise RuntimeError('Virtual HID controller is shutting down')
+            self.check_startup_controller()
             if getattr(self, '_mac_virtual_hid_pinned', False) and (
                 self._mac_virtual_hid_mouse is None or not self._mac_virtual_hid_mouse.is_running()
             ):
@@ -486,6 +671,15 @@ class PcControllerBase(ControllerBase):
                         raise RunInputRevoked('The input run is no longer open')
                 try:
                     self._mac_virtual_hid_mouse = MacVirtualHIDMouse()
+                    if resources is not None:
+                        mouse = self._mac_virtual_hid_mouse
+                        self._startup_helper = (resources, mouse)
+                        resources.callbacks.append(lambda admitted: self._settle_startup_helper(resources, mouse, admitted))
+                except HelperStartupUnconfirmed as e:
+                    self._mac_virtual_hid_mouse = e.helper
+                    self._startup_helper = (object(), e.helper)
+                    self._publication_quarantined = True
+                    raise
                 except (OSError, RuntimeError, TimeoutError) as e:
                     raise RuntimeError(gt('macOS 虚拟 HID 初始化失败，请检查 Karabiner 虚拟 HID 服务：{error}', model='log').format(error=e)) from e
                 if binding is not None:
@@ -656,7 +850,10 @@ class PcControllerBase(ControllerBase):
                     time.sleep(0.2)
                 win_click(click_pos, press_time=press_time)
         except (OSError, RuntimeError, TimeoutError) as e:
-            log.error(gt('鼠标点击失败: %(v)s', model='log'), {'v': e})
+            if sys.platform == 'darwin':
+                log.error('Mouse click failed; see classified helper diagnostics')
+            else:
+                log.error(gt('鼠标点击失败: %(v)s', model='log'), {'v': e})
             if raise_on_input_error:
                 raise
             return False
@@ -665,8 +862,8 @@ class PcControllerBase(ControllerBase):
                 if sys.platform == 'darwin' and mac_alt_bit is not None:
                     try:
                         self._get_mac_virtual_hid_mouse().modifier_up(mac_alt_bit)
-                    except (OSError, RuntimeError, TimeoutError) as e:
-                        log.warning(gt('释放 macOS Alt 修饰键失败: %(v)s', model='log'), {'v': e})
+                    except (OSError, RuntimeError, TimeoutError):
+                        log.warning('HID release failed: outcome=alt_release_unconfirmed')
                 else:
                     self.keyboard_controller.keyboard.release(keyboard.Key.alt)
         return True
@@ -807,7 +1004,7 @@ class PcControllerBase(ControllerBase):
         try:
             if sys.platform == 'darwin':
                 if managed_hold is None:
-                    self._get_mac_virtual_hid_mouse().release('left')
+                    self._get_release_helper().release('left')
                 else:
                     mouse, hold = managed_hold
                     with bind_run_hold(hold):

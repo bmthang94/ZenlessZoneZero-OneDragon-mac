@@ -14,6 +14,7 @@ from CoreFoundation import kCFBooleanTrue
 from one_dragon.base.controller.pc_screenshot import mac_capture_profile
 from one_dragon.base.geometry.point import Point
 from one_dragon.base.geometry.rectangle import Rect
+from one_dragon.base.operation.run_input_admission import guard_bound_native_write
 from one_dragon.utils.i18_utils import gt
 from one_dragon.utils.log_utils import log
 
@@ -63,6 +64,7 @@ class MacGameWindowHandle:
             f'set frontmost of (first process whose unix id is {self.owner_pid}) to true'
         )
         try:
+            guard_bound_native_write()
             result = subprocess.run(
                 ['/usr/bin/osascript', '-e', script],
                 capture_output=True, text=True, timeout=5,
@@ -86,13 +88,17 @@ class MacGameWindowHandle:
         if app is None:
             return False
         if app.isHidden():
+            guard_bound_native_write()
             app.unhide()
+        guard_bound_native_write()
         if app.activateWithOptions_(NSApplicationActivateIgnoringOtherApps) and self._wait_frontmost():
             return True
         # 旧接口在部分 macOS 版本上可能失败，退回到不带选项的 activate
         activate = getattr(app, 'activate', None)
-        if activate is not None and activate() and self._wait_frontmost():
-            return True
+        if activate is not None:
+            guard_bound_native_write()
+            if activate() and self._wait_frontmost():
+                return True
         if self._activate_via_bundle_url(app):
             return True
         return self._activate_via_system_events()
@@ -108,6 +114,7 @@ class MacGameWindowHandle:
         if not path_str:
             return False
         try:
+            guard_bound_native_write()
             res = subprocess.run(['/usr/bin/open', path_str], capture_output=True, timeout=5)
             if res.returncode == 0 and self._wait_frontmost():
                 return True
@@ -410,8 +417,11 @@ class MacPcGameWindow:
         ax_window = self._find_ax_window(window.owner_pid, outer)
         if ax_window is None:
             return False
+        guard_bound_native_write()
         AS.AXUIElementSetAttributeValue(ax_window, 'AXMain', kCFBooleanTrue)
+        guard_bound_native_write()
         AS.AXUIElementSetAttributeValue(ax_window, 'AXFocused', kCFBooleanTrue)
+        guard_bound_native_write()
         return AS.AXUIElementPerformAction(ax_window, 'AXRaise') == 0
 
     def active(self) -> bool:

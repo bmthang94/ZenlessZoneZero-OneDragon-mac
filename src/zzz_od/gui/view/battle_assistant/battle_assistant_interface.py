@@ -1,3 +1,4 @@
+from collections.abc import Callable
 from pathlib import Path
 
 from PySide6.QtCore import Qt, Signal
@@ -18,6 +19,7 @@ from qfluentwidgets import (
 )
 
 from one_dragon.base.operation.context_event_bus import ContextEventItem
+from one_dragon.base.operation.guarded_start import GuardedStartRejected
 from one_dragon.utils.i18_utils import gt
 from one_dragon_qt.utils.config_utils import get_prop_adapter
 from one_dragon_qt.view.app_run_interface import AppRunInterface
@@ -238,6 +240,7 @@ class BattleAssistantInterface(AppRunInterface):
         self.mode_stacked.adjustSize()
 
     def _apply_mode(self, mode: str) -> None:
+        self._guarded_epoch: int = getattr(self, '_guarded_epoch', 0) + 1
         is_auto = mode == self.MODE_AUTO_BATTLE
         self.app_id = auto_battle_const.APP_ID if is_auto else dodge_assistant_const.APP_ID
 
@@ -246,6 +249,30 @@ class BattleAssistantInterface(AppRunInterface):
         )
         self.task_display.setVisible(is_auto)
         self.task_display.set_update_display(is_auto)
+
+    def guarded_target(self) -> tuple[str, Callable[[], None]] | None:
+        battle = self.ctx.auto_battle_context
+        ready = getattr(battle, '_verified_guarded_selection', None)
+        if (self.app_id != auto_battle_const.APP_ID or not getattr(self, '_guarded_page_active', False)
+                or ready is None or battle._verified_selection is not ready[0]):
+            return None
+        selection, marker = ready
+        name = self.ctx.battle_assistant_config.auto_battle_config
+        merged = self.ctx.battle_assistant_config.use_merged_file
+        epoch = getattr(self, '_guarded_epoch', 0)
+        if name != selection[0]:
+            return None
+
+        def check() -> None:
+            if (self.app_id != auto_battle_const.APP_ID or not self._guarded_page_active
+                    or getattr(self, '_guarded_epoch', 0) != epoch
+                    or battle._verified_guarded_selection is not ready
+                    or self.ctx.battle_assistant_config.auto_battle_config != name
+                    or self.ctx.battle_assistant_config.use_merged_file != merged
+                    or (battle._verified_selection is not selection
+                        and getattr(battle, '_loaded_verified_selection', None) is not selection)):
+                raise GuardedStartRejected('Guarded P3 page or verified selection changed')
+        return marker, check
 
     # ------------------------------------------------------------------
     # Config initialisation
@@ -297,9 +324,12 @@ class BattleAssistantInterface(AppRunInterface):
         else:
             self.combo_editor.refresh_presets()
         self.battle_pages.setCurrentWidget(self.combo_editor)
+        self._guarded_page_active = False
+        self._guarded_epoch = getattr(self, '_guarded_epoch', 0) + 1
         self.combo_editor.preset_choice.setFocus()
 
     def _close_combo_editor(self) -> None:
+        self._guarded_page_active = True
         self.battle_pages.setCurrentWidget(self.battle_page)
 
     def _refresh_saved_presets(self, _name: str) -> None:
@@ -373,10 +403,13 @@ class BattleAssistantInterface(AppRunInterface):
 
     def on_interface_shown(self) -> None:
         AppRunInterface.on_interface_shown(self)
+        self._guarded_page_active: bool = self.battle_pages.currentWidget() is self.battle_page
         self._init_config_cards()
         self.ctx.listen_event(AutoBattleApp.EVENT_OP_LOADED, self._on_auto_op_loaded_event)
 
     def on_interface_hidden(self) -> None:
+        self._guarded_page_active = False
+        self._guarded_epoch = getattr(self, '_guarded_epoch', 0) + 1
         AppRunInterface.on_interface_hidden(self)
         self.battle_state_display.set_update_display(False)
         self.task_display.set_update_display(False)

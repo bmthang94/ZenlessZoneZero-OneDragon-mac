@@ -159,10 +159,28 @@ class ConditionalOperator(ConditionalOperatorLoader):
         with self._task_lock:
             if self.is_running:
                 return False
+            managed_start = (self._input_token is not None
+                             and getattr(self, '_managed_stop_token', None) is self._input_token)
+            request = getattr(self, '_managed_start_request', None) if managed_start else None
+            if request is not None:
+                request.check_final_start()
+                if not self._input_admission.is_open(self._input_token):
+                    return False
 
             self.state_record_service.invalidate_pending_updates()
-            self._run_stop = Event()
-            self.is_running = True
+            if request is not None:
+                with request.lock:
+                    if not self._input_admission.is_open(self._input_token):
+                        return False
+                    request.check_final_start()
+                    self._run_stop = request.stopped
+                    self.is_running = True
+                    if self._run_stop.is_set():
+                        self.is_running = False
+                        return False
+            else:
+                self._run_stop = Event()
+                self.is_running = True
             if self.normal_scene is not None:
                 run_stop, input_token = self._run_stop, self._input_token
                 managed = input_token is not None and getattr(self, '_managed_stop_token', None) is input_token
